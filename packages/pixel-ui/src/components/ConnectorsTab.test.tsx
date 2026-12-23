@@ -711,14 +711,93 @@ describe("ConnectorsTab", () => {
       }),
     });
 
-    render(<ConnectorsTab bridge={bridge} />);
+    const onOpenAccountRecovery = vi.fn();
+    render(<ConnectorsTab bridge={bridge} onOpenAccountRecovery={onOpenAccountRecovery} />);
     const guidance = await screen.findByTestId("github-ownership-guidance");
-    expect(guidance.textContent).toContain("Sign in with your recovery code");
+    expect(guidance.textContent).toContain("Set up account ownership");
     expect(guidance.textContent).not.toContain("bar above the cockpit");
+
+    fireEvent.click(screen.getByTestId("github-setup-ownership-btn"));
+    expect(onOpenAccountRecovery).toHaveBeenCalledTimes(1);
 
     const ghCard = screen.getByTestId("connector-card-github");
     fireEvent.click(within(ghCard).getByRole("button", { name: "Check gh login" }));
     const notice = await screen.findByTestId("connectors-notice");
     expect(notice.textContent).toContain("Checked gh login on Seraph host (jupyter.ts.net).");
+  });
+
+  it("renders Desktop Google OAuth browser handoff for Gmail & Calendar with strict https validation", async () => {
+    const openSpy = vi.spyOn(window, "open").mockReturnValue({} as Window);
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/connectors") return jsonResp({ connectors: [] });
+      if (path === "/api/connectors/mcp") return jsonResp({ cards: [] });
+      if (path === "/api/capabilities/mail/connections") return jsonResp({ connections: [] });
+      if (path === "/api/capabilities/mail/read-consents") return jsonResp({ consents: [] });
+      if (path === "/api/calendar/connections") return jsonResp({ connections: [] });
+      if (path === "/api/capabilities/github/activity") return jsonResp({ source: { state: "off" } });
+      if (path === "/api/capabilities/forgejo/connection") return jsonResp({ configured: false, revision: 0, state: "configured" });
+      if (path === "/api/telegram/status") return jsonResp({ configured: false, pairing_state: "unpaired" });
+      if (path === "/api/telegram/outbox") return jsonResp({ outbox: [] });
+      return jsonResp({}, 200);
+    });
+
+    const httpsBridge = makeBridge({
+      platform: HostPlatform.TauriMacos,
+      apiFetch,
+      getEdgeStatus: async () => ({
+        platform: HostPlatform.TauriMacos,
+        audioOwnership: AudioOwnership.Native,
+        sttMode: "apple_speech_on_device" as never,
+        whisperkitAvailable: false,
+        appleSpeechAvailable: true,
+        edgePaired: true,
+        edgeDaemonRunning: true,
+        mcpBridgeRunning: false,
+        backendOrigin: "https://jupyter.ts.net",
+        hotkey: "Option+Space",
+        lastHudPopMs: null,
+      }),
+    });
+
+    const { unmount } = render(<ConnectorsTab bridge={httpsBridge} />);
+    const gmailBtn = await screen.findByTestId("gmail-desktop-oauth-btn");
+    const calBtn = await screen.findByTestId("calendar-desktop-oauth-btn");
+    await waitFor(() => expect((gmailBtn as HTMLButtonElement).disabled).toBe(false));
+    expect((calBtn as HTMLButtonElement).disabled).toBe(false);
+
+    fireEvent.click(gmailBtn);
+    expect(openSpy).toHaveBeenCalledWith(
+      "https://jupyter.ts.net/?settings=connectors",
+      "_blank",
+      "noopener,noreferrer",
+    );
+
+    const callsBeforeRefresh = apiFetch.mock.calls.length;
+    fireEvent.click(screen.getByTestId("gmail-check-status-btn"));
+    await waitFor(() => expect(apiFetch.mock.calls.length).toBeGreaterThan(callsBeforeRefresh));
+    unmount();
+
+    // Non-HTTPS origin must fail closed (button disabled)
+    const httpBridge = makeBridge({
+      platform: HostPlatform.TauriMacos,
+      apiFetch,
+      getEdgeStatus: async () => ({
+        platform: HostPlatform.TauriMacos,
+        audioOwnership: AudioOwnership.Native,
+        sttMode: "apple_speech_on_device" as never,
+        whisperkitAvailable: false,
+        appleSpeechAvailable: true,
+        edgePaired: true,
+        edgeDaemonRunning: true,
+        mcpBridgeRunning: false,
+        backendOrigin: "http://127.0.0.1:8004",
+        hotkey: "Option+Space",
+        lastHudPopMs: null,
+      }),
+    });
+    render(<ConnectorsTab bridge={httpBridge} />);
+    const disabledBtn = await screen.findByTestId("gmail-desktop-oauth-btn");
+    expect((disabledBtn as HTMLButtonElement).disabled).toBe(true);
+    openSpy.mockRestore();
   });
 });

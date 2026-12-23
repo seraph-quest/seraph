@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { CompanionState, ThemeMode } from "@seraph/pixel-ui";
+import { CompanionState, SettingsSection, ThemeMode } from "@seraph/pixel-ui";
 import { createPixelWebBridge, type WebBridgeDeps } from "./pixelWebBridge";
 import { useChatStore } from "../stores/chatStore";
 
@@ -114,5 +114,18 @@ describe("createPixelWebBridge snapshot memoization", () => {
     expect(afterVoice.voiceRms).toBe(0.35);
 
     unsubscribe();
+  });
+
+  it("forwards openSettings(section, focusTarget) directly to onOpenSettings and opens settingsPanelOpen", () => {
+    const onOpenSettings = vi.fn();
+    const depsRef = makeDeps();
+    depsRef.current.onOpenSettings = onOpenSettings;
+    const { bridge } = createPixelWebBridge(depsRef);
+
+    expect(useChatStore.getState().settingsPanelOpen).toBe(false);
+    bridge.openSettings?.(SettingsSection.Security, "account-recovery");
+
+    expect(onOpenSettings).toHaveBeenCalledWith(SettingsSection.Security, "account-recovery");
+    expect(useChatStore.getState().settingsPanelOpen).toBe(true);
   });
 });

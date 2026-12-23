@@ -3,9 +3,11 @@ import {
   BadgeTone,
   ButtonVariant,
   FrameVariant,
+  HostPlatform,
   McpCardState,
   PixelIconName,
   ReviewedConnectionState,
+  SettingsSection,
   type CalendarConnectionItem,
   type ForgejoConnectionStatus,
   type GitHubActivityStatus,
@@ -23,6 +25,7 @@ import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "./primitives";
 export interface ConnectorsTabProps {
   bridge: SeraphHostBridge;
   focusTarget?: string | null;
+  onOpenAccountRecovery?: () => void;
 }
 
 function normalizeFocusCardKey(target?: string | null): string | null {
@@ -172,13 +175,27 @@ function extractSeraphHostLabel(origin?: string | null): string | null {
   }
 }
 
+export function parseSafeHttpsOrigin(origin?: string | null): string | null {
+  const raw = (origin ?? "").trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    if (!parsed.hostname || parsed.hostname === "tauri.localhost") return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 function isFutureIso(value?: string): boolean {
   if (!value) return false;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) && parsed > Date.now();
 }
 
-export function ConnectorsTab({ bridge, focusTarget }: ConnectorsTabProps) {
+export function ConnectorsTab({ bridge, focusTarget, onOpenAccountRecovery }: ConnectorsTabProps) {
   const [loading, setLoading] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -199,6 +216,7 @@ export function ConnectorsTab({ bridge, focusTarget }: ConnectorsTabProps) {
   const [githubStatus, setGithubStatus] = useState<GitHubActivityStatus | null>(null);
   const [githubError, setGithubError] = useState<string | null>(null);
   const [seraphHostLabel, setSeraphHostLabel] = useState<string | null>(null);
+  const [httpsBackendOrigin, setHttpsBackendOrigin] = useState<string | null>(null);
 
   const [forgejoStatus, setForgejoStatus] = useState<ForgejoConnectionStatus | null>(null);
   const [forgejoError, setForgejoError] = useState<string | null>(null);
@@ -258,9 +276,13 @@ export function ConnectorsTab({ bridge, focusTarget }: ConnectorsTabProps) {
           const edge = await bridge.getEdgeStatus();
           if (isCurrent()) {
             setSeraphHostLabel(extractSeraphHostLabel(edge?.backendOrigin));
+            setHttpsBackendOrigin(parseSafeHttpsOrigin(edge?.backendOrigin));
           }
         } catch {
-          // Non-fatal host label lookup failure.
+          if (isCurrent()) {
+            setSeraphHostLabel(null);
+            setHttpsBackendOrigin(null);
+          }
         }
       }
       const paired = await isMobilePairingActive(bridge);
@@ -590,6 +612,34 @@ export function ConnectorsTab({ bridge, focusTarget }: ConnectorsTabProps) {
     }
   };
 
+  const handleOpenDesktopOAuth = (
+    serviceLabel: string,
+    setSectionError: (msg: string | null) => void,
+  ) => {
+    setNotice(null);
+    setSectionError(null);
+    const safeOrigin = parseSafeHttpsOrigin(httpsBackendOrigin);
+    if (!safeOrigin) {
+      setSectionError(
+        `Connect to your Seraph host over HTTPS first to sign in to ${serviceLabel} in your browser.`,
+      );
+      return;
+    }
+    const targetUrl = `${safeOrigin}/?settings=connectors`;
+    if (typeof window !== "undefined" && typeof window.open === "function") {
+      const opened = window.open(targetUrl, "_blank", "noopener,noreferrer");
+      setNotice(
+        opened
+          ? `Opened ${serviceLabel} sign-in in your browser. Click Check Status after completing sign-in.`
+          : "Browser window could not be opened. Allow popups or open your Seraph HTTPS URL directly.",
+      );
+    } else {
+      setNotice(`Open ${targetUrl} in your browser to finish ${serviceLabel} sign-in.`);
+    }
+  };
+
+  const isDesktopHost = bridge.platform !== HostPlatform.Web;
+
   const findReviewed = (...ids: string[]): ReviewedConnectorItem | undefined =>
     reviewedConnectors.find((c) => ids.includes(c.connector_id.toLowerCase()));
 
@@ -631,31 +681,61 @@ export function ConnectorsTab({ bridge, focusTarget }: ConnectorsTabProps) {
           {mailConnections.length === 0 ? (
             <div className="px-sidebar-stack">
               <div className="px-muted">No Gmail connections configured.</div>
-              <div className="px-muted">
-                {oauthCallbackUrl()
-                  ? `Callback URL: ${oauthCallbackUrl()}`
-                  : "Open the web cockpit to complete Google OAuth sign-in."}
-              </div>
-              <div className="px-row-gap">
-                {pkceAuthMethod(gmailReviewed) && isWebCockpitOrigin() ? (
-                  <PixelButton
-                    variant={ButtonVariant.Primary}
-                    disabled={busyKey !== null}
-                    onClick={() => gmailReviewed && void handleConnectReviewed(gmailReviewed, setMailError)}
-                  >
-                    <span>Connect Gmail</span>
-                  </PixelButton>
-                ) : null}
-                {oauthCallbackUrl() ? (
-                  <PixelButton
-                    variant={ButtonVariant.Ghost}
-                    disabled={busyKey !== null}
-                    onClick={() => void handleCopyCallbackUrl()}
-                  >
-                    <span>Copy Callback URL</span>
-                  </PixelButton>
-                ) : null}
-              </div>
+              {isDesktopHost ? (
+                <>
+                  <div className="px-muted">
+                    {httpsBackendOrigin
+                      ? "Sign in with Google in your browser, then return here and click Check Status."
+                      : "Pair with an HTTPS Seraph host to open Google sign-in in your browser."}
+                  </div>
+                  <div className="px-row-gap">
+                    <PixelButton
+                      variant={ButtonVariant.Primary}
+                      disabled={busyKey !== null || !httpsBackendOrigin}
+                      onClick={() => handleOpenDesktopOAuth("Gmail", setMailError)}
+                      data-testid="gmail-desktop-oauth-btn"
+                    >
+                      <span>Open in Browser to Sign In</span>
+                    </PixelButton>
+                    <PixelButton
+                      variant={ButtonVariant.Secondary}
+                      disabled={loading || busyKey !== null}
+                      onClick={() => void loadAll()}
+                      data-testid="gmail-check-status-btn"
+                    >
+                      <span>Check Status</span>
+                    </PixelButton>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="px-muted">
+                    {oauthCallbackUrl()
+                      ? `Callback URL: ${oauthCallbackUrl()}`
+                      : "Open the web cockpit to complete Google OAuth sign-in."}
+                  </div>
+                  <div className="px-row-gap">
+                    {pkceAuthMethod(gmailReviewed) && isWebCockpitOrigin() ? (
+                      <PixelButton
+                        variant={ButtonVariant.Primary}
+                        disabled={busyKey !== null}
+                        onClick={() => gmailReviewed && void handleConnectReviewed(gmailReviewed, setMailError)}
+                      >
+                        <span>Connect Gmail</span>
+                      </PixelButton>
+                    ) : null}
+                    {oauthCallbackUrl() ? (
+                      <PixelButton
+                        variant={ButtonVariant.Ghost}
+                        disabled={busyKey !== null}
+                        onClick={() => void handleCopyCallbackUrl()}
+                      >
+                        <span>Copy Callback URL</span>
+                      </PixelButton>
+                    ) : null}
+                  </div>
+                </>
+              )}
             </div>
           ) : (
             <ul className="px-list">
@@ -747,31 +827,61 @@ export function ConnectorsTab({ bridge, focusTarget }: ConnectorsTabProps) {
           {calendarConnections.length === 0 ? (
             <div className="px-sidebar-stack">
               <div className="px-muted">No Calendar connections configured.</div>
-              <div className="px-muted">
-                {oauthCallbackUrl()
-                  ? `Callback URL: ${oauthCallbackUrl()}`
-                  : "Open the web cockpit to complete Google OAuth sign-in."}
-              </div>
-              <div className="px-row-gap">
-                {pkceAuthMethod(calendarReviewed) && isWebCockpitOrigin() ? (
-                  <PixelButton
-                    variant={ButtonVariant.Primary}
-                    disabled={busyKey !== null}
-                    onClick={() => calendarReviewed && void handleConnectReviewed(calendarReviewed, setCalendarError)}
-                  >
-                    <span>Connect Google Calendar</span>
-                  </PixelButton>
-                ) : null}
-                {oauthCallbackUrl() ? (
-                  <PixelButton
-                    variant={ButtonVariant.Ghost}
-                    disabled={busyKey !== null}
-                    onClick={() => void handleCopyCallbackUrl()}
-                  >
-                    <span>Copy Callback URL</span>
-                  </PixelButton>
-                ) : null}
-              </div>
+              {isDesktopHost ? (
+                <>
+                  <div className="px-muted">
+                    {httpsBackendOrigin
+                      ? "Sign in with Google in your browser, then return here and click Check Status."
+                      : "Pair with an HTTPS Seraph host to open Google sign-in in your browser."}
+                  </div>
+                  <div className="px-row-gap">
+                    <PixelButton
+                      variant={ButtonVariant.Primary}
+                      disabled={busyKey !== null || !httpsBackendOrigin}
+                      onClick={() => handleOpenDesktopOAuth("Google Calendar", setCalendarError)}
+                      data-testid="calendar-desktop-oauth-btn"
+                    >
+                      <span>Open in Browser to Sign In</span>
+                    </PixelButton>
+                    <PixelButton
+                      variant={ButtonVariant.Secondary}
+                      disabled={loading || busyKey !== null}
+                      onClick={() => void loadAll()}
+                      data-testid="calendar-check-status-btn"
+                    >
+                      <span>Check Status</span>
+                    </PixelButton>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="px-muted">
+                    {oauthCallbackUrl()
+                      ? `Callback URL: ${oauthCallbackUrl()}`
+                      : "Open the web cockpit to complete Google OAuth sign-in."}
+                  </div>
+                  <div className="px-row-gap">
+                    {pkceAuthMethod(calendarReviewed) && isWebCockpitOrigin() ? (
+                      <PixelButton
+                        variant={ButtonVariant.Primary}
+                        disabled={busyKey !== null}
+                        onClick={() => calendarReviewed && void handleConnectReviewed(calendarReviewed, setCalendarError)}
+                      >
+                        <span>Connect Google Calendar</span>
+                      </PixelButton>
+                    ) : null}
+                    {oauthCallbackUrl() ? (
+                      <PixelButton
+                        variant={ButtonVariant.Ghost}
+                        disabled={busyKey !== null}
+                        onClick={() => void handleCopyCallbackUrl()}
+                      >
+                        <span>Copy Callback URL</span>
+                      </PixelButton>
+                    ) : null}
+                  </div>
+                </>
+              )}
             </div>
           ) : (
             <ul className="px-list">
@@ -861,8 +971,26 @@ export function ConnectorsTab({ bridge, focusTarget }: ConnectorsTabProps) {
                         : "Run 'gh auth login' on your Seraph host (your Seraph server), then click Check gh login.")}
               </div>
               {githubStatus.ownership_required || /no ownership identity/i.test(githubStatus.message ?? "") ? (
-                <div className="px-muted" role="note" data-testid="github-ownership-guidance">
-                  Sign in with your recovery code to restore an earlier ownership identity, or enroll ownership from a browser session connected to your Seraph host.
+                <div className="px-sidebar-stack" role="note" data-testid="github-ownership-guidance">
+                  <div className="px-muted">
+                    Set up account ownership to link this sign-in and unlock GitHub Activity.
+                  </div>
+                  <div className="px-row-gap">
+                    <PixelButton
+                      variant={ButtonVariant.Primary}
+                      disabled={busyKey !== null}
+                      data-testid="github-setup-ownership-btn"
+                      onClick={() => {
+                        if (onOpenAccountRecovery) {
+                          onOpenAccountRecovery();
+                        } else {
+                          bridge.openSettings?.(SettingsSection.Security, "account-recovery");
+                        }
+                      }}
+                    >
+                      <span>Set up Account Ownership</span>
+                    </PixelButton>
+                  </div>
                 </div>
               ) : null}
               <div className="px-row-gap">

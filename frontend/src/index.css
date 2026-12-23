@@ -45,7 +45,6 @@ body {
 
 .glass-panel {
   background: var(--app-glass-bg);
-  backdrop-filter: blur(10px);
   border: 1px solid var(--app-glass-border);
 }
 
@@ -390,15 +389,11 @@ body {
       transparent 20px
     );
   --cockpit-sidebar-bg: rgba(7, 20, 31, 0.38);
-  --cockpit-modal-backdrop-bg:
-    linear-gradient(180deg, rgba(2, 8, 15, 0.72), rgba(3, 8, 15, 0.86)),
-    radial-gradient(circle at top, rgba(141, 226, 255, 0.08), transparent 34%);
+  --cockpit-modal-backdrop-bg: rgba(6, 11, 20, 0.78);
   --cockpit-modal-card-bg:
     linear-gradient(180deg, rgba(7, 21, 32, 0.98), rgba(8, 22, 34, 0.96)),
     radial-gradient(circle at top right, rgba(141, 226, 255, 0.1), transparent 44%);
-  --cockpit-overlay-backdrop-bg:
-    linear-gradient(180deg, rgba(3, 9, 15, 0.72), rgba(2, 8, 15, 0.82)),
-    radial-gradient(circle at top, rgba(141, 226, 255, 0.08), transparent 34%);
+  --cockpit-overlay-backdrop-bg: rgba(6, 11, 20, 0.78);
   --cockpit-palette-bg:
     linear-gradient(180deg, rgba(7, 20, 31, 0.98), rgba(9, 24, 37, 0.97)),
     radial-gradient(circle at top right, rgba(141, 226, 255, 0.08), transparent 42%);
@@ -556,15 +551,11 @@ body {
       transparent 20px
     );
   --cockpit-sidebar-bg: rgba(239, 245, 249, 0.82);
-  --cockpit-modal-backdrop-bg:
-    linear-gradient(180deg, rgba(224, 233, 240, 0.72), rgba(217, 228, 236, 0.82)),
-    radial-gradient(circle at top, rgba(30, 127, 174, 0.08), transparent 34%);
+  --cockpit-modal-backdrop-bg: rgba(15, 23, 42, 0.45);
   --cockpit-modal-card-bg:
     linear-gradient(180deg, rgba(252, 254, 255, 0.99), rgba(244, 248, 251, 0.97)),
     radial-gradient(circle at top right, rgba(30, 127, 174, 0.08), transparent 44%);
-  --cockpit-overlay-backdrop-bg:
-    linear-gradient(180deg, rgba(224, 233, 240, 0.7), rgba(216, 227, 235, 0.8)),
-    radial-gradient(circle at top, rgba(30, 127, 174, 0.08), transparent 34%);
+  --cockpit-overlay-backdrop-bg: rgba(15, 23, 42, 0.45);
   --cockpit-palette-bg:
     linear-gradient(180deg, rgba(248, 251, 253, 0.99), rgba(240, 246, 250, 0.97)),
     radial-gradient(circle at top right, rgba(30, 127, 174, 0.08), transparent 42%);
@@ -1181,7 +1172,6 @@ body {
   justify-content: center;
   padding: 96px 24px 24px;
   background: var(--cockpit-overlay-backdrop-bg);
-  backdrop-filter: blur(10px);
 }
 
 .cockpit-palette {
@@ -1292,7 +1282,6 @@ body {
   inset: 0;
   border: 0;
   background: var(--cockpit-modal-backdrop-bg);
-  backdrop-filter: blur(12px);
   cursor: pointer;
 }
 

@@ -355,10 +355,10 @@ describe("SystemMapCanvas", () => {
     expect(screen.getByTestId("system-tab-map")).toHaveAttribute("aria-controls", "system-panel-map");
     expect(screen.getByTestId("sysmap-activity").textContent).toBe("3 approvals waiting");
 
-    // ArrowLeft switches tab and moves focus to controls tab
-    fireEvent.keyDown(screen.getByTestId("system-tab-map"), { key: "ArrowLeft" });
-    expect(screen.getByTestId("system-tab-controls")).toHaveAttribute("aria-selected", "true");
-    expect(document.activeElement).toBe(screen.getByTestId("system-tab-controls"));
+    // ArrowRight switches tab and moves focus to Nodes & Hardware tab
+    fireEvent.keyDown(screen.getByTestId("system-tab-map"), { key: "ArrowRight" });
+    expect(screen.getByTestId("system-tab-nodes")).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(screen.getByTestId("system-tab-nodes"));
 
     // Updating requestedSubTab token switches back and invokes onRequestedSubTabConsumed
     rerender(

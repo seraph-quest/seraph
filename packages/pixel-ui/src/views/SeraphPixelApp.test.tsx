@@ -388,9 +388,8 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: /System/i }));
     await waitFor(() => {
-      expect(screen.getByText("linear")).toBeInTheDocument();
+      expect(screen.getByTestId("native-edge-panel")).toHaveTextContent("Last HUD pop: 4.2ms");
     });
-    expect(screen.getByTestId("native-edge-panel")).toHaveTextContent("Last HUD pop: 4.2ms");
     expect(screen.queryByTestId("ios-sidestore-controls")).not.toBeInTheDocument();
     expect(screen.getByTestId("active-talk-key")).toHaveTextContent("Option+Space");
 
@@ -420,6 +419,11 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
         terms: ["Seraph", "Hangar"],
         replacements: { sarah: "Seraph" },
       });
+    });
+
+    fireEvent.click(screen.getByTestId("system-tab-mcp"));
+    await waitFor(() => {
+      expect(screen.getByText("linear")).toBeInTheDocument();
     });
   });
 
@@ -719,11 +723,11 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     fireEvent.click(screen.getByTestId("sysmap-inspector-controls"));
     await waitFor(() => {
       expect(screen.getByTestId("armory-view")).toBeInTheDocument();
-      expect(screen.getByTestId("system-tab-controls")).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByTestId("system-tab-nodes")).toHaveAttribute("aria-selected", "true");
     });
     expect(screen.queryByTestId("companion-astrolabe-layer")).not.toBeInTheDocument();
 
-    // Keyboard shortcuts Alt+1..4 navigate between views; plain Alt+4 lands on Controls subtab.
+    // Keyboard shortcuts Alt+1..4 navigate between views; plain Alt+4 lands on Nodes & Hardware subtab.
     fireEvent.keyDown(window, { key: "2", altKey: true });
     await waitFor(() => {
       expect(screen.getByTestId("quest-log-view")).toBeInTheDocument();
@@ -735,7 +739,7 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     fireEvent.keyDown(window, { key: "4", altKey: true });
     await waitFor(() => {
       expect(screen.getByTestId("armory-view")).toBeInTheDocument();
-      expect(screen.getByTestId("system-tab-controls")).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByTestId("system-tab-nodes")).toHaveAttribute("aria-selected", "true");
     });
     fireEvent.keyDown(window, { key: "1", altKey: true });
     await waitFor(() => {
@@ -1372,15 +1376,19 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     expect(screen.queryByTestId("overlay-mode-companion")).not.toBeInTheDocument();
     expect(screen.queryByTestId("overlay-mode-deep_work")).not.toBeInTheDocument();
 
-    // Navigating to System (Armory) keeps Companion | Focus hidden and uses bento layout outside subtabs
+    // Navigating to System (Armory) keeps Companion | Focus hidden and uses focused subtabs
     fireEvent.click(screen.getByRole("tab", { name: /System/i }));
     await waitFor(() => expect(screen.getByTestId("armory-view")).toBeInTheDocument());
     expect(screen.queryByTestId("overlay-mode-companion")).not.toBeInTheDocument();
     const armoryView = screen.getByTestId("armory-view");
     expect(armoryView).toHaveClass("px-armory-shell");
-    const controlsPanel = document.getElementById("system-panel-controls");
-    expect(controlsPanel).toHaveClass("px-armory-bento");
-    expect(controlsPanel?.style.display).not.toBe("contents");
+    const nodesPanel = document.getElementById("system-panel-nodes");
+    expect(nodesPanel).toHaveClass("px-armory-panel");
+    expect(nodesPanel?.style.display).not.toBe("contents");
+    expect(screen.getByTestId("system-tab-starter-packs")).toBeInTheDocument();
+    expect(screen.getByTestId("system-tab-mcp")).toBeInTheDocument();
+    expect(screen.getByTestId("system-tab-skills")).toBeInTheDocument();
+    expect(screen.getByTestId("system-tab-specialists")).toBeInTheDocument();
 
     // Switch to System Map sub-tab and verify inspector CTAs work
     fireEvent.click(screen.getByTestId("system-tab-map"));
@@ -1392,7 +1400,7 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
 
     const controlsBtn = screen.getByTestId("sysmap-inspector-controls");
     fireEvent.click(controlsBtn);
-    await waitFor(() => expect(document.getElementById("system-panel-controls")).toBeInTheDocument());
+    await waitFor(() => expect(document.getElementById("system-panel-nodes")).toBeInTheDocument());
 
     // Returning to Chat restores Companion | Focus switch
     fireEvent.click(screen.getByRole("tab", { name: /Chat/i }));

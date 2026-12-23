@@ -3554,7 +3554,7 @@ dependencies = [
 
 [[package]]
 name = "seraph-app"
-version = "2026.12.8"
+version = "2026.12.9"
 dependencies = [
  "base64 0.22.1",
  "cpal",
@@ -3575,7 +3575,7 @@ dependencies = [
 
 [[package]]
 name = "seraph-core"
-version = "2026.12.8"
+version = "2026.12.9"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3597,7 +3597,7 @@ dependencies = [
 
 [[package]]
 name = "seraph-daemon"
-version = "2026.12.8"
+version = "2026.12.9"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3620,7 +3620,7 @@ dependencies = [
 
 [[package]]
 name = "seraph-mcp-host"
-version = "2026.12.8"
+version = "2026.12.9"
 dependencies = [
  "axum",
  "clap",
@@ -3640,7 +3640,7 @@ dependencies = [
 
 [[package]]
 name = "seraph-protocol"
-version = "2026.12.8"
+version = "2026.12.9"
 dependencies = [
  "regex",
  "serde",

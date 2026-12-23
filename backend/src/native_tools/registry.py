@@ -488,11 +488,17 @@ TOOL_METADATA: dict[str, dict] = {
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["owner_private_read"],
     },
-    # P6 multi-device mesh tool
+    # P6 multi-device mesh tools
     "device_mesh_list": {
         "description": "List paired devices, liveness status, platform, and advertised MCP servers (read-only)",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["local_compute"],
+    },
+    "node_invoke": {
+        "description": "Invoke a configured MCP tool on a specific paired mesh node with exact-digest approval governance",
+        "policy_modes": ["balanced", "full"],
+        "approval_behavior": "never",
+        "execution_boundaries": ["node_mesh_dispatch", "external_mcp"],
     },
     # Release 3 S2 governed write bus tools (#1683, ADR-044)
     "draft_external_action": {

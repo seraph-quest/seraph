@@ -1,10 +1,11 @@
-"""Read-only device mesh inventory tool for chat."""
+"""Device mesh inventory and governed targeted node invocation tools for chat."""
 
 from __future__ import annotations
 
 import asyncio
 import concurrent.futures
 import contextvars
+import hashlib
 import json
 from collections.abc import Coroutine
 from dataclasses import dataclass
@@ -14,12 +15,30 @@ from typing import Any, TypeVar
 from smolagents import tool  # type: ignore[import-untyped]
 from sqlmodel import col, select
 
-from src.approval.runtime import get_current_session_id, get_current_trust_principal
+from src.approval.repository import approval_repository, fingerprint_tool_call
+from src.approval.runtime import (
+    get_current_session_id,
+    get_current_trust_principal,
+)
 from src.auth.service import AuthenticatedOperator, local_root_marker_valid
 from src.db import engine as db_engine
 from src.db.models import OperatorIdentity, OperatorSession
-from src.nodes.mesh import build_device_mesh
+from src.nodes.mesh import (
+    MAX_DISPATCH_ARGS_BYTES,
+    MeshDispatchAction,
+    MeshError,
+    MeshNodeKind,
+    MeshNodeStatus,
+    _has_sensitive_arg,
+    build_device_mesh,
+    dispatch_to_mesh_node,
+    validate_edge_server_pinning,
+)
+from src.runtime_plugins.external_adapters import agent_tools_available
 from src.security.trust_contract import AuthorityGrant, PrincipalType
+from src.tools.mcp_manager import mcp_manager
+from src.tools.policy import get_current_mcp_policy_mode
+from src.tools.sensitive_arguments import withheld_paths
 from src.utils.clock import get_clock
 
 T = TypeVar("T")
@@ -132,3 +151,267 @@ def device_mesh_list() -> str:
     verified = _require_operator()
     snapshot = build_device_mesh(verified.operator)
     return json.dumps(snapshot.to_dict(), ensure_ascii=False)
+
+
+def _node_invoke_error(code: str, message: str) -> str:
+    return json.dumps(
+        {
+            "status": "refused",
+            "reason_code": code,
+            "message": message,
+        },
+        ensure_ascii=False,
+    )
+
+
+def _node_invoke_digest(
+    node_id: str,
+    server_name: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> tuple[str, str]:
+    canonical_payload = json.dumps(
+        {
+            "node_id": node_id,
+            "server_name": server_name,
+            "tool_name": tool_name,
+            "arguments": arguments,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    payload_digest = hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
+    fingerprint = fingerprint_tool_call(
+        "node_invoke",
+        {
+            "node_id": node_id,
+            "server_name": server_name,
+            "tool_name": tool_name,
+            "payload_digest": payload_digest,
+        },
+    )
+    return payload_digest, fingerprint
+
+
+async def node_invoke_async(
+    *,
+    operator: AuthenticatedOperator,
+    conversation_session_id: str,
+    node_id: str,
+    server_name: str,
+    tool_name: str,
+    arguments: str = "{}",
+    confirmed: bool = False,
+    approval_id: str = "",
+    idempotency_key: str = "",
+) -> str:
+    """Governed async execution path for ``node_invoke`` with exact-digest ADR-044 approval."""
+    clean_node = str(node_id or "").strip()
+    clean_server = str(server_name or "").strip()
+    clean_tool = str(tool_name or "").strip()
+    clean_approval_id = str(approval_id or "").strip()
+    clean_idem = str(idempotency_key or "").strip()
+
+    if not clean_node:
+        return _node_invoke_error("node_id_required", "node_id is required.")
+    if not clean_server:
+        return _node_invoke_error("server_name_required", "server_name is required.")
+    if not clean_tool:
+        return _node_invoke_error("tool_name_required", "tool_name is required.")
+
+    raw_args = (arguments or "{}").strip() or "{}"
+    try:
+        parsed_args = json.loads(raw_args)
+    except (TypeError, ValueError):
+        return _node_invoke_error("node_dispatch_args_invalid", "arguments must be a valid JSON object.")
+    if not isinstance(parsed_args, dict):
+        return _node_invoke_error("node_dispatch_args_invalid", "arguments must be a JSON object.")
+    try:
+        encoded_args = json.dumps(parsed_args, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        return _node_invoke_error("node_dispatch_args_invalid", "arguments contain non-serializable values.")
+    if len(encoded_args) > MAX_DISPATCH_ARGS_BYTES:
+        return _node_invoke_error("node_dispatch_payload_too_large", "arguments exceed 16 KiB limit.")
+    # Enforce full relay envelope size bound before creating or consuming any approval.
+    envelope_probe: dict[str, Any] = {
+        "server": clean_server,
+        "tool": clean_tool,
+        "arguments": parsed_args,
+    }
+    if clean_idem:
+        envelope_probe["idempotency_key"] = clean_idem
+    encoded_envelope = json.dumps(
+        envelope_probe,
+        sort_keys=True,
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    if len(encoded_envelope) > MAX_DISPATCH_ARGS_BYTES:
+        return _node_invoke_error("node_dispatch_payload_too_large", "relay envelope exceeds 16 KiB limit.")
+    if withheld_paths(parsed_args) or _has_sensitive_arg(parsed_args):
+        return _node_invoke_error("node_dispatch_sensitive_args_forbidden", "arguments contain sensitive paths or secrets.")
+
+    snapshot = build_device_mesh(operator)
+    target = next((n for n in snapshot.nodes if n.node_id == clean_node), None)
+    if target is None:
+        return _node_invoke_error("node_not_found", f"Node '{clean_node}' is not available to this operator.")
+    if target.revoked or not target.paired:
+        return _node_invoke_error("node_not_paired", f"Node '{clean_node}' is not paired or has been revoked.")
+    if not target.can_dispatch:
+        return _node_invoke_error("node_dispatch_forbidden", f"Node '{clean_node}' does not accept dispatch.")
+    if target.status is not MeshNodeStatus.ONLINE:
+        return _node_invoke_error("node_offline", f"Node '{clean_node}' is currently {target.status.value}.")
+
+    if target.kind is MeshNodeKind.DESKTOP_DAEMON:
+        pinned = mcp_manager.server_target_node_id(clean_server)
+        if pinned is not None and pinned != target.node_id:
+            return _node_invoke_error(
+                "node_target_mismatch",
+                f"Server '{clean_server}' is pinned to node '{pinned}', not '{target.node_id}'.",
+            )
+    if clean_server not in target.mcp_servers:
+        return _node_invoke_error(
+            "node_dispatch_server_not_on_node",
+            f"MCP server '{clean_server}' is not configured or advertised on node '{clean_node}'.",
+        )
+    if target.kind is MeshNodeKind.DESKTOP_DAEMON:
+        try:
+            validate_edge_server_pinning(target, snapshot, clean_server)
+        except MeshError as exc:
+            return _node_invoke_error(exc.code, f"Edge server pinning check failed: {exc.code}.")
+
+    if not agent_tools_available():
+        return _node_invoke_error("mcp_adapter_seam_closed", "MCP adapter seam is closed.")
+
+    policy_mode = get_current_mcp_policy_mode()
+    if policy_mode == "disabled":
+        return _node_invoke_error("mcp_policy_disabled", "MCP policy is disabled.")
+
+    always_asks = bool(mcp_manager.tool_always_asks(clean_server, clean_tool))
+    payload_digest, fingerprint = _node_invoke_digest(
+        clean_node,
+        clean_server,
+        clean_tool,
+        parsed_args,
+    )
+
+    approved_consumed = False
+    if clean_approval_id:
+        if not conversation_session_id:
+            return _node_invoke_error(
+                "approval_invalid_or_not_approved",
+                "Active conversation session is required to consume an approval.",
+            )
+        async with db_engine.get_session() as db:
+            approved_consumed = await approval_repository.consume_exact_in_session(
+                db,
+                clean_approval_id,
+                tool_name="node_invoke",
+                fingerprint=fingerprint,
+                owner_principal_id=operator.principal.principal_id,
+                operator_session_id=operator.session_id,
+                conversation_id=conversation_session_id,
+            )
+        if not approved_consumed:
+            return _node_invoke_error(
+                "approval_invalid_or_not_approved",
+                "Provided approval_id is missing, unapproved, expired, already consumed, or does not match this exact call.",
+            )
+    elif policy_mode == "approval" or always_asks or not confirmed:
+        pending = await approval_repository.get_or_create_pending(
+            session_id=conversation_session_id,
+            tool_name="node_invoke",
+            risk_level="high",
+            summary=f"Invoke {clean_server}:{clean_tool} on {target.label} ({clean_node})",
+            fingerprint=fingerprint,
+            details={
+                "conversation_id": conversation_session_id,
+                "owner_principal_id": operator.principal.principal_id,
+                "operator_session_id": operator.session_id,
+                "node_id": clean_node,
+                "node_label": target.label,
+                "server_name": clean_server,
+                "tool_name": clean_tool,
+                "payload_digest": payload_digest,
+                "risk_level": "high",
+            },
+        )
+        return json.dumps(
+            {
+                "status": "approval_required",
+                "approval_id": pending.id,
+                "payload_digest": payload_digest,
+                "fingerprint": fingerprint,
+                "node_id": clean_node,
+                "node_label": target.label,
+                "server_name": clean_server,
+                "tool_name": clean_tool,
+                "reason_code": "node_dispatch_approval_required",
+                "message": (
+                    f"Operator approval is required before running {clean_server}:{clean_tool} "
+                    f"on {target.label} ({clean_node})."
+                ),
+            },
+            ensure_ascii=False,
+        )
+
+    try:
+        result = await dispatch_to_mesh_node(
+            operator,
+            clean_node,
+            action=MeshDispatchAction.MCP_TOOL,
+            server_name=clean_server,
+            tool_name=clean_tool,
+            arguments=parsed_args,
+            confirmed=True,
+            idempotency_key=clean_idem or None,
+            allow_approval_bypass=approved_consumed,
+        )
+    except MeshError as exc:
+        return _node_invoke_error(exc.code, f"Node dispatch failed: {exc.code}.")
+
+    return json.dumps(result.to_dict(), ensure_ascii=False)
+
+
+@tool
+def node_invoke(
+    node_id: str,
+    server_name: str,
+    tool_name: str,
+    arguments: str = "{}",
+    confirmed: bool = False,
+    approval_id: str = "",
+    idempotency_key: str = "",
+) -> str:
+    """Invoke a configured MCP tool on a specific paired mesh node (Core or Edge).
+
+    When MCP policy requires approval, tool_always_asks is set, or confirmed is False,
+    creates an exact-digest ApprovalRequest (ADR-044) and returns a structured
+    approval_required payload instead of failing with HTTP 403.
+
+    Args:
+        node_id: Target node identifier from device_mesh_list (e.g. 'core-host' or 'mac-1').
+        server_name: Configured MCP server name hosted on the target node.
+        tool_name: Tool name exposed by that MCP server.
+        arguments: JSON object string of arguments for the tool (max 16 KiB).
+        confirmed: Explicit confirmation flag (ignored when policy requires approval).
+        approval_id: Approved exact-digest approval request ID from a prior approval_required response.
+        idempotency_key: Optional idempotency key for write-ahead in_doubt protection on edge calls.
+    """
+    verified = _require_operator()
+    session_id = str(get_current_session_id() or "").strip()
+    return _run(
+        node_invoke_async(
+            operator=verified.operator,
+            conversation_session_id=session_id,
+            node_id=node_id,
+            server_name=server_name,
+            tool_name=tool_name,
+            arguments=arguments,
+            confirmed=confirmed,
+            approval_id=approval_id,
+            idempotency_key=idempotency_key,
+        )
+    )

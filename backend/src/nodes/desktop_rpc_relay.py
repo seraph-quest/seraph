@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
+import os
+import re
+import tempfile
 from collections import OrderedDict, deque
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -12,9 +16,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import timedelta, timezone
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from config.settings import settings
 from src.utils.clock import get_clock
 
 DEFAULT_RPC_TIMEOUT_SECONDS = 30.0
@@ -22,7 +28,170 @@ MAX_PENDING_PER_NODE = 16
 MAX_POLL_WAIT_SECONDS = 25.0
 MAX_WAITERS_PER_NODE = 8
 MAX_COMPLETED_TRACKED = 512
+MAX_RPC_ARGS_BYTES = 16 * 1024
 MAX_RESULT_PAYLOAD_BYTES = 256 * 1024
+_MAX_RESOLVED_LEDGER_FILES = 200
+_SAFE_LEDGER_ID_RE = re.compile(r"^[0-9A-Za-z_-]{1,128}$")
+_SAFE_IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+
+
+class NodeRpcMethod(StrEnum):
+    DESKTOP_READ_TREE = "desktop.read_tree"
+    DESKTOP_PERFORM_ACTION = "desktop.perform_action"
+    DESKTOP_FRONTMOST_APP = "desktop.frontmost_app"
+    EDGE_PROBE_CAPABILITIES = "edge.probe_capabilities"
+    EDGE_MCP_CALL_TOOL = "edge.mcp_call_tool"
+
+
+ALLOWED_NODE_RPC_METHODS: frozenset[str] = frozenset(m.value for m in NodeRpcMethod)
+
+
+class NodeRpcLedgerStatus(StrEnum):
+    IN_DOUBT = "in_doubt"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    TIMED_OUT = "timed_out"
+
+
+def _ledger_dir(*, create: bool = False) -> Path:
+    from src.workspace import canonical_workspace_root
+
+    root = canonical_workspace_root(settings.workspace_dir)
+    artifacts_dir = root / "artifacts"
+    ledger_dir = artifacts_dir / "node-rpc-ledger"
+    for ancestor in (artifacts_dir, ledger_dir):
+        if ancestor.is_symlink():
+            raise ValueError("node-rpc-ledger path must not traverse a symlink")
+    if create:
+        ledger_dir.mkdir(parents=True, exist_ok=True)
+        for ancestor in (artifacts_dir, ledger_dir):
+            if ancestor.is_symlink():
+                raise ValueError("node-rpc-ledger path must not traverse a symlink")
+    if ledger_dir.exists():
+        resolved = ledger_dir.resolve()
+        if not resolved.is_relative_to(root):
+            raise ValueError("node-rpc-ledger path escapes canonical workspace root")
+    return ledger_dir
+
+
+def _prune_resolved_ledger_files(directory: Path) -> None:
+    resolved_files: list[tuple[float, Path]] = []
+    for path in directory.glob("*.json"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        if parsed.get("status") == NodeRpcLedgerStatus.IN_DOUBT.value:
+            continue
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        resolved_files.append((mtime, path))
+    if len(resolved_files) <= _MAX_RESOLVED_LEDGER_FILES:
+        return
+    resolved_files.sort(key=lambda item: item[0])
+    for _mtime, old_path in resolved_files[: len(resolved_files) - _MAX_RESOLVED_LEDGER_FILES]:
+        try:
+            if not old_path.is_symlink():
+                old_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _write_ledger_record(request_id: str, record: dict[str, Any]) -> None:
+    if not _SAFE_LEDGER_ID_RE.fullmatch(request_id):
+        return
+    directory = _ledger_dir(create=True)
+    dir_resolved = directory.resolve()
+    target = directory / f"{request_id}.json"
+    if target.is_symlink():
+        raise ValueError("node-rpc-ledger target must not be a symlink")
+    if not target.resolve().is_relative_to(dir_resolved):
+        raise ValueError("node-rpc-ledger target escapes ledger directory")
+    encoded = json.dumps(record, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".nrpc-", suffix=".tmp", dir=str(directory))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    if record.get("status") != NodeRpcLedgerStatus.IN_DOUBT.value:
+        _prune_resolved_ledger_files(directory)
+
+
+def get_node_rpc_ledger_entry(request_id: str) -> dict[str, Any] | None:
+    """Read one persisted write-ahead ledger record by ``request_id``."""
+    if not _SAFE_LEDGER_ID_RE.fullmatch(request_id):
+        return None
+    try:
+        directory = _ledger_dir(create=False)
+    except ValueError:
+        return None
+    if not directory.is_dir():
+        return None
+    target = directory / f"{request_id}.json"
+    if not target.is_file() or target.is_symlink():
+        return None
+    try:
+        if not target.resolve().is_relative_to(directory.resolve()):
+            return None
+        parsed = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def list_in_doubt_node_rpc_calls(
+    *,
+    owner_principal_id: str,
+    node_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return persisted ``in_doubt`` edge MCP calls for ``owner_principal_id`` (survives Core restart)."""
+    owner = owner_principal_id.strip()
+    clean_node = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
+    if not owner:
+        return []
+    try:
+        directory = _ledger_dir(create=False)
+    except ValueError:
+        return []
+    if not directory.is_dir():
+        return []
+    dir_resolved = directory.resolve()
+    records: list[dict[str, Any]] = []
+    for path in sorted(directory.glob("*.json")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            if not path.resolve().is_relative_to(dir_resolved):
+                continue
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        if parsed.get("status") != NodeRpcLedgerStatus.IN_DOUBT.value:
+            continue
+        if str(parsed.get("owner_principal_id") or "").strip() != owner:
+            continue
+        if clean_node is not None and str(parsed.get("node_id") or "").strip() != clean_node:
+            continue
+        records.append(parsed)
+    return records
 
 _ACTIVE_RPC_OWNER: ContextVar[str | None] = ContextVar(
     "desktop_rpc_relay_active_owner",
@@ -217,7 +386,7 @@ class DesktopRpcRelay:
         owner_principal_id: str | None = None,
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
-        """Enqueue one desktop RPC request for a paired node and await its response."""
+        """Enqueue one typed node RPC request for a paired node and await its response."""
         from src.nodes.mesh import MeshError
 
         owner = (owner_principal_id or _ACTIVE_RPC_OWNER.get() or "").strip()
@@ -226,10 +395,21 @@ class DesktopRpcRelay:
         node_id = str(getattr(node, "node_id", "") or "").strip()
         if not node_id:
             raise MeshError("node_desktop_rpc_node_required", status_code=400)
+        if method not in ALLOWED_NODE_RPC_METHODS:
+            raise MeshError("node_rpc_method_forbidden", status_code=403)
+        if not isinstance(params, dict):
+            raise MeshError("node_dispatch_args_invalid", status_code=400)
+        try:
+            encoded_params = json.dumps(params, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise MeshError("node_dispatch_args_invalid", status_code=400) from exc
+        if len(encoded_params) > MAX_RPC_ARGS_BYTES:
+            raise MeshError("node_dispatch_payload_too_large", status_code=413)
 
         clock = get_clock()
         now_mono = clock.monotonic()
         now_wall = clock.now(timezone.utc)
+        now_iso = now_wall.isoformat().replace("+00:00", "Z")
         self._prune_expired(now_mono)
 
         key = (owner, node_id)
@@ -246,6 +426,43 @@ class DesktopRpcRelay:
         expires_at = (now_wall + timedelta(seconds=timeout)).isoformat().replace("+00:00", "Z")
         raw_token = params.get("approval_token") if isinstance(params, dict) else None
         approval_token = raw_token if isinstance(raw_token, str) and raw_token else None
+
+        is_edge_mcp = method == NodeRpcMethod.EDGE_MCP_CALL_TOOL.value
+        ledger_record: dict[str, Any] | None = None
+        if is_edge_mcp:
+            raw_idem = params.get("idempotency_key")
+            clean_idem: str | None = None
+            if raw_idem is not None:
+                if not isinstance(raw_idem, str):
+                    raise MeshError("node_rpc_idempotency_key_invalid", status_code=400)
+                stripped_idem = raw_idem.strip()
+                if stripped_idem:
+                    from src.tools.sensitive_arguments import looks_secret_bearing
+
+                    if (
+                        not _SAFE_IDEMPOTENCY_KEY_RE.fullmatch(stripped_idem)
+                        or looks_secret_bearing(stripped_idem)
+                    ):
+                        raise MeshError("node_rpc_idempotency_key_invalid", status_code=400)
+                    clean_idem = stripped_idem
+            if clean_idem is not None:
+                for existing in list_in_doubt_node_rpc_calls(owner_principal_id=owner, node_id=node_id):
+                    if existing.get("idempotency_key") == clean_idem:
+                        raise MeshError("node_rpc_in_doubt", status_code=409)
+            ledger_record = {
+                "request_id": request_id,
+                "owner_principal_id": owner,
+                "node_id": node_id,
+                "method": method,
+                "server_name": str(params.get("server") or "")[:64],
+                "tool_name": str(params.get("tool") or "")[:128],
+                "args_digest": hashlib.sha256(encoded_params).hexdigest(),
+                "idempotency_key": clean_idem,
+                "status": NodeRpcLedgerStatus.IN_DOUBT.value,
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+            _write_ledger_record(request_id, ledger_record)
 
         loop = asyncio.get_running_loop()
         future: asyncio.Future[dict[str, Any]] = loop.create_future()
@@ -270,8 +487,27 @@ class DesktopRpcRelay:
         try:
             return await clock.wait_for(future, timeout=timeout)
         except TimeoutError as exc:
+            if ledger_record is not None:
+                # If already delivered to the daemon, keep status=in_doubt so Core
+                # never silently replays an uncertain remote mutation.
+                if not entry.delivered:
+                    ledger_record["status"] = NodeRpcLedgerStatus.TIMED_OUT.value
+                    ledger_record["updated_at"] = (
+                        get_clock().now(timezone.utc).isoformat().replace("+00:00", "Z")
+                    )
+                    _write_ledger_record(request_id, ledger_record)
             raise MeshError("node_dispatch_timeout", status_code=504) from exc
         except asyncio.CancelledError as exc:
+            if ledger_record is not None and not entry.delivered:
+                ledger_record["status"] = (
+                    NodeRpcLedgerStatus.TIMED_OUT.value
+                    if entry.expired
+                    else NodeRpcLedgerStatus.FAILED.value
+                )
+                ledger_record["updated_at"] = (
+                    get_clock().now(timezone.utc).isoformat().replace("+00:00", "Z")
+                )
+                _write_ledger_record(request_id, ledger_record)
             if entry.expired:
                 raise MeshError("node_dispatch_timeout", status_code=504) from exc
             raise
@@ -417,6 +653,18 @@ class DesktopRpcRelay:
             entry.node_id,
             entry.expires_monotonic,
         )
+        if entry.method == NodeRpcMethod.EDGE_MCP_CALL_TOOL.value:
+            existing_ledger = get_node_rpc_ledger_entry(clean_request_id)
+            if existing_ledger is not None:
+                existing_ledger["status"] = (
+                    NodeRpcLedgerStatus.COMPLETED.value
+                    if response.get("status") == "ok"
+                    else NodeRpcLedgerStatus.FAILED.value
+                )
+                existing_ledger["updated_at"] = (
+                    get_clock().now(timezone.utc).isoformat().replace("+00:00", "Z")
+                )
+                _write_ledger_record(clean_request_id, existing_ledger)
         _resolve_future_result(entry.loop, entry.future, dict(response))
         return DesktopRpcSubmitStatus.ACCEPTED
 
@@ -445,6 +693,7 @@ def reset_desktop_rpc_relay() -> None:
 
 
 __all__ = [
+    "ALLOWED_NODE_RPC_METHODS",
     "DEFAULT_RPC_TIMEOUT_SECONDS",
     "DesktopRpcRelay",
     "DesktopRpcSubmitStatus",
@@ -452,8 +701,13 @@ __all__ = [
     "MAX_PENDING_PER_NODE",
     "MAX_POLL_WAIT_SECONDS",
     "MAX_RESULT_PAYLOAD_BYTES",
+    "MAX_RPC_ARGS_BYTES",
     "MAX_WAITERS_PER_NODE",
+    "NodeRpcLedgerStatus",
+    "NodeRpcMethod",
     "bind_desktop_rpc_owner",
     "desktop_rpc_relay",
+    "get_node_rpc_ledger_entry",
+    "list_in_doubt_node_rpc_calls",
     "reset_desktop_rpc_relay",
 ]

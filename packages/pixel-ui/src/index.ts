@@ -65,6 +65,13 @@ export {
   type DeviceMeshGridProps,
 } from "./components/DeviceMeshGrid";
 export {
+  AddCapabilityWizard,
+  CAPABILITY_TEMPLATES,
+  CapabilityTemplateId,
+  type AddCapabilityWizardProps,
+  type CapabilityTemplateSpec,
+} from "./components/AddCapabilityWizard";
+export {
   SetupWizardModal,
   type SetupWizardModalProps,
 } from "./components/SetupWizardModal";

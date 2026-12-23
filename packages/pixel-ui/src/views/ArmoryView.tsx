@@ -32,6 +32,7 @@ import {
 import { humanizeError, humanizeToolName } from "../lib/humanErrors";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "../components/primitives";
 import { DeviceMeshGrid } from "../components/DeviceMeshGrid";
+import { AddCapabilityWizard } from "../components/AddCapabilityWizard";
 import { SkillDiffReviewer } from "../components/SkillDiffReviewer";
 import { SpecialistTeamPanel } from "../components/SpecialistTeamPanel";
 import { SystemMapCanvas } from "../components/SystemMapCanvas";
@@ -377,6 +378,7 @@ export function ArmoryView({
   const [reminderEnabled, setReminderEnabled] = useState(false);
   const [isMobilePaired, setIsMobilePaired] = useState(false);
   const [pairingChecked, setPairingChecked] = useState(() => !bridge.getMobilePairingStatus);
+  const [addCapabilityOpen, setAddCapabilityOpen] = useState(false);
   useEffect(() => {
     setPairingChecked(!bridge.getMobilePairingStatus);
   }, [bridge]);
@@ -1580,7 +1582,25 @@ export function ArmoryView({
       >
         {statusMessage ? <div className="px-muted">{statusMessage}</div> : null}
         {pairingChecked && !isMobilePaired ? (
-          <DeviceMeshGrid bridge={bridge} mobileLocked={false} />
+          <>
+            <div className="px-row-between">
+              <span className="px-label">Nodes &amp; Capabilities</span>
+              <PixelButton
+                variant={ButtonVariant.Primary}
+                data-testid="armory-add-capability-btn"
+                onClick={() => setAddCapabilityOpen(true)}
+              >
+                <span>+ Add Capability</span>
+              </PixelButton>
+            </div>
+            <DeviceMeshGrid bridge={bridge} mobileLocked={false} />
+            <AddCapabilityWizard
+              bridge={bridge}
+              open={addCapabilityOpen}
+              onClose={() => setAddCapabilityOpen(false)}
+              onOpenSettings={onOpenSettings}
+            />
+          </>
         ) : null}
         {edgeStatus.platform !== HostPlatform.Web ? (
         <PixelFrame className="px-card" data-testid="native-edge-panel">

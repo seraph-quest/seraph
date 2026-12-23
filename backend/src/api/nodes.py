@@ -1463,6 +1463,7 @@ class MeshDispatchRequest(BaseModel):
 
     action: str = Field(min_length=1, max_length=32)
     tool_name: str | None = Field(default=None, max_length=128)
+    server_name: str | None = Field(default=None, max_length=64)
     arguments: dict[str, Any] = Field(default_factory=dict)
     confirmed: bool = False
 
@@ -1473,6 +1474,22 @@ async def get_device_mesh(request: Request, response: Response):
 
     operator, _ = _require_desktop_pairing_operator(request, response)
     return build_device_mesh(operator).to_dict()
+
+
+@router.post("/nodes/mesh/{node_id}/probe")
+async def probe_mesh_node_endpoint(
+    node_id: str,
+    request: Request,
+    response: Response,
+):
+    """Explicit operator-triggered capability probe for one node (zero startup probing)."""
+    from src.nodes.mesh import MeshError, probe_mesh_node
+
+    operator, _ = _require_desktop_pairing_operator(request, response)
+    try:
+        return await probe_mesh_node(operator, node_id)
+    except MeshError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code}) from None
 
 
 @router.post("/nodes/mesh/{node_id}/dispatch")
@@ -1495,6 +1512,7 @@ async def dispatch_mesh_node(
             node_id,
             action=parsed_action,
             tool_name=body.tool_name,
+            server_name=body.server_name,
             arguments=body.arguments,
             confirmed=body.confirmed,
         )

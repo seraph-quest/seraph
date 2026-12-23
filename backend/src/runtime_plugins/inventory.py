@@ -1039,6 +1039,7 @@ ENV_READS: Mapping[str, tuple[str, str]] = MappingProxyType({
     "GUNICORN_CMD_ARGS": ("server_process", "auth startup validation of the worker count"),
     "DBUS_SESSION_BUS_ADDRESS": ("platform", "passed through to the GitHub CLI's credential helper"),
     "XDG_CONFIG_HOME": ("platform", "the GitHub CLI's configuration directory"),
+    "GH_CONFIG_DIR": ("path", "GitHub CLI configuration directory checked statically for hosts.yml readiness"),
     "XDG_RUNTIME_DIR": ("platform", "the GitHub CLI's runtime directory"),
     "PLAYWRIGHT_BROWSERS_PATH": ("platform", "where the browser runtime is installed"),
 })

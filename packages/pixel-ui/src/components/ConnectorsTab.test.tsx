@@ -670,4 +670,55 @@ describe("ConnectorsTab", () => {
       expect(screen.queryByTestId("connector-grant-form-c-slack-1")).not.toBeInTheDocument(),
     );
   });
+
+  it("qualifies gh auth login copy with the Seraph host and shows plain-English ownership guidance", async () => {
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/capabilities/github/activity") {
+        return jsonResp({
+          source: { state: "not_connected", revision: 0 },
+          ownership_required: true,
+          message: "This login has no ownership identity.",
+        });
+      }
+      if (path === "/api/capabilities/github/activity/gh/check") {
+        return jsonResp({ ok: true });
+      }
+      if (path === "/api/connectors") return jsonResp({ connectors: [] });
+      if (path === "/api/connectors/mcp") return jsonResp({ cards: [] });
+      if (path === "/api/capabilities/mail/connections") return jsonResp({ connections: [] });
+      if (path === "/api/capabilities/mail/read-consents") return jsonResp({ consents: [] });
+      if (path === "/api/calendar/connections") return jsonResp({ connections: [] });
+      if (path === "/api/capabilities/forgejo/connection") return jsonResp({ configured: false, revision: 0, state: "configured" });
+      if (path === "/api/telegram/status") return jsonResp({ configured: false, pairing_state: "unpaired" });
+      if (path === "/api/telegram/outbox") return jsonResp({ outbox: [] });
+      return jsonResp({}, 200);
+    });
+
+    const bridge = makeBridge({
+      apiFetch,
+      getEdgeStatus: async () => ({
+        platform: HostPlatform.TauriMacos,
+        audioOwnership: AudioOwnership.Native,
+        sttMode: "apple_speech_on_device" as never,
+        whisperkitAvailable: false,
+        appleSpeechAvailable: true,
+        edgePaired: true,
+        edgeDaemonRunning: true,
+        mcpBridgeRunning: false,
+        backendOrigin: "https://jupyter.ts.net",
+        hotkey: "Option+Space",
+        lastHudPopMs: null,
+      }),
+    });
+
+    render(<ConnectorsTab bridge={bridge} />);
+    const guidance = await screen.findByTestId("github-ownership-guidance");
+    expect(guidance.textContent).toContain("Sign in with your recovery code");
+    expect(guidance.textContent).not.toContain("bar above the cockpit");
+
+    const ghCard = screen.getByTestId("connector-card-github");
+    fireEvent.click(within(ghCard).getByRole("button", { name: "Check gh login" }));
+    const notice = await screen.findByTestId("connectors-notice");
+    expect(notice.textContent).toContain("Checked gh login on Seraph host (jupyter.ts.net).");
+  });
 });

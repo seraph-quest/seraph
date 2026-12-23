@@ -688,6 +688,7 @@ export function SeraphPixelApp({
                     snapshot={snapshot}
                     companionState={companionState}
                     rms={snapshot.voiceRms}
+                    paused={activeView !== RpgView.Sanctum}
                     pendingApprovalsCount={pendingApprovalsCount}
                     onOpenControls={() => navigateToView(RpgView.Armory)}
                     onOpenSettings={

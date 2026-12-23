@@ -29,6 +29,7 @@ export interface SystemMapCanvasProps {
   variant?: SystemMapVariant;
   companionState?: CompanionState;
   rms?: number;
+  paused?: boolean;
   onOpenControls?: () => void;
   onOpenSettings?: (section?: SettingsSection, focusTarget?: string) => void;
   className?: string;
@@ -281,12 +282,27 @@ export function SystemMapCanvas({
   variant = SystemMapVariant.SystemPanel,
   companionState,
   rms = 0,
+  paused = false,
   onOpenControls,
   onOpenSettings,
   className,
 }: SystemMapCanvasProps) {
   const isCompanionCanvas = variant === SystemMapVariant.CompanionCanvas;
   const clampedRms = Number.isFinite(rms) ? Math.min(1, Math.max(0, rms)) : 0;
+  const [documentVisible, setDocumentVisible] = useState(
+    () => (typeof document === "undefined" ? true : document.visibilityState !== "hidden"),
+  );
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisibilityChange = () => {
+      setDocumentVisible(document.visibilityState !== "hidden");
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+
+  const effectivePaused = paused || !documentVisible;
   const [bridgeSnapshot, setBridgeSnapshot] = useState<ChatSnapshot | undefined>(() =>
     bridge?.getSnapshot(),
   );
@@ -836,6 +852,7 @@ export function SystemMapCanvas({
       className={rootClassName}
       data-testid="system-map-canvas"
       data-variant={variant}
+      data-paused={effectivePaused ? "true" : "false"}
     >
       <div className="px-sysmap-main">
         {!isCompanionCanvas ? toolbarEl : null}
@@ -1019,6 +1036,7 @@ export function SystemMapCanvas({
                 walkRangePx={0}
                 showGroundShadow={false}
                 showHalo={!isCompanionCanvas}
+                paused={effectivePaused}
               />
               {isCompanionCanvas ? (
                 <span className="px-sysmap-center-caption">

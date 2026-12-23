@@ -149,14 +149,17 @@ describe("Slice 10 consumer UX: prompt chips, starter packs, CAS tone presets, p
     });
 
     render(<ArmoryView bridge={bridge} currentTheme={ThemeMode.Paper} />);
+
+    // Plain-language STT options replace raw engine jargon on Nodes & Hardware.
+    await waitFor(() => expect(screen.getByText("Fast On-Device (Mac)")).toBeInTheDocument());
+    expect(screen.getByText("Apple Speech (On-Device)")).toBeInTheDocument();
+    expect(screen.getByText("Seraph Server Voice")).toBeInTheDocument();
+
+    // Switch to Starter Packs subtab for uniform responsive card grid.
+    fireEvent.click(screen.getByTestId("system-tab-starter-packs"));
     const card = await screen.findByTestId("starter-packs-card");
     expect(card).toHaveTextContent("Research Briefing");
     expect(card).toHaveTextContent("Requires install/approval: Fetch webpage");
-
-    // Plain-language STT options replace raw engine jargon.
-    expect(screen.getByText("Fast On-Device (Mac)")).toBeInTheDocument();
-    expect(screen.getByText("Apple Speech (On-Device)")).toBeInTheDocument();
-    expect(screen.getByText("Seraph Server Voice")).toBeInTheDocument();
 
     fireEvent.click(within(card).getByRole("button", { name: "Activate Pack" }));
     await waitFor(() => {
@@ -211,6 +214,7 @@ describe("Slice 10 consumer UX: prompt chips, starter packs, CAS tone presets, p
     });
 
     render(<ArmoryView bridge={bridge} currentTheme={ThemeMode.Paper} />);
+    fireEvent.click(screen.getByTestId("system-tab-starter-packs"));
     const card = await screen.findByTestId("starter-packs-card");
     fireEvent.click(within(card).getByRole("button", { name: "Activate Pack" }));
 
@@ -323,5 +327,29 @@ describe("Slice 10 consumer UX: prompt chips, starter packs, CAS tone presets, p
     await waitFor(() => {
       expect(within(picker).getByRole("alert")).toHaveTextContent(/server is starting up or unreachable/i);
     });
+  });
+
+  it("renders compact Web notice card with Setup Wizard CTA on Web Nodes & Hardware subtab", async () => {
+    const onRunSetupWizard = vi.fn();
+    const apiFetch = vi.fn(async () => new Response(JSON.stringify({}), { status: 200 }));
+    const bridge = makeBridge(apiFetch, {
+      platform: HostPlatform.Web,
+      getEdgeStatus: vi.fn(async () => ({ ...DEFAULT_EDGE_STATUS, platform: HostPlatform.Web })),
+    });
+
+    render(
+      <ArmoryView
+        bridge={bridge}
+        currentTheme={ThemeMode.Paper}
+        onRunSetupWizard={onRunSetupWizard}
+      />,
+    );
+
+    const notice = await screen.findByTestId("web-hardware-notice");
+    expect(notice).toHaveTextContent(/Running in the web browser/i);
+    expect(screen.queryByTestId("native-edge-panel")).not.toBeInTheDocument();
+
+    fireEvent.click(within(notice).getByRole("button", { name: "Run Setup Wizard" }));
+    expect(onRunSetupWizard).toHaveBeenCalledTimes(1);
   });
 });

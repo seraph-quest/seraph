@@ -159,6 +159,19 @@ function connectionBadgeTone(state?: string): BadgeTone {
   return BadgeTone.NeedsYou;
 }
 
+function extractSeraphHostLabel(origin?: string | null): string | null {
+  const raw = (origin ?? "").trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.trim();
+    if (!host || host === "tauri.localhost") return null;
+    return host;
+  } catch {
+    return null;
+  }
+}
+
 function isFutureIso(value?: string): boolean {
   if (!value) return false;
   const parsed = Date.parse(value);
@@ -185,6 +198,7 @@ export function ConnectorsTab({ bridge, focusTarget }: ConnectorsTabProps) {
 
   const [githubStatus, setGithubStatus] = useState<GitHubActivityStatus | null>(null);
   const [githubError, setGithubError] = useState<string | null>(null);
+  const [seraphHostLabel, setSeraphHostLabel] = useState<string | null>(null);
 
   const [forgejoStatus, setForgejoStatus] = useState<ForgejoConnectionStatus | null>(null);
   const [forgejoError, setForgejoError] = useState<string | null>(null);
@@ -239,6 +253,16 @@ export function ConnectorsTab({ bridge, focusTarget }: ConnectorsTabProps) {
     const isCurrent = () => seq === loadSeqRef.current;
     setLoading(true);
     try {
+      if (bridge.getEdgeStatus) {
+        try {
+          const edge = await bridge.getEdgeStatus();
+          if (isCurrent()) {
+            setSeraphHostLabel(extractSeraphHostLabel(edge?.backendOrigin));
+          }
+        } catch {
+          // Non-fatal host label lookup failure.
+        }
+      }
       const paired = await isMobilePairingActive(bridge);
       if (!isCurrent() || paired) return;
 
@@ -829,8 +853,18 @@ export function ConnectorsTab({ bridge, focusTarget }: ConnectorsTabProps) {
               <div className="px-muted">
                 {githubStatus.source?.identity_login
                   ? `Login: ${githubStatus.source.identity_login}`
-                  : githubStatus.message || "Run `gh auth login` on the Seraph host, then click Check gh login."}
+                  : githubStatus.ownership_required || /no ownership identity/i.test(githubStatus.message ?? "")
+                    ? "This sign-in is not yet linked to your operator ownership identity."
+                    : githubStatus.message
+                      || (seraphHostLabel
+                        ? `Run 'gh auth login' on your Seraph host (${seraphHostLabel}), then click Check gh login.`
+                        : "Run 'gh auth login' on your Seraph host (your Seraph server), then click Check gh login.")}
               </div>
+              {githubStatus.ownership_required || /no ownership identity/i.test(githubStatus.message ?? "") ? (
+                <div className="px-muted" role="note" data-testid="github-ownership-guidance">
+                  Sign in with your recovery code to restore an earlier ownership identity, or enroll ownership from a browser session connected to your Seraph host.
+                </div>
+              ) : null}
               <div className="px-row-gap">
                 <PixelButton
                   variant={ButtonVariant.Secondary}
@@ -844,8 +878,12 @@ export function ConnectorsTab({ bridge, focusTarget }: ConnectorsTabProps) {
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({ acknowledge_gh_login_check: true }),
                       },
-                      "Checked local gh login.",
-                      "Failed to check local gh login",
+                      seraphHostLabel
+                        ? `Checked gh login on Seraph host (${seraphHostLabel}).`
+                        : "Checked gh login on your Seraph host.",
+                      seraphHostLabel
+                        ? `Failed to check gh login on Seraph host (${seraphHostLabel})`
+                        : "Failed to check gh login on your Seraph host",
                       setGithubError,
                     )
                   }

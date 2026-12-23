@@ -363,7 +363,7 @@ async def test_targeted_dispatch_gates_redaction_and_offloop_execution(db, tmp_p
     main_thread_id = threading.get_ident()
 
     class _SyncTool:
-        name = "reminders_list"
+        name = "repo_search"
 
         def forward(self, **kwargs):
             caller_thread_ids.append(threading.get_ident())
@@ -371,7 +371,7 @@ async def test_targeted_dispatch_gates_redaction_and_offloop_execution(db, tmp_p
 
     monkeypatch.setattr(
         "src.nodes.mesh.mcp_manager.get_server_tools",
-        lambda name: [_SyncTool()] if name == "apple-edge" else [SimpleNamespace(name="repo_search")],
+        lambda name: [SimpleNamespace(name="reminders_list")] if name == "apple-edge" else [_SyncTool()],
     )
     monkeypatch.setattr("src.nodes.mesh.get_current_mcp_policy_mode", lambda: "full")
 
@@ -449,7 +449,31 @@ async def test_targeted_dispatch_gates_redaction_and_offloop_execution(db, tmp_p
         await dispatch_to_mesh_node(alice, "mac-alice-1", action=MeshDispatchAction.MCP_TOOL, tool_name="repo_search", confirmed=True)
     assert exc.value.code == "node_dispatch_tool_not_on_node"
 
-    # Default sync forward() runs off the event-loop thread and redacts secrets in output
+    # Core host default sync forward() runs off the event-loop thread and redacts secrets in output
+    core_res = await dispatch_to_mesh_node(
+        alice,
+        "core-host",
+        action=MeshDispatchAction.MCP_TOOL,
+        tool_name="repo_search",
+        arguments={"limit": 5, "task": "task-123", "author": "alice", "value": "hello", "header": "Title"},
+        confirmed=True,
+    )
+    assert core_res.status is MeshDispatchStatus.COMPLETED
+    assert core_res.server_name == "github"
+    assert caller_thread_ids and caller_thread_ids[0] != main_thread_id
+    parsed_core = json.loads(core_res.output or "{}")
+    assert parsed_core == {"token": "[redacted]", "items": 5}
+
+    # Desktop daemon routes through the relay (edge.mcp_call_tool) and redacts secrets in output
+    relay_calls: list[tuple[str, str, dict]] = []
+
+    async def _fake_relay(node, method, params):
+        relay_calls.append((node.node_id, method, params))
+        return {
+            "status": "ok",
+            "result": {"token": "sk-testsecret1234567890", "items": params["arguments"].get("limit", 0)},
+        }
+
     res = await dispatch_to_mesh_node(
         alice,
         "mac-alice-1",
@@ -457,10 +481,12 @@ async def test_targeted_dispatch_gates_redaction_and_offloop_execution(db, tmp_p
         tool_name="reminders_list",
         arguments={"limit": 5, "task": "task-123", "author": "alice", "value": "hello", "header": "Title"},
         confirmed=True,
+        rpc_caller=_fake_relay,
     )
     assert res.status is MeshDispatchStatus.COMPLETED
     assert res.server_name == "apple-edge"
-    assert caller_thread_ids and caller_thread_ids[0] != main_thread_id
+    assert relay_calls and relay_calls[0][0] == "mac-alice-1"
+    assert relay_calls[0][1] == "edge.mcp_call_tool"
     parsed_out = json.loads(res.output or "{}")
     assert parsed_out == {"token": "[redacted]", "items": 5}
 

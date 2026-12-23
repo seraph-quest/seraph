@@ -86,6 +86,7 @@ _RAW_SECRET_VALUE_PREFIXES = (
     "bearer ",
 )
 _MAX_PLUGINS_YAML_BYTES = 131_072
+_TARGET_NODE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _REDACTED_SENTINEL = "[REDACTED]"
 _SCRUB_BEARER_RE = re.compile(r"(?i)(bearer\s+)[^\s,;\"']+")
 _SCRUB_HEADER_RE = re.compile(
@@ -181,6 +182,7 @@ class McpServerYamlEntry(BaseModel):
     enabled: bool = True
     transport: McpTransport = McpTransport.STREAMABLE_HTTP
     location: McpLocation = McpLocation.CORE
+    target_node_id: str | None = None
     description: str | None = None
     url: str | None = None
     headers: dict[str, str] = Field(default_factory=dict)
@@ -195,6 +197,16 @@ class McpServerYamlEntry(BaseModel):
 
     @model_validator(mode="after")
     def _validate_transport_fields(self) -> "McpServerYamlEntry":
+        if self.target_node_id is not None:
+            cleaned_node = self.target_node_id.strip()
+            if not cleaned_node:
+                self.target_node_id = None
+            elif not _TARGET_NODE_ID_RE.fullmatch(cleaned_node):
+                raise ValueError(
+                    "target_node_id must contain only letters, digits, '.', '_', ':', or '-' (max 128 chars)"
+                )
+            else:
+                self.target_node_id = cleaned_node
         if self.transport == McpTransport.STDIO:
             if not (self.command or "").strip():
                 raise ValueError("stdio MCP server requires a non-empty command")
@@ -659,6 +671,7 @@ def redact_plugins_config(cfg: SeraphPluginsConfig) -> dict[str, Any]:
             "enabled": entry.enabled,
             "transport": entry.transport.value,
             "location": entry.location.value,
+            "target_node_id": entry.target_node_id,
             "description": entry.description,
             "url": entry.url,
             "command": entry.command,

@@ -24,6 +24,7 @@ import { ConnectorsTab } from "./ConnectorsTab";
 import { DedicatedBrowserProfileCard } from "./DedicatedBrowserProfileCard";
 import { DesktopControlLaneCard } from "./DesktopControlLaneCard";
 import { DeviceMeshGrid } from "./DeviceMeshGrid";
+import { AddCapabilityWizard } from "./AddCapabilityWizard";
 import { DevicePairingCards } from "./DevicePairingCards";
 import { ExtensionsTab } from "./ExtensionsTab";
 import { LocalModelPackCard } from "./LocalModelPackCard";
@@ -175,6 +176,7 @@ export function SettingsDrawer({
 
   // Devices
   const [devices, setDevices] = useState<PairedDeviceItem[]>([]);
+  const [addCapabilityOpen, setAddCapabilityOpen] = useState(false);
 
   // Model (read-only ADR-035 / ADR-040 status)
   const [modelStatus, setModelStatus] = useState<{
@@ -924,7 +926,34 @@ export function SettingsDrawer({
             </>
           ) : (
             <>
+              {mobileLocked === false ? (
+                <div className="px-row-between">
+                  <span className="px-label">Node Capabilities</span>
+                  <PixelButton
+                    variant={ButtonVariant.Primary}
+                    data-testid="settings-add-capability-btn"
+                    onClick={() => setAddCapabilityOpen(true)}
+                  >
+                    <span>+ Add Capability</span>
+                  </PixelButton>
+                </div>
+              ) : null}
               <DeviceMeshGrid bridge={bridge} mobileLocked={mobileLocked} />
+              {mobileLocked === false ? (
+                <AddCapabilityWizard
+                  bridge={bridge}
+                  open={addCapabilityOpen}
+                  mobileLocked={mobileLocked}
+                  onClose={() => setAddCapabilityOpen(false)}
+                  onOpenSettings={(nextSection) => {
+                    if (nextSection) {
+                      onSectionChange(nextSection);
+                      void loadTab(nextSection);
+                    }
+                  }}
+                  onCompleted={() => void loadTab(SettingsSection.Devices)}
+                />
+              ) : null}
               <DevicePairingCards
                 bridge={bridge}
                 mobileLocked={mobileLocked}

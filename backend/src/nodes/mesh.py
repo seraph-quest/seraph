@@ -843,9 +843,23 @@ def _build_device_mesh_for_principal(
                         now=current_now,
                     )
                     advertised = sanitize_edge_mcp_servers(entry.get("advertised_mcp_servers"))
+                    node_id = _safe_node_id(
+                        str(entry.get("device_id") or ""),
+                        f"desktop:{item.name}",
+                    )
                     # Fail closed: only explicitly advertised servers intersected with
-                    # enabled host-configured edge servers are exposed on this node.
-                    effective_edge = sorted(set(advertised) & configured_edge_set) if paired else []
+                    # enabled host-configured edge servers (and matching target_node_id if pinned)
+                    # are exposed on this node.
+                    effective_edge = (
+                        sorted(
+                            srv
+                            for srv in (set(advertised) & configured_edge_set)
+                            if (pinned := mcp_manager.server_target_node_id(srv)) is None
+                            or pinned == node_id
+                        )
+                        if paired
+                        else []
+                    )
                     base_caps = list(item.capabilities) or ["media.ingest"]
                     raw_opt_in_caps = entry.get("advertised_capabilities")
                     # Host-authoritative desktop_control_enabled ONLY; never granted
@@ -862,10 +876,6 @@ def _build_device_mesh_for_principal(
                     )
                     if has_desktop_control and "desktop_control" not in base_caps:
                         base_caps.append("desktop_control")
-                    node_id = _safe_node_id(
-                        str(entry.get("device_id") or ""),
-                        f"desktop:{item.name}",
-                    )
                     label = _sanitize_display_name(
                         entry.get("label") or item.name,
                         "Desktop Daemon",
@@ -1073,10 +1083,20 @@ def build_prompt_node_mesh_context(
     return format_node_mesh_prompt_summary(snapshot)
 
 
-def _find_tool_on_node(node: MeshNodeSummary, tool_name: str) -> tuple[str, Any]:
+def _find_tool_on_node(
+    node: MeshNodeSummary,
+    tool_name: str,
+    *,
+    explicit_server: str | None = None,
+) -> tuple[str, Any]:
     """Resolve ``tool_name`` strictly to an enabled MCP server hosted on ``node``."""
     expected_location = "core" if node.kind is MeshNodeKind.CORE_HOST else "edge"
-    for server_name in node.mcp_servers:
+    candidate_servers = (
+        (explicit_server,)
+        if explicit_server is not None and explicit_server in node.mcp_servers
+        else (() if explicit_server is not None else node.mcp_servers)
+    )
+    for server_name in candidate_servers:
         cfg = mcp_manager.server_config(server_name) or {}
         if not cfg.get("enabled", True):
             continue
@@ -1085,6 +1105,68 @@ def _find_tool_on_node(node: MeshNodeSummary, tool_name: str) -> tuple[str, Any]
         for candidate in mcp_manager.get_server_tools(server_name):
             if str(getattr(candidate, "name", "")) == tool_name:
                 return server_name, candidate
+    raise MeshError("node_dispatch_tool_not_on_node", status_code=403)
+
+
+def validate_edge_server_pinning(
+    target: MeshNodeSummary,
+    snapshot: DeviceMeshSnapshot,
+    server_name: str,
+) -> None:
+    """Fail closed if an edge server's ``target_node_id`` mismatches or is ambiguous across online nodes."""
+    pinned = mcp_manager.server_target_node_id(server_name)
+    if pinned is not None and pinned != target.node_id:
+        raise MeshError("node_target_mismatch", status_code=403)
+    if pinned is None and target.kind is MeshNodeKind.DESKTOP_DAEMON:
+        matching_online = [
+            node
+            for node in snapshot.nodes
+            if node.kind is MeshNodeKind.DESKTOP_DAEMON
+            and node.paired
+            and not node.revoked
+            and node.status is MeshNodeStatus.ONLINE
+            and server_name in node.mcp_servers
+        ]
+        if len(matching_online) > 1:
+            raise MeshError("node_target_ambiguous", status_code=409)
+
+
+def _resolve_edge_server_for_tool(
+    target: MeshNodeSummary,
+    tool_name: str,
+    *,
+    explicit_server: str | None = None,
+) -> str:
+    """Resolve which enabled ``location: edge`` server on ``target`` owns ``tool_name``."""
+    if explicit_server is not None:
+        clean_server = explicit_server.strip()
+        if not _SERVER_NAME_RE.fullmatch(clean_server):
+            raise MeshError("node_dispatch_server_invalid", status_code=400)
+        pinned = mcp_manager.server_target_node_id(clean_server)
+        if pinned is not None and pinned != target.node_id:
+            raise MeshError("node_target_mismatch", status_code=403)
+        if clean_server not in target.mcp_servers:
+            raise MeshError("node_dispatch_tool_not_on_node", status_code=403)
+        cfg = mcp_manager.server_config(clean_server) or {}
+        if not cfg.get("enabled", True) or mcp_manager.server_location(clean_server) != "edge":
+            raise MeshError("node_dispatch_tool_not_on_node", status_code=403)
+        return clean_server
+
+    for cap in target.typed_capabilities:
+        if (
+            cap.kind is NodeCapabilityKind.MCP_SERVER
+            and cap.display_name in target.mcp_servers
+            and tool_name in cap.tools
+        ):
+            return cap.display_name
+
+    for server_name in target.mcp_servers:
+        cfg = mcp_manager.server_config(server_name) or {}
+        if not cfg.get("enabled", True) or mcp_manager.server_location(server_name) != "edge":
+            continue
+        for candidate in mcp_manager.get_server_tools(server_name):
+            if str(getattr(candidate, "name", "")) == tool_name:
+                return server_name
     raise MeshError("node_dispatch_tool_not_on_node", status_code=403)
 
 
@@ -1171,10 +1253,14 @@ async def dispatch_to_mesh_node(
     *,
     action: MeshDispatchAction,
     tool_name: str | None = None,
+    server_name: str | None = None,
     arguments: dict[str, Any] | None = None,
     confirmed: bool = False,
     now: datetime | None = None,
     mcp_caller: Callable[[str, str, dict[str, Any]], Awaitable[Any]] | None = None,
+    rpc_caller: Callable[[MeshNodeSummary, str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    idempotency_key: str | None = None,
+    allow_approval_bypass: bool = False,
 ) -> MeshDispatchResult:
     """Safely dispatch a status check or policy-gated MCP tool call to one node."""
     current_now = _utc_now(now)
@@ -1249,68 +1335,159 @@ async def dispatch_to_mesh_node(
     policy_mode = get_current_mcp_policy_mode()
     if policy_mode == "disabled":
         raise MeshError("mcp_policy_disabled", status_code=403)
-    if policy_mode == "approval":
+    if policy_mode == "approval" and not allow_approval_bypass:
         raise MeshError("node_dispatch_approval_required", status_code=403)
 
     if target.status is not MeshNodeStatus.ONLINE:
         raise MeshError("node_offline", status_code=409)
 
-    server_name, tool_obj = _find_tool_on_node(target, clean_tool)
-    if mcp_manager.tool_always_asks(server_name, clean_tool):
-        raise MeshError("node_dispatch_approval_required", status_code=403)
-
-    try:
-        raw_output = await _invoke_tool_with_timeout(
-            target.node_id,
-            server_name,
+    if target.kind is MeshNodeKind.DESKTOP_DAEMON:
+        resolved_server = _resolve_edge_server_for_tool(
+            target,
             clean_tool,
-            tool_obj,
-            args,
-            mcp_caller,
+            explicit_server=server_name,
         )
-    except TimeoutError as exc:
-        await log_integration_event(
-            integration_type="node_mesh",
-            name=f"{target.node_id}/{server_name}",
-            outcome=MeshDispatchStatus.UNAVAILABLE.value,
-            details={
-                "node_id": target.node_id,
-                "server_name": server_name,
-                "tool_name": clean_tool,
-                "status": "timeout",
-            },
-            session_id=owner.session_id,
-            actor=owner.principal.principal_id,
-            policy_mode=policy_mode,
+        validate_edge_server_pinning(target, snapshot, resolved_server)
+        if not allow_approval_bypass and mcp_manager.tool_always_asks(resolved_server, clean_tool):
+            raise MeshError("node_dispatch_approval_required", status_code=403)
+
+        from src.nodes.desktop_rpc_relay import (
+            NodeRpcMethod,
+            bind_desktop_rpc_owner,
+            desktop_rpc_relay,
         )
-        raise MeshError("node_dispatch_timeout", status_code=504) from exc
-    except MeshError:
-        raise
-    except Exception as exc:
-        await log_integration_event(
-            integration_type="node_mesh",
-            name=f"{target.node_id}/{server_name}",
-            outcome=MeshDispatchStatus.UNAVAILABLE.value,
-            details={
-                "node_id": target.node_id,
-                "server_name": server_name,
-                "tool_name": clean_tool,
-                "status": MeshDispatchStatus.UNAVAILABLE.value,
-            },
-            session_id=owner.session_id,
-            actor=owner.principal.principal_id,
-            policy_mode=policy_mode,
+
+        relay_params: dict[str, Any] = {
+            "server": resolved_server,
+            "tool": clean_tool,
+            "arguments": args,
+        }
+        if idempotency_key and idempotency_key.strip():
+            relay_params["idempotency_key"] = idempotency_key.strip()
+
+        active_rpc_caller = rpc_caller or desktop_rpc_relay.call
+        try:
+            with bind_desktop_rpc_owner(owner.principal.principal_id):
+                raw_envelope = await asyncio.wait_for(
+                    active_rpc_caller(target, NodeRpcMethod.EDGE_MCP_CALL_TOOL.value, relay_params),
+                    timeout=DISPATCH_TIMEOUT_SECONDS + 2.0,
+                )
+        except TimeoutError as exc:
+            await log_integration_event(
+                integration_type="node_mesh",
+                name=f"{target.node_id}/{resolved_server}",
+                outcome=MeshDispatchStatus.UNAVAILABLE.value,
+                details={
+                    "node_id": target.node_id,
+                    "server_name": resolved_server,
+                    "tool_name": clean_tool,
+                    "status": "timeout",
+                },
+                session_id=owner.session_id,
+                actor=owner.principal.principal_id,
+                policy_mode=policy_mode,
+            )
+            raise MeshError("node_dispatch_timeout", status_code=504) from exc
+        except MeshError:
+            raise
+        except Exception as exc:
+            await log_integration_event(
+                integration_type="node_mesh",
+                name=f"{target.node_id}/{resolved_server}",
+                outcome=MeshDispatchStatus.UNAVAILABLE.value,
+                details={
+                    "node_id": target.node_id,
+                    "server_name": resolved_server,
+                    "tool_name": clean_tool,
+                    "status": MeshDispatchStatus.UNAVAILABLE.value,
+                },
+                session_id=owner.session_id,
+                actor=owner.principal.principal_id,
+                policy_mode=policy_mode,
+            )
+            raise MeshError("node_dispatch_failed", status_code=502) from exc
+
+        if not isinstance(raw_envelope, dict):
+            raise MeshError("node_dispatch_failed", status_code=502)
+        if raw_envelope.get("status") == "error":
+            await log_integration_event(
+                integration_type="node_mesh",
+                name=f"{target.node_id}/{resolved_server}",
+                outcome=MeshDispatchStatus.UNAVAILABLE.value,
+                details={
+                    "node_id": target.node_id,
+                    "server_name": resolved_server,
+                    "tool_name": clean_tool,
+                    "status": "error",
+                    "error_code": str(raw_envelope.get("code") or "edge_mcp_error")[:64],
+                },
+                session_id=owner.session_id,
+                actor=owner.principal.principal_id,
+                policy_mode=policy_mode,
+            )
+            raise MeshError("node_dispatch_failed", status_code=502)
+        raw_output: Any = raw_envelope.get("result")
+    else:
+        resolved_server, tool_obj = _find_tool_on_node(
+            target,
+            clean_tool,
+            explicit_server=server_name,
         )
-        raise MeshError("node_dispatch_failed", status_code=502) from exc
+        if not allow_approval_bypass and mcp_manager.tool_always_asks(resolved_server, clean_tool):
+            raise MeshError("node_dispatch_approval_required", status_code=403)
+
+        try:
+            raw_output = await _invoke_tool_with_timeout(
+                target.node_id,
+                resolved_server,
+                clean_tool,
+                tool_obj,
+                args,
+                mcp_caller,
+            )
+        except TimeoutError as exc:
+            await log_integration_event(
+                integration_type="node_mesh",
+                name=f"{target.node_id}/{resolved_server}",
+                outcome=MeshDispatchStatus.UNAVAILABLE.value,
+                details={
+                    "node_id": target.node_id,
+                    "server_name": resolved_server,
+                    "tool_name": clean_tool,
+                    "status": "timeout",
+                },
+                session_id=owner.session_id,
+                actor=owner.principal.principal_id,
+                policy_mode=policy_mode,
+            )
+            raise MeshError("node_dispatch_timeout", status_code=504) from exc
+        except MeshError:
+            raise
+        except Exception as exc:
+            await log_integration_event(
+                integration_type="node_mesh",
+                name=f"{target.node_id}/{resolved_server}",
+                outcome=MeshDispatchStatus.UNAVAILABLE.value,
+                details={
+                    "node_id": target.node_id,
+                    "server_name": resolved_server,
+                    "tool_name": clean_tool,
+                    "status": MeshDispatchStatus.UNAVAILABLE.value,
+                },
+                session_id=owner.session_id,
+                actor=owner.principal.principal_id,
+                policy_mode=policy_mode,
+            )
+            raise MeshError("node_dispatch_failed", status_code=502) from exc
 
     bounded = _bound_output(raw_output)
     await log_integration_event(
         integration_type="node_mesh",
-        name=f"{target.node_id}/{server_name}",
+        name=f"{target.node_id}/{resolved_server}",
         outcome=MeshDispatchStatus.COMPLETED.value,
         details={
             "node_id": target.node_id,
-            "server_name": server_name,
+            "server_name": resolved_server,
             "tool_name": clean_tool,
             "status": MeshDispatchStatus.COMPLETED.value,
         },
@@ -1325,11 +1502,128 @@ async def dispatch_to_mesh_node(
         checked_at=_iso_utc(current_now) or "",
         node_status=target.status,
         tool_name=clean_tool,
-        server_name=server_name,
+        server_name=resolved_server,
         output=bounded,
         capabilities=target.capabilities,
         mcp_servers=target.mcp_servers,
     )
+
+
+async def probe_mesh_node(
+    owner: AuthenticatedOperator,
+    node_id: str,
+    *,
+    now: datetime | None = None,
+    rpc_caller: Callable[[MeshNodeSummary, str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Explicit operator-triggered capability probe for one node (zero startup probing)."""
+    current_now = _utc_now(now)
+    probed_at = _iso_utc(current_now) or ""
+    snapshot = build_device_mesh(owner, now=current_now)
+    target = next((n for n in snapshot.nodes if n.node_id == node_id), None)
+    if target is None:
+        raise MeshError("node_not_found", status_code=404)
+
+    if target.kind is MeshNodeKind.CORE_HOST:
+        return {
+            "node_id": target.node_id,
+            "label": target.label,
+            "kind": target.kind.value,
+            "status": target.status.value,
+            "probed_at": probed_at,
+            "bridge_reachable": None,
+            "edge_mcp_servers": [],
+            "mcp_servers": list(target.mcp_servers),
+            "capabilities": list(target.capabilities),
+            "typed_capabilities": [cap.to_dict() for cap in target.typed_capabilities],
+            "in_doubt_calls": [],
+        }
+
+    if target.kind is not MeshNodeKind.DESKTOP_DAEMON:
+        return {
+            "node_id": target.node_id,
+            "label": target.label,
+            "kind": target.kind.value,
+            "status": target.status.value,
+            "probed_at": probed_at,
+            "bridge_reachable": None,
+            "edge_mcp_servers": [],
+            "mcp_servers": list(target.mcp_servers),
+            "capabilities": list(target.capabilities),
+            "typed_capabilities": [cap.to_dict() for cap in target.typed_capabilities],
+            "in_doubt_calls": [],
+        }
+
+    if target.revoked or not target.paired:
+        raise MeshError("node_not_paired", status_code=409)
+    if target.status is not MeshNodeStatus.ONLINE:
+        raise MeshError("node_offline", status_code=409)
+
+    from src.nodes.desktop_rpc_relay import (
+        NodeRpcMethod,
+        bind_desktop_rpc_owner,
+        desktop_rpc_relay,
+        list_in_doubt_node_rpc_calls,
+    )
+
+    active_rpc_caller = rpc_caller or desktop_rpc_relay.call
+    try:
+        with bind_desktop_rpc_owner(owner.principal.principal_id):
+            raw = await asyncio.wait_for(
+                active_rpc_caller(target, NodeRpcMethod.EDGE_PROBE_CAPABILITIES.value, {}),
+                timeout=DISPATCH_TIMEOUT_SECONDS + 2.0,
+            )
+    except TimeoutError as exc:
+        raise MeshError("node_dispatch_timeout", status_code=504) from exc
+    except MeshError:
+        raise
+    except Exception as exc:
+        raise MeshError("node_dispatch_failed", status_code=502) from exc
+
+    if not isinstance(raw, dict) or raw.get("status") != "ok" or not isinstance(raw.get("result"), dict):
+        raise MeshError("node_probe_failed", status_code=502)
+
+    result_body = raw["result"]
+    probed_servers = sanitize_edge_mcp_servers(result_body.get("edge_mcp_servers"))
+    probed_caps = sanitize_advertised_capabilities(result_body.get("advertised_capabilities"))
+    bridge_reachable = (
+        bool(result_body["bridge_reachable"])
+        if isinstance(result_body.get("bridge_reachable"), bool)
+        else False
+    )
+    in_doubt_calls = await asyncio.to_thread(
+        list_in_doubt_node_rpc_calls,
+        owner_principal_id=owner.principal.principal_id,
+        node_id=target.node_id,
+    )
+    await log_integration_event(
+        integration_type="node_mesh",
+        name=f"{target.node_id}/probe",
+        outcome=MeshDispatchStatus.COMPLETED.value,
+        details={
+            "node_id": target.node_id,
+            "bridge_reachable": bridge_reachable,
+            "edge_mcp_server_count": len(probed_servers),
+            "in_doubt_count": len(in_doubt_calls),
+        },
+        session_id=owner.session_id,
+        actor=owner.principal.principal_id,
+        policy_mode=get_current_mcp_policy_mode(),
+    )
+    return {
+        "node_id": target.node_id,
+        "label": target.label,
+        "kind": target.kind.value,
+        "status": target.status.value,
+        "probed_at": probed_at,
+        "bridge_reachable": bridge_reachable,
+        "edge_mcp_servers": probed_servers,
+        "advertised_capabilities": probed_caps,
+        "mcp_servers": list(target.mcp_servers),
+        "capabilities": list(target.capabilities),
+        "typed_capabilities": [cap.to_dict() for cap in target.typed_capabilities],
+        "in_doubt_calls": in_doubt_calls,
+    }
 
 
 async def dispatch_desktop_rpc_to_node(

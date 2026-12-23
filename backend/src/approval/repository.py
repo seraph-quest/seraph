@@ -453,7 +453,8 @@ def _select_exact_approval_rows(
 # payload and passes its digest back (no blind approvals).
 CONNECTOR_SEND_TOOL = "connector.send"
 GOVERNED_WRITE_TOOL = "governed_write.execute"
-EXACT_PAYLOAD_APPROVAL_TOOLS = frozenset({CONNECTOR_SEND_TOOL, GOVERNED_WRITE_TOOL})
+NODE_INVOKE_TOOL = "node_invoke"
+EXACT_PAYLOAD_APPROVAL_TOOLS = frozenset({CONNECTOR_SEND_TOOL, GOVERNED_WRITE_TOOL, NODE_INVOKE_TOOL})
 _EXACT_PAYLOAD_APPROVAL_TOOLS = EXACT_PAYLOAD_APPROVAL_TOOLS
 
 
@@ -505,7 +506,7 @@ class ApprovalRepository:
 
     async def consume_exact_in_session(
         self, db, approval_id: str, *, tool_name: str, fingerprint: str, owner_principal_id: str,
-        operator_session_id: str,
+        operator_session_id: str, conversation_id: str | None = None,
     ) -> bool:
         """Spend one exact approved request (one use) in the caller's writer transaction.
 
@@ -516,18 +517,21 @@ class ApprovalRepository:
         when the row is not that exact, current, approved request.
         """
         now = get_clock().now(timezone.utc)
+        conditions = [
+            ApprovalRequest.id == approval_id,
+            ApprovalRequest.status == "approved",
+            ApprovalRequest.tool_name == tool_name,
+            ApprovalRequest.fingerprint == fingerprint,
+            ApprovalRequest.owner_principal_id == owner_principal_id,
+            ApprovalRequest.operator_session_id == operator_session_id,
+            or_(ApprovalRequest.expires_at.is_(None), ApprovalRequest.expires_at > now),
+        ]
+        if conversation_id is not None:
+            conditions.append(ApprovalRequest.conversation_id == conversation_id)
         consumed = await db.execute(
             update(ApprovalRequest)
             .execution_options(synchronize_session=False)
-            .where(
-                ApprovalRequest.id == approval_id,
-                ApprovalRequest.status == "approved",
-                ApprovalRequest.tool_name == tool_name,
-                ApprovalRequest.fingerprint == fingerprint,
-                ApprovalRequest.owner_principal_id == owner_principal_id,
-                ApprovalRequest.operator_session_id == operator_session_id,
-                or_(ApprovalRequest.expires_at.is_(None), ApprovalRequest.expires_at > now),
-            )
+            .where(*conditions)
             .values(status="consumed", resolved_at=now)
         )
         return consumed.rowcount == 1

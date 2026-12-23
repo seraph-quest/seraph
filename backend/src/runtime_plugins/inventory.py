@@ -854,6 +854,7 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         "src.workflows.manager:_run_async": ("thread", "sync-to-async bridge for workflow coroutines"),
         "src.security.http_transport:default_resolver": ("thread", "blocking getaddrinfo offload for the egress resolver"),
         "src.nodes.mesh:_invoke_tool_with_timeout": ("thread", "runs sync MCP tool calls off the event loop under a bounded timeout"),
+        "src.nodes.mesh:probe_mesh_node": ("thread", "reads persisted node-rpc-ledger files off the event loop"),
         "src.tools._personal_ops_auth:run_async": ("thread", _BRIDGE),
         "src.tools.goal_tools:_run_coro": ("thread", _BRIDGE),
         "src.tools.goal_tools:_run_coro._runner": ("background_task", _BRIDGE),

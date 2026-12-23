@@ -7,4 +7,5 @@ pub mod ax_macos;
 pub mod bridge;
 pub mod client;
 pub mod desktop_accessibility;
+pub mod edge_rpc;
 pub mod platform;

@@ -26,6 +26,9 @@ CORE_TOOL_NAMES: frozenset[str] = frozenset(
         # Keep store_secret active on turn 1 so user-supplied secrets are sealed
         # before any extra tool_search round-trip (#1096).
         "store_secret",
+        # Keep device_mesh_list active on turn 1 so the agent can always inspect
+        # live multi-node status without an extra tool_search hop (#1762).
+        "device_mesh_list",
     }
 )
 

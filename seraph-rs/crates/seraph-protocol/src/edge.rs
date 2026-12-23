@@ -245,6 +245,99 @@ pub fn default_platform() -> String {
     }
 }
 
+/// Typed capability kind announced by an edge node (#1762).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeCapabilityKind {
+    McpServer,
+    Cli,
+    Browser,
+    DesktopControl,
+    Voice,
+    Connector,
+}
+
+/// Typed capability readiness state announced by an edge node (#1762).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeCapabilityState {
+    #[default]
+    Ready,
+    NeedsAuth,
+    NeedsSetup,
+    Offline,
+    Blocked,
+    Disabled,
+}
+
+/// Sanitized capability advertisement sent by a paired daemon/app in heartbeats.
+/// Never carries secrets, raw paths, or `action_authority`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeCapabilityAnnouncement {
+    pub id: String,
+    pub kind: NodeCapabilityKind,
+    pub display_name: String,
+    #[serde(default)]
+    pub state: NodeCapabilityState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+}
+
+/// Build sanitized capability announcements for an edge daemon/app heartbeat.
+///
+/// Edge MCP servers report `Ready` ONLY when `bridge_running` is confirmed `true`;
+/// otherwise they report `Offline` so the mesh never falsely advertises a stopped bridge.
+pub fn build_edge_capability_announcements(
+    edge_mcp_servers: &[String],
+    bridge_running: bool,
+    desktop_control_enabled: bool,
+) -> Vec<NodeCapabilityAnnouncement> {
+    let mut out = Vec::new();
+    let mcp_state = if bridge_running {
+        NodeCapabilityState::Ready
+    } else {
+        NodeCapabilityState::Offline
+    };
+    for server in edge_mcp_servers {
+        let trimmed = server.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        {
+            continue;
+        }
+        let id = format!("mcp:{trimmed}");
+        if !out.iter().any(|item: &NodeCapabilityAnnouncement| item.id == id) {
+            out.push(NodeCapabilityAnnouncement {
+                id,
+                kind: NodeCapabilityKind::McpServer,
+                display_name: trimmed.to_string(),
+                state: mcp_state,
+                tools: Vec::new(),
+            });
+        }
+        if out.len() >= 31 {
+            break;
+        }
+    }
+    if desktop_control_enabled {
+        out.push(NodeCapabilityAnnouncement {
+            id: "desktop:control".to_string(),
+            kind: NodeCapabilityKind::DesktopControl,
+            display_name: "Desktop Control".to_string(),
+            state: NodeCapabilityState::Ready,
+            tools: vec![
+                "desktop.frontmost_app".to_string(),
+                "desktop.perform_action".to_string(),
+                "desktop.read_tree".to_string(),
+            ],
+        });
+    }
+    out
+}
+
 /// Backwards-compatible telemetry payload for paired-edge heartbeats.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EdgeHeartbeatTelemetry {
@@ -252,6 +345,10 @@ pub struct EdgeHeartbeatTelemetry {
     pub platform: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_mcp_servers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advertised_capabilities: Vec<NodeCapabilityAnnouncement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_control_enabled: Option<bool>,
 }
 
 /// Envelope matching backend `POST /api/nodes/edge/heartbeat` (`EdgeHeartbeatRequest`).
@@ -275,6 +372,10 @@ pub struct EdgeHeartbeatPayload {
     pub platform: Option<String>,
     #[serde(default)]
     pub edge_mcp_servers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advertised_capabilities: Vec<NodeCapabilityAnnouncement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_control_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -559,16 +660,29 @@ mod tests {
         .unwrap();
         assert_eq!(minimal.platform, None);
         assert!(minimal.edge_mcp_servers.is_empty());
+        assert!(minimal.advertised_capabilities.is_empty());
+        assert_eq!(minimal.desktop_control_enabled, None);
 
+        let caps_offline = build_edge_capability_announcements(&["apple-edge".to_string()], false, false);
+        assert_eq!(caps_offline[0].state, NodeCapabilityState::Offline);
+
+        let caps = build_edge_capability_announcements(&["apple-edge".to_string()], true, true);
+        assert_eq!(caps[0].state, NodeCapabilityState::Ready);
         let encoded = serde_json::to_value(EdgeHeartbeatPayload {
             platform: Some(default_platform()),
             edge_mcp_servers: vec!["apple-edge".to_string()],
+            advertised_capabilities: caps.clone(),
+            desktop_control_enabled: Some(true),
             ..minimal
         })
         .unwrap();
         assert_eq!(encoded["edge_mcp_servers"], serde_json::json!(["apple-edge"]));
+        assert_eq!(encoded["desktop_control_enabled"], serde_json::json!(true));
+        assert_eq!(encoded["action_authority"], serde_json::json!(false));
         let decoded: EdgeHeartbeatPayload = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.edge_mcp_servers, vec!["apple-edge"]);
+        assert_eq!(decoded.advertised_capabilities, caps);
+        assert_eq!(decoded.desktop_control_enabled, Some(true));
         assert!(matches!(
             default_platform().as_str(),
             "macos" | "linux" | "ios" | "unknown"

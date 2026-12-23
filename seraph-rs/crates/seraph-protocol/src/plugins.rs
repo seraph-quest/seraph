@@ -445,4 +445,69 @@ mcp_servers:
 "#;
         assert!(SeraphPluginsConfig::from_yaml_str(reserved_content_arg_yaml).is_err());
     }
+
+    #[test]
+    fn enabled_edge_mcp_server_names_filters_and_fails_safe() {
+        let missing = std::path::Path::new("/nonexistent/seraph.plugins.yaml");
+        assert!(enabled_edge_mcp_server_names(missing).is_empty());
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "seraph-plugins-edge-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let path = tmp_dir.join("seraph.plugins.yaml");
+        std::fs::write(
+            &path,
+            r#"
+version: 1
+mcp_servers:
+  apple-edge:
+    enabled: true
+    location: edge
+    transport: stdio
+    command: /usr/bin/true
+  disabled-edge:
+    enabled: false
+    location: edge
+    transport: stdio
+    command: /usr/bin/true
+  core-github:
+    enabled: true
+    location: core
+    transport: streamable-http
+    url: http://127.0.0.1:8080/mcp
+"#,
+        )
+        .unwrap();
+        assert_eq!(enabled_edge_mcp_server_names(&path), vec!["apple-edge"]);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&tmp_dir);
+    }
+}
+
+/// Read enabled `location: edge` MCP server names from `seraph.plugins.yaml`.
+///
+/// Fail-safe: returns an empty list if the file is absent, unreadable, or invalid.
+pub fn enabled_edge_mcp_server_names(plugins_yaml: &std::path::Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(plugins_yaml) else {
+        return Vec::new();
+    };
+    let Ok(cfg) = SeraphPluginsConfig::from_yaml_str(&raw) else {
+        return Vec::new();
+    };
+    cfg.mcp_servers
+        .into_iter()
+        .filter(|(name, entry)| {
+            entry.enabled
+                && entry.location == McpLocation::Edge
+                && !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        })
+        .map(|(name, _)| name)
+        .take(32)
+        .collect()
 }

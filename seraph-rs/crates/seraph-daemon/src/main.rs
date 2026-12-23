@@ -17,7 +17,9 @@ use seraph_daemon::desktop_accessibility::{
 use seraph_daemon::platform::{NativePlatformAdapter, PlatformAdapter};
 use seraph_protocol::edge::{
     DesktopRpcRequest, DesktopRpcResponse, ObserverContextPayload, PairedEdgeCredentials,
+    build_edge_capability_announcements,
 };
+use seraph_protocol::plugins::enabled_edge_mcp_server_names;
 use tracing::{info, warn};
 
 #[derive(Debug, Parser)]
@@ -43,6 +45,8 @@ enum Commands {
         idle_timeout: u64,
         #[arg(long, env = "SERAPH_EDGE_CREDENTIAL_FILE")]
         edge_credential_file: Option<PathBuf>,
+        #[arg(long, env = "SERAPH_PLUGINS_CONFIG")]
+        plugins_config: Option<PathBuf>,
         #[arg(long, env = "SERAPH_DESKTOP_CONTROL_OPT_IN", default_value_t = false)]
         desktop_control_opt_in: bool,
         #[arg(
@@ -142,6 +146,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             capture_interval,
             idle_timeout,
             edge_credential_file,
+            plugins_config,
             desktop_control_opt_in,
             desktop_allow_app,
         } => {
@@ -169,7 +174,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             };
-            run_loop(&mut client, &platform, poll_interval, ocr, capture_interval, idle_timeout).await;
+            run_loop(
+                &mut client,
+                &platform,
+                poll_interval,
+                ocr,
+                capture_interval,
+                idle_timeout,
+                plugins_config.as_deref(),
+                desktop_control_opt_in,
+            )
+            .await;
             let _ = shutdown_tx.send(true);
             if let Some(handle) = rpc_task {
                 let _ = handle.await;
@@ -241,6 +256,8 @@ async fn run_loop(
     ocr: bool,
     capture_interval: u64,
     idle_timeout: u64,
+    plugins_config: Option<&std::path::Path>,
+    desktop_control_opt_in: bool,
 ) {
     let mut last_window = String::new();
     let mut last_capture: Option<Instant> = None;
@@ -293,7 +310,21 @@ async fn run_loop(
             .map(|t| t.elapsed() >= Duration::from_secs(60))
             .unwrap_or(true);
         if heartbeat_due && client.is_paired() {
-            if let Err(e) = client.post_heartbeat(&[]).await {
+            let edge_servers = plugins_config
+                .map(enabled_edge_mcp_server_names)
+                .unwrap_or_default();
+            // `seraph-daemon run` does not own an embedded `mcp-bridge` server,
+            // so report edge MCP servers as Offline unless bridge liveness is confirmed.
+            let announcements =
+                build_edge_capability_announcements(&edge_servers, false, desktop_control_opt_in);
+            if let Err(e) = client
+                .post_heartbeat_with_capabilities(
+                    &edge_servers,
+                    &announcements,
+                    Some(desktop_control_opt_in),
+                )
+                .await
+            {
                 warn!("edge heartbeat failed: {e}");
             }
             last_heartbeat = Some(Instant::now());

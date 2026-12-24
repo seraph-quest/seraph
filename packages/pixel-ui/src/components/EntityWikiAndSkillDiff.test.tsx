@@ -688,11 +688,13 @@ describe("EntityWikiTab & SkillDiffReviewer (Release 3 S5)", () => {
     const { unmount: unmountArmory } = render(
       <ArmoryView bridge={armoryDesktop.bridge} currentTheme={ThemeMode.Night} />,
     );
+    fireEvent.click(screen.getByTestId("system-tab-skills"));
     expect(await screen.findByTestId("skill-diff-reviewer")).toBeInTheDocument();
     unmountArmory();
 
     const armoryMobile = makeS5Bridge({ paired: true });
     render(<ArmoryView bridge={armoryMobile.bridge} currentTheme={ThemeMode.Night} />);
+    fireEvent.click(screen.getByTestId("system-tab-skills"));
     await waitFor(() => {
       expect(screen.queryByTestId("skill-diff-reviewer")).not.toBeInTheDocument();
     });

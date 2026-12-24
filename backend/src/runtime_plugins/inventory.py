@@ -854,6 +854,7 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         "src.workflows.manager:_run_async": ("thread", "sync-to-async bridge for workflow coroutines"),
         "src.security.http_transport:default_resolver": ("thread", "blocking getaddrinfo offload for the egress resolver"),
         "src.nodes.mesh:_invoke_tool_with_timeout": ("thread", "runs sync MCP tool calls off the event loop under a bounded timeout"),
+        "src.nodes.mesh:probe_mesh_node": ("thread", "reads persisted node-rpc-ledger files off the event loop"),
         "src.tools._personal_ops_auth:run_async": ("thread", _BRIDGE),
         "src.tools.goal_tools:_run_coro": ("thread", _BRIDGE),
         "src.tools.goal_tools:_run_coro._runner": ("background_task", _BRIDGE),
@@ -1039,6 +1040,7 @@ ENV_READS: Mapping[str, tuple[str, str]] = MappingProxyType({
     "GUNICORN_CMD_ARGS": ("server_process", "auth startup validation of the worker count"),
     "DBUS_SESSION_BUS_ADDRESS": ("platform", "passed through to the GitHub CLI's credential helper"),
     "XDG_CONFIG_HOME": ("platform", "the GitHub CLI's configuration directory"),
+    "GH_CONFIG_DIR": ("path", "GitHub CLI configuration directory checked statically for hosts.yml readiness"),
     "XDG_RUNTIME_DIR": ("platform", "the GitHub CLI's runtime directory"),
     "PLAYWRIGHT_BROWSERS_PATH": ("platform", "where the browser runtime is installed"),
 })

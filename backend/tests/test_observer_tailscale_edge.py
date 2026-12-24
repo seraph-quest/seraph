@@ -580,13 +580,26 @@ async def test_one_click_desktop_daemon_pairing_installs_bridge_and_authenticate
                 headers={"Origin": "https://test"},
                 json={},
             )
-            assert op2_pair.status_code == 404
+            assert op2_pair.status_code == 200, op2_pair.text
+            op2_paired = op2_pair.json()
+            assert op2_paired["device_id"] != paired["device_id"]
+            assert op2_paired["pairing_id"] != paired["pairing_id"]
+            op2_list_after = await op2_client.get("/api/nodes/pairings/desktop-daemon")
+            assert op2_list_after.status_code == 200
+            assert [item["pairing_id"] for item in op2_list_after.json()["pairings"]] == [op2_paired["pairing_id"]]
             op2_revoke = await op2_client.post(
                 "/api/nodes/pairings/desktop-daemon/revoke",
                 headers={"Origin": "https://test"},
                 json={"pairing_id": paired["pairing_id"]},
             )
             assert op2_revoke.status_code == 404
+        async with httpx.AsyncClient(transport=daemon_transport, base_url=TS_ORIGIN) as daemon:
+            ctx_after = await daemon.post(
+                "/api/observer/context",
+                headers=daemon_headers,
+                json={"active_window": "Terminal — zsh", "user_present": True},
+            )
+            assert ctx_after.status_code == 200, ctx_after.text
 
         # Coach phone credential cannot list, create, or revoke desktop pairings.
         phone_pairing_id = "pairing-fedcba9876543210fedcba9876543210"
@@ -637,7 +650,8 @@ async def test_one_click_desktop_daemon_pairing_installs_bridge_and_authenticate
             )
             assert wrong_revoke.status_code == 404
 
-            # Re-pairing rotates the credential and invalidates the previous pairing.
+            # Pairing a second desktop node adds a distinct keyed pairing alongside the first;
+            # revoking the first invalidates only the revoked pairing.
             re_pair = await op1_client.post(
                 "/api/nodes/pairings/desktop-daemon",
                 headers={"Origin": "https://test"},
@@ -646,6 +660,14 @@ async def test_one_click_desktop_daemon_pairing_installs_bridge_and_authenticate
             assert re_pair.status_code == 200, re_pair.text
             re_paired = re_pair.json()
             assert re_paired["pairing_id"] != paired["pairing_id"]
+            assert re_paired["device_id"] != paired["device_id"]
+
+            revoke_first = await op1_client.post(
+                "/api/nodes/pairings/desktop-daemon/revoke",
+                headers={"Origin": "https://test"},
+                json={"pairing_id": paired["pairing_id"]},
+            )
+            assert revoke_first.status_code == 200, revoke_first.text
 
         async with httpx.AsyncClient(transport=daemon_transport, base_url=TS_ORIGIN) as daemon:
             old_cred_resp = await daemon.post(

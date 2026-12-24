@@ -153,6 +153,8 @@
   margin-left: -380px;
   margin-top: -260px;
   transform-origin: center center;
+  contain: paint;
+  isolation: isolate;
 }
 
 .px-sysmap-svg {
@@ -438,9 +440,8 @@
   padding: 4px 12px;
   border: 1px solid var(--px-line);
   border-radius: var(--px-radius-pill);
-  background: var(--px-glass-bg);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: var(--px-bg-1);
+  background: color-mix(in srgb, var(--px-bg-1) 95%, transparent);
   box-shadow: 0 4px 12px var(--px-shadow-soft);
   white-space: nowrap;
 }
@@ -598,9 +599,8 @@
   border-radius: 999px;
   border-width: 1.5px;
   padding: 7px 12px;
-  background: var(--px-glass-bg);
-  backdrop-filter: blur(10px) saturate(1.1);
-  -webkit-backdrop-filter: blur(10px) saturate(1.1);
+  background: var(--px-bg-1);
+  background: color-mix(in srgb, var(--px-bg-1) 95%, transparent);
   box-shadow: 0 4px 14px var(--px-shadow);
 }
 
@@ -637,9 +637,8 @@
 .px-sysmap-floating-banners .px-sysmap-banner {
   border: 1px solid var(--px-line);
   border-radius: var(--px-radius-md);
-  background: var(--px-glass-bg);
-  backdrop-filter: blur(14px) saturate(1.1);
-  -webkit-backdrop-filter: blur(14px) saturate(1.1);
+  background: var(--px-bg-1);
+  background: color-mix(in srgb, var(--px-bg-1) 95%, transparent);
   box-shadow: 0 6px 18px var(--px-shadow-soft);
 }
 
@@ -657,17 +656,16 @@
   max-width: calc(100% - 32px);
   border: 1px solid var(--px-line);
   border-radius: var(--px-radius-md);
-  background: var(--px-glass-bg);
-  backdrop-filter: blur(14px) saturate(1.1);
-  -webkit-backdrop-filter: blur(14px) saturate(1.1);
+  background: var(--px-bg-1);
+  background: color-mix(in srgb, var(--px-bg-1) 95%, transparent);
   box-shadow: 0 6px 20px var(--px-shadow-soft);
 }
 
 .px-sysmap-inspector--floating {
   border: 1px solid var(--px-line);
   border-radius: var(--px-radius-md);
-  backdrop-filter: blur(16px) saturate(1.15);
-  -webkit-backdrop-filter: blur(16px) saturate(1.15);
+  background: var(--px-bg-1);
+  background: color-mix(in srgb, var(--px-bg-1) 96%, transparent);
   box-shadow: 0 10px 28px var(--px-shadow);
 }
 
@@ -683,6 +681,11 @@
   gap: 8px;
   padding-top: var(--px-space-2);
   border-top: 1px solid var(--px-line);
+}
+
+.px-sysmap[data-paused="true"] .px-sysmap-pulse,
+.px-sysmap[data-paused="true"] .px-sysmap-pcb-signal {
+  animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

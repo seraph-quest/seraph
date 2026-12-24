@@ -32,14 +32,70 @@ import {
 import { humanizeError, humanizeToolName } from "../lib/humanErrors";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "../components/primitives";
 import { DeviceMeshGrid } from "../components/DeviceMeshGrid";
+import { AddCapabilityWizard } from "../components/AddCapabilityWizard";
 import { SkillDiffReviewer } from "../components/SkillDiffReviewer";
 import { SpecialistTeamPanel } from "../components/SpecialistTeamPanel";
 import { SystemMapCanvas } from "../components/SystemMapCanvas";
 
 export enum SystemSubTab {
-  Controls = "controls",
   SystemMap = "system_map",
+  NodesHardware = "nodes_hardware",
+  StarterPacks = "starter_packs",
+  McpTools = "mcp_tools",
+  Skills = "skills",
+  Specialists = "specialists",
 }
+
+const SYSTEM_SUBTABS: ReadonlyArray<{
+  id: SystemSubTab;
+  label: string;
+  tabId: string;
+  panelId: string;
+  testId: string;
+}> = [
+  {
+    id: SystemSubTab.SystemMap,
+    label: "System Map",
+    tabId: "system-tab-map",
+    panelId: "system-panel-map",
+    testId: "system-tab-map",
+  },
+  {
+    id: SystemSubTab.NodesHardware,
+    label: "Nodes & Hardware",
+    tabId: "system-tab-nodes",
+    panelId: "system-panel-nodes",
+    testId: "system-tab-nodes",
+  },
+  {
+    id: SystemSubTab.StarterPacks,
+    label: "Starter Packs",
+    tabId: "system-tab-starter-packs",
+    panelId: "system-panel-starter-packs",
+    testId: "system-tab-starter-packs",
+  },
+  {
+    id: SystemSubTab.McpTools,
+    label: "MCP & Tools",
+    tabId: "system-tab-mcp",
+    panelId: "system-panel-mcp",
+    testId: "system-tab-mcp",
+  },
+  {
+    id: SystemSubTab.Skills,
+    label: "Skills",
+    tabId: "system-tab-skills",
+    panelId: "system-panel-skills",
+    testId: "system-tab-skills",
+  },
+  {
+    id: SystemSubTab.Specialists,
+    label: "Specialists",
+    tabId: "system-tab-specialists",
+    panelId: "system-panel-specialists",
+    testId: "system-tab-specialists",
+  },
+];
 
 export interface ArmoryViewProps {
   bridge: SeraphHostBridge;
@@ -271,11 +327,10 @@ export function ArmoryView({
   onOpenSettings,
 }: ArmoryViewProps) {
   const [subTab, setSubTab] = useState<SystemSubTab>(
-    requestedSubTab?.tab ?? initialSubTab ?? SystemSubTab.Controls,
+    requestedSubTab?.tab ?? initialSubTab ?? SystemSubTab.NodesHardware,
   );
   const lastRequestedTokenRef = useRef<number | null>(requestedSubTab?.token ?? null);
-  const controlsTabRef = useRef<HTMLButtonElement | null>(null);
-  const mapTabRef = useRef<HTMLButtonElement | null>(null);
+  const tabRefs = useRef<Partial<Record<SystemSubTab, HTMLButtonElement | null>>>({});
   useEffect(() => {
     if (!requestedSubTab) return;
     if (lastRequestedTokenRef.current === requestedSubTab.token) return;
@@ -286,13 +341,11 @@ export function ArmoryView({
   const handleSubTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
     event.preventDefault();
-    const nextTab = subTab === SystemSubTab.Controls ? SystemSubTab.SystemMap : SystemSubTab.Controls;
+    const currentIdx = SYSTEM_SUBTABS.findIndex((tab) => tab.id === subTab);
+    const delta = event.key === "ArrowRight" ? 1 : -1;
+    const nextTab = SYSTEM_SUBTABS[(currentIdx + delta + SYSTEM_SUBTABS.length) % SYSTEM_SUBTABS.length].id;
     setSubTab(nextTab);
-    if (nextTab === SystemSubTab.Controls) {
-      controlsTabRef.current?.focus();
-    } else {
-      mapTabRef.current?.focus();
-    }
+    tabRefs.current[nextTab]?.focus();
   };
   const [servers, setServers] = useState<Record<string, McpServerStatus>>({});
   const [pluginsConfig, setPluginsConfig] = useState<PluginsConfigStatus | null>(null);
@@ -325,6 +378,7 @@ export function ArmoryView({
   const [reminderEnabled, setReminderEnabled] = useState(false);
   const [isMobilePaired, setIsMobilePaired] = useState(false);
   const [pairingChecked, setPairingChecked] = useState(() => !bridge.getMobilePairingStatus);
+  const [addCapabilityOpen, setAddCapabilityOpen] = useState(false);
   useEffect(() => {
     setPairingChecked(!bridge.getMobilePairingStatus);
   }, [bridge]);
@@ -1019,37 +1073,28 @@ export function ArmoryView({
   return (
     <div className="px-armory-shell" data-testid="armory-view">
       <div className="px-sysmap-subtabs" role="tablist" aria-label="System sections">
-        <button
-          ref={controlsTabRef}
-          id="system-tab-controls"
-          type="button"
-          role="tab"
-          data-testid="system-tab-controls"
-          aria-selected={subTab === SystemSubTab.Controls}
-          aria-controls="system-panel-controls"
-          tabIndex={subTab === SystemSubTab.Controls ? 0 : -1}
-          className="px-sysmap-subtab"
-          onClick={() => setSubTab(SystemSubTab.Controls)}
-          onKeyDown={handleSubTabKeyDown}
-        >
-          Devices &amp; Tools
-        </button>
-        <button
-          ref={mapTabRef}
-          id="system-tab-map"
-          type="button"
-          role="tab"
-          data-testid="system-tab-map"
-          aria-selected={subTab === SystemSubTab.SystemMap}
-          aria-controls="system-panel-map"
-          tabIndex={subTab === SystemSubTab.SystemMap ? 0 : -1}
-          className="px-sysmap-subtab"
-          onClick={() => setSubTab(SystemSubTab.SystemMap)}
-          onKeyDown={handleSubTabKeyDown}
-        >
-          System Map
-        </button>
+        {SYSTEM_SUBTABS.map((tab) => (
+          <button
+            key={tab.id}
+            ref={(el) => {
+              tabRefs.current[tab.id] = el;
+            }}
+            id={tab.tabId}
+            type="button"
+            role="tab"
+            data-testid={tab.testId}
+            aria-selected={subTab === tab.id}
+            aria-controls={tab.panelId}
+            tabIndex={subTab === tab.id ? 0 : -1}
+            className="px-sysmap-subtab"
+            onClick={() => setSubTab(tab.id)}
+            onKeyDown={handleSubTabKeyDown}
+          >
+            {tab.label}
+          </button>
+        ))}
       </div>
+
       {subTab === SystemSubTab.SystemMap ? (
         <div
           id="system-panel-map"
@@ -1061,7 +1106,7 @@ export function ArmoryView({
             bridge={bridge}
             snapshot={snapshot}
             pendingApprovalsCount={pendingApprovalsCount}
-            onOpenControls={() => setSubTab(SystemSubTab.Controls)}
+            onOpenControls={() => setSubTab(SystemSubTab.NodesHardware)}
             onOpenSettings={
               onOpenSettings
                 ?? (bridge.openSettings
@@ -1070,12 +1115,14 @@ export function ArmoryView({
             }
           />
         </div>
-      ) : (
+      ) : null}
+
+      {subTab === SystemSubTab.McpTools ? (
       <div
-        id="system-panel-controls"
+        id="system-panel-mcp"
         role="tabpanel"
-        aria-labelledby="system-tab-controls"
-        className="px-armory-bento"
+        aria-labelledby="system-tab-mcp"
+        className="px-armory-panel"
       >
       <PixelFrame variant={FrameVariant.Gold} className="px-card">
         <div className="px-row-between">
@@ -1376,7 +1423,17 @@ export function ArmoryView({
           </ul>
         )}
       </PixelFrame>
+      </div>
+      ) : null}
 
+      {subTab === SystemSubTab.Skills ? (
+      <div
+        id="system-panel-skills"
+        role="tabpanel"
+        aria-labelledby="system-tab-skills"
+        className="px-armory-panel px-sidebar-stack"
+      >
+      {statusMessage ? <div className="px-muted">{statusMessage}</div> : null}
       <PixelFrame className="px-card">
           <div className="px-row-between">
             <div className="px-row-gap">
@@ -1513,7 +1570,39 @@ export function ArmoryView({
             onSkillActivated={() => loadArmory({ preserveStatus: true })}
           />
         ) : null}
+      </div>
+      ) : null}
 
+      {subTab === SystemSubTab.NodesHardware ? (
+      <div
+        id="system-panel-nodes"
+        role="tabpanel"
+        aria-labelledby="system-tab-nodes"
+        className="px-armory-panel px-sidebar-stack"
+      >
+        {statusMessage ? <div className="px-muted">{statusMessage}</div> : null}
+        {pairingChecked && !isMobilePaired ? (
+          <>
+            <div className="px-row-between">
+              <span className="px-label">Nodes &amp; Capabilities</span>
+              <PixelButton
+                variant={ButtonVariant.Primary}
+                data-testid="armory-add-capability-btn"
+                onClick={() => setAddCapabilityOpen(true)}
+              >
+                <span>+ Add Capability</span>
+              </PixelButton>
+            </div>
+            <DeviceMeshGrid bridge={bridge} mobileLocked={false} />
+            <AddCapabilityWizard
+              bridge={bridge}
+              open={addCapabilityOpen}
+              onClose={() => setAddCapabilityOpen(false)}
+              onOpenSettings={onOpenSettings}
+            />
+          </>
+        ) : null}
+        {edgeStatus.platform !== HostPlatform.Web ? (
         <PixelFrame className="px-card" data-testid="native-edge-panel">
           <div className="px-row-between">
             <h3 className="px-title">Desktop & Voice Hardware</h3>
@@ -1532,9 +1621,7 @@ export function ArmoryView({
               Edge Daemon: {edgeStatus.edgeDaemonRunning ? "Running" : "Idle"}
             </PixelBadge>
           </div>
-          {bridge.updateHudConfig
-            && edgeStatus.platform !== HostPlatform.Web
-            && edgeStatus.platform !== HostPlatform.TauriIos ? (
+          {bridge.updateHudConfig && edgeStatus.platform !== HostPlatform.TauriIos ? (
             <div className="px-row-between">
               <div>
                 <div className="px-label">Edge Daemon (Notifications &amp; MCP)</div>
@@ -1566,12 +1653,10 @@ export function ArmoryView({
               </PixelButton>
             </div>
           ) : null}
-          {edgeStatus.platform !== HostPlatform.Web ? (
-            <>
-              <div className="px-row-between">
-                <span className="px-label">Talk Key (Push-to-Talk)</span>
-                <span className="px-keycap" data-testid="active-talk-key">{edgeStatus.hotkey}</span>
-              </div>
+          <div className="px-row-between">
+            <span className="px-label">Talk Key (Push-to-Talk)</span>
+            <span className="px-keycap" data-testid="active-talk-key">{edgeStatus.hotkey}</span>
+          </div>
               {edgeStatus.lastHudPopMs !== null ? (
                 <div className="px-muted">Last HUD pop: {edgeStatus.lastHudPopMs.toFixed(1)}ms</div>
               ) : null}
@@ -1686,12 +1771,6 @@ export function ArmoryView({
                   </div>
                 </>
               ) : null}
-            </>
-          ) : (
-            <div className="px-muted">
-              Running in the web browser. Native floating voice bar and on-device Mac speech run in the desktop app.
-            </div>
-          )}
 
           {edgeStatus.platform === HostPlatform.TauriIos ? (
             <div className="px-list-item" data-testid="ios-sidestore-controls">
@@ -1768,7 +1847,31 @@ export function ArmoryView({
             </div>
           ) : null}
         </PixelFrame>
+        ) : (
+        <PixelFrame className="px-card" data-testid="web-hardware-notice">
+          <div className="px-row-between">
+            <h3 className="px-title">Desktop &amp; Voice Hardware</h3>
+            {onRunSetupWizard ? (
+              <PixelButton variant={ButtonVariant.Secondary} onClick={onRunSetupWizard}>
+                <span>Run Setup Wizard</span>
+              </PixelButton>
+            ) : null}
+          </div>
+          <div className="px-muted">
+            Running in the web browser. Native floating voice bar and on-device Mac speech run in the desktop app.
+          </div>
+        </PixelFrame>
+        )}
+      </div>
+      ) : null}
 
+      {subTab === SystemSubTab.StarterPacks ? (
+      <div
+        id="system-panel-starter-packs"
+        role="tabpanel"
+        aria-labelledby="system-tab-starter-packs"
+        className="px-armory-panel"
+      >
         {!isMobilePaired && starterPacks.length > 0 ? (
           <PixelFrame variant={FrameVariant.Gold} className="px-card" data-testid="starter-packs-card">
             <div className="px-row-between">
@@ -1783,7 +1886,7 @@ export function ArmoryView({
             {starterPackMessage ? (
               <div className="px-muted" role={starterPackError ? "alert" : "status"}>{starterPackMessage}</div>
             ) : null}
-            <ul className="px-list">
+            <ul className="px-starter-packs-grid">
               {starterPacks.map((pack) => {
                 const badgeTone =
                   pack.availability === StarterPackAvailability.Ready
@@ -1801,7 +1904,7 @@ export function ArmoryView({
                 const blockedSkills = pack.blocked_skills ?? [];
                 const blockedWorkflows = pack.blocked_workflows ?? [];
                 return (
-                  <li key={pack.name} className="px-list-item" data-testid={`starter-pack-${pack.name}`}>
+                  <li key={pack.name} className="px-starter-pack-card" data-testid={`starter-pack-${pack.name}`}>
                     <div className="px-row-between">
                       <strong>{pack.label}</strong>
                       <PixelBadge tone={badgeTone}>{badgeLabel}</PixelBadge>
@@ -1827,7 +1930,7 @@ export function ArmoryView({
                         ].join(", ")}
                       </div>
                     ) : null}
-                    <div className="px-row-gap">
+                    <div className="px-starter-pack-actions">
                       <PixelButton
                         variant={pack.availability === StarterPackAvailability.Ready ? ButtonVariant.Secondary : ButtonVariant.Primary}
                         disabled={starterPackBusyName === pack.name}
@@ -1847,17 +1950,29 @@ export function ArmoryView({
               })}
             </ul>
           </PixelFrame>
-        ) : null}
-        {pairingChecked && !isMobilePaired ? (
-          <div className="px-armory-bento-wide">
-            <DeviceMeshGrid bridge={bridge} mobileLocked={false} />
-          </div>
-        ) : null}
-        <div className="px-armory-bento-wide">
-          <SpecialistTeamPanel bridge={bridge} />
-        </div>
+        ) : (
+          <PixelFrame className="px-card" data-testid="starter-packs-empty">
+            <h2 className="px-title">Starter Packs</h2>
+            <div className="px-muted">
+              {isMobilePaired
+                ? "Starter pack activation is available on desktop/web."
+                : "No starter packs reported by the Seraph host."}
+            </div>
+          </PixelFrame>
+        )}
       </div>
-      )}
+      ) : null}
+
+      {subTab === SystemSubTab.Specialists ? (
+      <div
+        id="system-panel-specialists"
+        role="tabpanel"
+        aria-labelledby="system-tab-specialists"
+        className="px-armory-panel"
+      >
+        <SpecialistTeamPanel bridge={bridge} />
+      </div>
+      ) : null}
     </div>
   );
 }

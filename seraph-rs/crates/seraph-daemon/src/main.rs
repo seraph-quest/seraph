@@ -14,10 +14,15 @@ use seraph_daemon::desktop_accessibility::{
     DesktopAccessibilityDriver, DesktopDriverPolicy, dispatch_desktop_rpc,
     native_desktop_driver_diagnostic,
 };
+use seraph_daemon::edge_rpc::{
+    EdgeRpcConfig, handle_edge_mcp_call_tool, handle_edge_probe_capabilities,
+};
 use seraph_daemon::platform::{NativePlatformAdapter, PlatformAdapter};
 use seraph_protocol::edge::{
     DesktopRpcRequest, DesktopRpcResponse, ObserverContextPayload, PairedEdgeCredentials,
+    build_edge_capability_announcements,
 };
+use seraph_protocol::plugins::enabled_edge_mcp_server_names;
 use tracing::{info, warn};
 
 #[derive(Debug, Parser)]
@@ -43,6 +48,12 @@ enum Commands {
         idle_timeout: u64,
         #[arg(long, env = "SERAPH_EDGE_CREDENTIAL_FILE")]
         edge_credential_file: Option<PathBuf>,
+        #[arg(long, env = "SERAPH_PLUGINS_CONFIG")]
+        plugins_config: Option<PathBuf>,
+        #[arg(long, env = "SERAPH_EDGE_BRIDGE_URL", default_value = "http://127.0.0.1:7223")]
+        bridge_url: String,
+        #[arg(long, env = "SERAPH_EDGE_BRIDGE_TOKEN_FILE")]
+        bridge_token_file: Option<PathBuf>,
         #[arg(long, env = "SERAPH_DESKTOP_CONTROL_OPT_IN", default_value_t = false)]
         desktop_control_opt_in: bool,
         #[arg(
@@ -142,6 +153,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             capture_interval,
             idle_timeout,
             edge_credential_file,
+            plugins_config,
+            bridge_url,
+            bridge_token_file,
             desktop_control_opt_in,
             desktop_allow_app,
         } => {
@@ -149,27 +163,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut client = EdgeBackendClient::new(&url, default_worker_id(), creds)?;
             let platform = NativePlatformAdapter;
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            let rpc_task = if client.is_paired() && desktop_control_opt_in {
-                let policy = DesktopDriverPolicy::new(true, desktop_allow_app);
-                match build_native_desktop_driver(policy) {
-                    Ok(driver) => {
-                        let driver: Arc<dyn DesktopAccessibilityDriver> = Arc::from(driver);
-                        let rpc_client = client.clone_for_rpc_poll();
-                        Some(tokio::spawn(desktop_rpc_poll_loop(
-                            rpc_client,
-                            driver,
-                            shutdown_rx,
-                        )))
+            let bridge_token = std::env::var("SERAPH_EDGE_BRIDGE_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    bridge_token_file.as_deref().and_then(|p| {
+                        std::fs::read_to_string(p)
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                });
+            let edge_rpc_cfg = EdgeRpcConfig {
+                plugins_config: plugins_config.clone(),
+                bridge_url,
+                bridge_token,
+                desktop_control_opt_in,
+            };
+            let rpc_task = if client.is_paired() {
+                let driver: Option<Arc<dyn DesktopAccessibilityDriver>> = if desktop_control_opt_in
+                {
+                    let policy = DesktopDriverPolicy::new(true, desktop_allow_app);
+                    match build_native_desktop_driver(policy) {
+                        Ok(drv) => Some(Arc::from(drv)),
+                        Err(err) => {
+                            warn!("desktop accessibility driver unavailable (fail-closed): {err}");
+                            None
+                        }
                     }
-                    Err(err) => {
-                        warn!("desktop accessibility driver unavailable (fail-closed): {err}");
-                        None
-                    }
-                }
+                } else {
+                    None
+                };
+                let rpc_client = client.clone_for_rpc_poll();
+                Some(tokio::spawn(desktop_rpc_poll_loop(
+                    rpc_client,
+                    driver,
+                    edge_rpc_cfg,
+                    shutdown_rx,
+                )))
             } else {
                 None
             };
-            run_loop(&mut client, &platform, poll_interval, ocr, capture_interval, idle_timeout).await;
+            run_loop(
+                &mut client,
+                &platform,
+                poll_interval,
+                ocr,
+                capture_interval,
+                idle_timeout,
+                plugins_config.as_deref(),
+                desktop_control_opt_in,
+            )
+            .await;
             let _ = shutdown_tx.send(true);
             if let Some(handle) = rpc_task {
                 let _ = handle.await;
@@ -241,6 +287,8 @@ async fn run_loop(
     ocr: bool,
     capture_interval: u64,
     idle_timeout: u64,
+    plugins_config: Option<&std::path::Path>,
+    desktop_control_opt_in: bool,
 ) {
     let mut last_window = String::new();
     let mut last_capture: Option<Instant> = None;
@@ -293,7 +341,21 @@ async fn run_loop(
             .map(|t| t.elapsed() >= Duration::from_secs(60))
             .unwrap_or(true);
         if heartbeat_due && client.is_paired() {
-            if let Err(e) = client.post_heartbeat(&[]).await {
+            let edge_servers = plugins_config
+                .map(enabled_edge_mcp_server_names)
+                .unwrap_or_default();
+            // `seraph-daemon run` does not own an embedded `mcp-bridge` server,
+            // so report edge MCP servers as Offline unless bridge liveness is confirmed.
+            let announcements =
+                build_edge_capability_announcements(&edge_servers, false, desktop_control_opt_in);
+            if let Err(e) = client
+                .post_heartbeat_with_capabilities(
+                    &edge_servers,
+                    &announcements,
+                    Some(desktop_control_opt_in),
+                )
+                .await
+            {
                 warn!("edge heartbeat failed: {e}");
             }
             last_heartbeat = Some(Instant::now());
@@ -369,10 +431,11 @@ async fn run_loop(
 
 async fn desktop_rpc_poll_loop(
     client: EdgeBackendClient,
-    driver: Arc<dyn DesktopAccessibilityDriver>,
+    driver: Option<Arc<dyn DesktopAccessibilityDriver>>,
+    edge_rpc_cfg: EdgeRpcConfig,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    info!("desktop RPC relay poll loop started -> origin={}", client.origin());
+    info!("node RPC relay poll loop started -> origin={}", client.origin());
     loop {
         if *shutdown.borrow() {
             break;
@@ -385,7 +448,7 @@ async fn desktop_rpc_poll_loop(
             Ok(Some(envelope)) => {
                 let request_id = envelope.request_id.clone();
                 if !is_valid_rpc_request_id(&request_id) {
-                    warn!("dropping desktop RPC frame with invalid request_id");
+                    warn!("dropping node RPC frame with invalid request_id");
                     continue;
                 }
                 let expired = DateTime::parse_from_rfc3339(&envelope.expires_at)
@@ -394,40 +457,56 @@ async fn desktop_rpc_poll_loop(
                 let rpc_response = if expired {
                     DesktopRpcResponse::Error {
                         code: "invalid_command".to_string(),
-                        message: "desktop rpc request expired before dispatch".to_string(),
+                        message: "node rpc request expired before dispatch".to_string(),
+                    }
+                } else if envelope.method == "edge.probe_capabilities" {
+                    handle_edge_probe_capabilities(&edge_rpc_cfg).await
+                } else if envelope.method == "edge.mcp_call_tool" {
+                    handle_edge_mcp_call_tool(&edge_rpc_cfg, &envelope.params).await
+                } else if envelope.method.starts_with("desktop.") {
+                    match driver.as_ref() {
+                        None => DesktopRpcResponse::Error {
+                            code: "desktop_control_disabled".to_string(),
+                            message: "desktop control opt-in is not enabled on this daemon"
+                                .to_string(),
+                        },
+                        Some(drv_arc) => match envelope.into_rpc_request() {
+                            Ok(req) => {
+                                let drv = Arc::clone(drv_arc);
+                                match tokio::task::spawn_blocking(move || {
+                                    dispatch_desktop_rpc(drv.as_ref(), req)
+                                })
+                                .await
+                                {
+                                    Ok(resp) => resp,
+                                    Err(err) => DesktopRpcResponse::Error {
+                                        code: "driver_failure".to_string(),
+                                        message: format!("desktop rpc worker panicked: {err}"),
+                                    },
+                                }
+                            }
+                            Err(message) => DesktopRpcResponse::Error {
+                                code: "invalid_command".to_string(),
+                                message,
+                            },
+                        },
                     }
                 } else {
-                    match envelope.into_rpc_request() {
-                        Ok(req) => {
-                            let drv = Arc::clone(&driver);
-                            match tokio::task::spawn_blocking(move || {
-                                dispatch_desktop_rpc(drv.as_ref(), req)
-                            })
-                            .await
-                            {
-                                Ok(resp) => resp,
-                                Err(err) => DesktopRpcResponse::Error {
-                                    code: "driver_failure".to_string(),
-                                    message: format!("desktop rpc worker panicked: {err}"),
-                                },
-                            }
-                        }
-                        Err(message) => DesktopRpcResponse::Error {
-                            code: "invalid_command".to_string(),
-                            message,
-                        },
+                    DesktopRpcResponse::Error {
+                        code: "invalid_command".to_string(),
+                        message: "unsupported node rpc method".to_string(),
                     }
                 };
                 if let Err(err) = client
                     .post_desktop_rpc_result(&request_id, &rpc_response)
                     .await
                 {
-                    warn!("failed posting desktop RPC result for {request_id}: {err}");
+                    warn!("failed posting node RPC result for {request_id}: {err}");
                 }
             }
             Ok(None) => {}
             Err(err) => {
-                warn!("desktop RPC poll failed: {err}");
+                warn!("node RPC poll failed: {err}");
                 tokio::select! {
                     _ = shutdown.changed() => break,
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {}
@@ -435,5 +514,5 @@ async fn desktop_rpc_poll_loop(
             }
         }
     }
-    info!("desktop RPC relay poll loop stopped");
+    info!("node RPC relay poll loop stopped");
 }

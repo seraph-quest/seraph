@@ -1477,6 +1477,52 @@ export enum MeshDispatchStatus {
   Unavailable = "unavailable",
 }
 
+export enum NodeCapabilityKind {
+  McpServer = "mcp_server",
+  Cli = "cli",
+  Browser = "browser",
+  DesktopControl = "desktop_control",
+  Voice = "voice",
+  Connector = "connector",
+}
+
+export enum NodeCapabilityState {
+  Ready = "ready",
+  NeedsAuth = "needs_auth",
+  NeedsSetup = "needs_setup",
+  Offline = "offline",
+  Blocked = "blocked",
+  Disabled = "disabled",
+}
+
+export enum NodeCapabilityRiskTier {
+  ReadOnly = "read_only",
+  LowRiskLocal = "low_risk_local",
+  ApprovalRequired = "approval_required",
+  HighRisk = "high_risk",
+}
+
+export enum NodeCapabilitySetupAction {
+  OauthOnCore = "oauth_on_core",
+  CheckOnNode = "check_on_node",
+  OpenNodeConfig = "open_node_config",
+  PairNode = "pair_node",
+  InstallPack = "install_pack",
+}
+
+export interface NodeCapabilityItem {
+  id: string;
+  kind: NodeCapabilityKind;
+  target_node_id: string;
+  display_name: string;
+  state: NodeCapabilityState;
+  risk_tier: NodeCapabilityRiskTier;
+  auth_hint: string | null;
+  setup_action: NodeCapabilitySetupAction | null;
+  tools: string[];
+  checked_at: string | null;
+}
+
 export interface MeshNodeSummary {
   node_id: string;
   label: string;
@@ -1490,6 +1536,7 @@ export interface MeshNodeSummary {
   action_authority: boolean;
   capabilities: string[];
   mcp_servers: string[];
+  typed_capabilities?: NodeCapabilityItem[];
   last_seen_at: string | null;
   degraded_state: string | null;
   spool_count: number;
@@ -1497,6 +1544,20 @@ export interface MeshNodeSummary {
   extension_id: string | null;
   reference: string | null;
   pairing_id: string | null;
+}
+
+export interface MeshNodeProbeResponse {
+  node_id: string;
+  label: string;
+  kind: MeshNodeKind;
+  status: MeshNodeStatus;
+  probed_at: string;
+  bridge_reachable: boolean | null;
+  edge_mcp_servers: string[];
+  mcp_servers: string[];
+  capabilities: string[];
+  typed_capabilities: NodeCapabilityItem[];
+  in_doubt_calls?: Array<Record<string, unknown>>;
 }
 
 export interface DeviceMeshSnapshot {

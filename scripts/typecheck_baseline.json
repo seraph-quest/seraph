@@ -37,7 +37,7 @@
     "src/api/workflows.py": 215,
     "src/api/ws.py": 29,
     "src/app.py": 10,
-    "src/approval/repository.py": 65,
+    "src/approval/repository.py": 60,
     "src/audit/runtime.py": 1,
     "src/auth/service.py": 21,
     "src/browser/downloads.py": 1,

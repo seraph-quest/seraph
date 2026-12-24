@@ -45,6 +45,8 @@ pub struct ServerRuntimeStatus {
     pub name: String,
     pub transport: McpTransport,
     pub location: McpLocation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node_id: Option<String>,
     pub enabled: bool,
     pub status: String,
     pub tool_count: usize,
@@ -164,6 +166,7 @@ impl McpPool {
                         name,
                         transport: entry.transport,
                         location: entry.location,
+                        target_node_id: entry.target_node_id.clone(),
                         enabled: entry.enabled,
                         status: "edge_managed".to_string(),
                         tool_count: 0,
@@ -184,6 +187,7 @@ impl McpPool {
                         name,
                         transport: entry.transport,
                         location: entry.location,
+                        target_node_id: entry.target_node_id.clone(),
                         enabled: false,
                         status: "disabled".to_string(),
                         tool_count: 0,
@@ -203,6 +207,7 @@ impl McpPool {
                             name: name.clone(),
                             transport: entry.transport,
                             location: entry.location,
+                            target_node_id: entry.target_node_id.clone(),
                             enabled: true,
                             status: "connected".to_string(),
                             tool_count: connected.tools.len(),
@@ -220,6 +225,7 @@ impl McpPool {
                             name,
                             transport: entry.transport,
                             location: entry.location,
+                            target_node_id: entry.target_node_id.clone(),
                             enabled: true,
                             status: "blocked".to_string(),
                             tool_count: 0,
@@ -236,6 +242,7 @@ impl McpPool {
                             name,
                             transport: entry.transport,
                             location: entry.location,
+                            target_node_id: entry.target_node_id.clone(),
                             enabled: true,
                             status: "auth_required".to_string(),
                             tool_count: 0,
@@ -252,6 +259,7 @@ impl McpPool {
                             name,
                             transport: entry.transport,
                             location: entry.location,
+                            target_node_id: entry.target_node_id.clone(),
                             enabled: true,
                             status: "error".to_string(),
                             tool_count: 0,
@@ -637,4 +645,59 @@ fn inspect_entry_credentials(entry: &McpServerEntry) -> (bool, Vec<String>) {
     }
     let has_creds = !sources.is_empty();
     (has_creds, sources.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::InMemoryVaultResolver;
+
+    #[tokio::test]
+    async fn apply_config_preserves_target_node_id_in_server_runtime_status() {
+        let cfg = SeraphPluginsConfig::from_yaml_str(
+            r#"
+version: 1
+mcp_servers:
+  apple-edge:
+    enabled: true
+    location: edge
+    target_node_id: mac-work-1
+    transport: stdio
+    command: /usr/bin/true
+  disabled-core:
+    enabled: false
+    location: core
+    transport: streamable-http
+    url: https://api.example.com/mcp
+"#,
+        )
+        .expect("valid yaml");
+
+        let pool = McpPool::new(Arc::new(InMemoryVaultResolver::default()));
+        let statuses = pool.apply_config(cfg, None).await.expect("apply_config");
+        let apple = statuses
+            .iter()
+            .find(|s| s.name == "apple-edge")
+            .expect("apple-edge present");
+        assert_eq!(apple.status, "edge_managed");
+        assert_eq!(apple.target_node_id.as_deref(), Some("mac-work-1"));
+
+        let listed = pool.list_servers().await;
+        let listed_apple = listed
+            .iter()
+            .find(|s| s.name == "apple-edge")
+            .expect("listed apple-edge");
+        assert_eq!(listed_apple.target_node_id.as_deref(), Some("mac-work-1"));
+
+        let serialized_apple = serde_json::to_value(listed_apple).unwrap();
+        assert_eq!(serialized_apple["target_node_id"], "mac-work-1");
+
+        let disabled_core = listed
+            .iter()
+            .find(|s| s.name == "disabled-core")
+            .expect("disabled-core present");
+        assert_eq!(disabled_core.target_node_id, None);
+        let serialized_core = serde_json::to_value(disabled_core).unwrap();
+        assert!(serialized_core.get("target_node_id").is_none());
+    }
 }

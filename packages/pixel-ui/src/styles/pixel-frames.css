@@ -74,11 +74,11 @@
   border-color: var(--px-gold-fill);
 }
 
-/* Frosted floating marble-glass cards layered above the full-screen canvas. */
+/* High-alpha opaque marble cards layered above the full-screen canvas (zero backdrop-filter GPU invalidation). */
 .px-shell--world .px-frame {
-  background-color: var(--px-glass-bg);
-  backdrop-filter: blur(14px) saturate(1.08);
-  -webkit-backdrop-filter: blur(14px) saturate(1.08);
+  background-color: var(--px-bg-1);
+  background-color: color-mix(in srgb, var(--px-bg-1) 96%, transparent);
+  isolation: isolate;
 }
 
 .px-shell--world .px-frame--recessed {
@@ -414,8 +414,18 @@
 .px-pixel-seraph[data-paused="true"] .px-angel-ember,
 .px-pixel-seraph[data-paused="true"] .px-angel-core-spin,
 .px-pixel-seraph[data-paused="true"] .px-angel-alert-lock,
+.px-angel-paused .px-angel-vernier,
+.px-angel-paused .px-angel-platonic,
+.px-angel-paused .px-angel-wings-left,
+.px-angel-paused .px-angel-wings-right,
+.px-angel-paused .px-angel-body,
+.px-angel-paused .px-angel-harmonic,
+.px-angel-paused .px-angel-ember,
+.px-angel-paused .px-angel-core-spin,
+.px-angel-paused .px-angel-alert-lock,
 [data-reduced-motion="true"] > .px-hud-emblem-halo,
-[data-paused="true"] > .px-hud-emblem-halo {
+[data-paused="true"] > .px-hud-emblem-halo,
+.px-angel-paused > .px-hud-emblem-halo {
   animation: none !important;
 }
 
@@ -481,10 +491,10 @@
 
 @keyframes px-angel-ember-pulse {
   0%, 100% {
-    filter: brightness(0.95);
+    opacity: 0.72;
   }
   50% {
-    filter: brightness(1.22);
+    opacity: 1;
   }
 }
 
@@ -677,8 +687,6 @@ html.px-hud-document #root {
   border: 1.5px solid var(--px-line-strong);
   border-radius: 9999px;
   color: var(--px-ink);
-  backdrop-filter: blur(14px) saturate(1.1);
-  -webkit-backdrop-filter: blur(14px) saturate(1.1);
   box-shadow:
     inset 0 1px 0 var(--px-bevel-light),
     0 0 0 1px var(--px-glow-gold),

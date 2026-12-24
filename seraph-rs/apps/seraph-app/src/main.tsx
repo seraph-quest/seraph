@@ -55,8 +55,8 @@ function DesktopRoot() {
             open={settingsOpen}
             section={settingsSection}
             focusTarget={settingsFocusTarget}
-            onSectionChange={(next) => {
-              setSettingsFocusTarget(null);
+            onSectionChange={(next, nextFocus) => {
+              setSettingsFocusTarget(nextFocus ?? null);
               setSettingsSection(next);
             }}
             onClose={() => {

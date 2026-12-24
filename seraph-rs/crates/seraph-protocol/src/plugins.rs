@@ -56,6 +56,8 @@ pub struct McpServerEntry {
     pub transport: McpTransport,
     #[serde(default)]
     pub location: McpLocation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node_id: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
@@ -185,6 +187,7 @@ impl SeraphPluginsConfig {
                     enabled: entry.enabled,
                     transport: McpTransport::StreamableHttp,
                     location: McpLocation::Core,
+                    target_node_id: None,
                     description: entry.description,
                     url: Some(entry.url),
                     headers: entry.headers,
@@ -212,6 +215,13 @@ impl SeraphPluginsConfig {
         }
         for (name, entry) in &mut self.mcp_servers {
             validate_server_name(name)?;
+            if let Some(raw_target) = entry.target_node_id.take() {
+                let trimmed = raw_target.trim();
+                if !trimmed.is_empty() {
+                    validate_target_node_id(trimmed)?;
+                    entry.target_node_id = Some(trimmed.to_string());
+                }
+            }
             entry.timeout_secs = entry.timeout_secs.clamp(1, 300);
             entry.max_output_bytes = entry.max_output_bytes.clamp(1024, MAX_MCP_TASK_OUTPUT_BYTES);
             match entry.transport {
@@ -278,6 +288,20 @@ fn validate_server_name(name: &str) -> Result<(), ProtocolError> {
     {
         return Err(ProtocolError::InvalidConfig(format!(
             "invalid MCP server name '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_target_node_id(node_id: &str) -> Result<(), ProtocolError> {
+    if node_id.is_empty()
+        || node_id.len() > 128
+        || !node_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    {
+        return Err(ProtocolError::InvalidConfig(format!(
+            "invalid target_node_id '{node_id}'"
         )));
     }
     Ok(())
@@ -445,4 +469,108 @@ mcp_servers:
 "#;
         assert!(SeraphPluginsConfig::from_yaml_str(reserved_content_arg_yaml).is_err());
     }
+
+    #[test]
+    fn enabled_edge_mcp_server_names_filters_and_fails_safe() {
+        let missing = std::path::Path::new("/nonexistent/seraph.plugins.yaml");
+        assert!(enabled_edge_mcp_server_names(missing).is_empty());
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "seraph-plugins-edge-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let path = tmp_dir.join("seraph.plugins.yaml");
+        std::fs::write(
+            &path,
+            r#"
+version: 1
+mcp_servers:
+  apple-edge:
+    enabled: true
+    location: edge
+    transport: stdio
+    command: /usr/bin/true
+  disabled-edge:
+    enabled: false
+    location: edge
+    transport: stdio
+    command: /usr/bin/true
+  core-github:
+    enabled: true
+    location: core
+    transport: streamable-http
+    url: http://127.0.0.1:8080/mcp
+"#,
+        )
+        .unwrap();
+        assert_eq!(enabled_edge_mcp_server_names(&path), vec!["apple-edge"]);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&tmp_dir);
+    }
+
+    #[test]
+    fn parses_and_validates_target_node_id_pinning() {
+        let yaml = r#"
+version: 1
+mcp_servers:
+  apple-edge:
+    enabled: true
+    location: edge
+    target_node_id: mac-work-1
+    transport: stdio
+    command: /usr/bin/true
+  core-github:
+    enabled: true
+    location: core
+    transport: streamable-http
+    url: http://127.0.0.1:8080/mcp
+"#;
+        let cfg = SeraphPluginsConfig::from_yaml_str(yaml).expect("valid target_node_id");
+        assert_eq!(
+            cfg.mcp_servers["apple-edge"].target_node_id.as_deref(),
+            Some("mac-work-1")
+        );
+        assert_eq!(cfg.mcp_servers["core-github"].target_node_id, None);
+        let serialized = serde_json::to_value(&cfg.mcp_servers["core-github"]).unwrap();
+        assert!(serialized.get("target_node_id").is_none());
+
+        let bad_yaml = r#"
+version: 1
+mcp_servers:
+  apple-edge:
+    enabled: true
+    location: edge
+    target_node_id: "../evil"
+    transport: stdio
+    command: /usr/bin/true
+"#;
+        assert!(SeraphPluginsConfig::from_yaml_str(bad_yaml).is_err());
+    }
+}
+
+/// Read enabled `location: edge` MCP server names from `seraph.plugins.yaml`.
+///
+/// Fail-safe: returns an empty list if the file is absent, unreadable, or invalid.
+pub fn enabled_edge_mcp_server_names(plugins_yaml: &std::path::Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(plugins_yaml) else {
+        return Vec::new();
+    };
+    let Ok(cfg) = SeraphPluginsConfig::from_yaml_str(&raw) else {
+        return Vec::new();
+    };
+    cfg.mcp_servers
+        .into_iter()
+        .filter(|(name, entry)| {
+            entry.enabled
+                && entry.location == McpLocation::Edge
+                && !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        })
+        .map(|(name, _)| name)
+        .take(32)
+        .collect()
 }

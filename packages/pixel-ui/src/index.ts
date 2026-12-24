@@ -40,8 +40,22 @@ export {
 export {
   SettingsDrawer,
   normalizeSettingsDrawerTab,
+  resolveKnownSettingsDrawerTab,
   type SettingsDrawerProps,
 } from "./components/SettingsDrawer";
+export {
+  ModelConfigSection,
+  ModelProviderTab,
+  type ModelConfigSectionProps,
+} from "./components/ModelConfigSection";
+export {
+  AccountRecoverySection,
+  type AccountRecoverySectionProps,
+} from "./components/AccountRecoverySection";
+export {
+  DevicePairingCards,
+  type DevicePairingCardsProps,
+} from "./components/DevicePairingCards";
 export {
   CheckupPanel,
   type CheckupPanelProps,
@@ -50,6 +64,13 @@ export {
   DeviceMeshGrid,
   type DeviceMeshGridProps,
 } from "./components/DeviceMeshGrid";
+export {
+  AddCapabilityWizard,
+  CAPABILITY_TEMPLATES,
+  CapabilityTemplateId,
+  type AddCapabilityWizardProps,
+  type CapabilityTemplateSpec,
+} from "./components/AddCapabilityWizard";
 export {
   SetupWizardModal,
   type SetupWizardModalProps,

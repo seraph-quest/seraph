@@ -96,12 +96,29 @@ describe("Consolidated Pixel-UI Web App", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Settings/i }));
     await waitFor(() => {
-      expect(screen.getByTestId("mock-settings-panel")).toBeInTheDocument();
+      expect(screen.getByTestId("settings-drawer")).toBeInTheDocument();
     });
+    expect(screen.queryByTestId("mock-settings-panel")).not.toBeInTheDocument();
 
     await waitFor(() => {
       expect(screen.getAllByText("Setup Needed").length).toBeGreaterThan(0);
     });
+  });
+
+  it("opens unified SettingsDrawer on Connectors when ?settings=connectors is set and ignores ?settings=invalid", async () => {
+    window.history.replaceState({}, "", "/?settings=connectors");
+    const { unmount } = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId("settings-drawer")).toBeInTheDocument();
+      expect(screen.getByTestId("connectors-tab")).toBeInTheDocument();
+    });
+    unmount();
+
+    useChatStore.setState({ settingsPanelOpen: false });
+    window.history.replaceState({}, "", "/?settings=invalid");
+    render(<App />);
+    expect(screen.getByTestId("seraph-pixel-app")).toBeInTheDocument();
+    expect(screen.queryByTestId("settings-drawer")).not.toBeInTheDocument();
   });
 
   it("renders FloatingHudView when ?mode=hud is set without chrome leak", () => {

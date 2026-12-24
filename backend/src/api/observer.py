@@ -678,6 +678,8 @@ async def _authenticate_paired_daemon(request: Request):
             reference=adapter.reference,
             name=adapter.name,
             presented_credential=presented,
+            device_id=None if pairing_id else device_id,
+            pairing_id=pairing_id,
         )
     except ValueError as exc:
         code = str(exc)

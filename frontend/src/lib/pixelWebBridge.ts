@@ -3,6 +3,7 @@ import {
   CompanionState,
   HostPlatform,
   MessageKind,
+  SettingsSection,
   ThemeMode,
   type ChatSnapshot,
   type PixelMessage,
@@ -14,10 +15,10 @@ import { useChatStore, type ThemePreference } from "../stores/chatStore";
 import type { ChatMessage } from "../types";
 import type { VoiceModeState, VoiceSettingsPatch } from "../hooks/useVoiceMode";
 import { apiFetch } from "./api";
-import { openSettingsSection, settingsSectionFrom } from "./settingsNavigation";
 
 export interface WebBridgeDeps {
   sendMessage: (message: string) => Promise<boolean>;
+  onOpenSettings?: (section?: SettingsSection | string, focusTarget?: string) => void;
   voice: {
     voiceState: VoiceModeState;
     speakEnabled: boolean;
@@ -118,8 +119,94 @@ export function createPixelWebBridge(depsRef: { current: WebBridgeDeps }): {
   notify: () => void;
 } {
   let runtimeStatus: RuntimeStatusSummary = { ready: true, label: "Checking..." };
+  let cachedRawMessages: ChatMessage[] | null = null;
+  let cachedMappedMessages: PixelMessage[] = [];
+  let cachedRawSessions: ReturnType<typeof useChatStore.getState>["sessions"] | null = null;
+  let cachedMappedSessions: ChatSnapshot["sessions"] = [];
+  let cachedSnapshot: ChatSnapshot | null = null;
+  let lastNotifiedSnapshot: ChatSnapshot | null = null;
+  let unsubStore: (() => void) | null = null;
+
   const listeners = new Set<() => void>();
+
+  const computeSnapshot = (): ChatSnapshot => {
+    const store = useChatStore.getState();
+    const { voice } = depsRef.current;
+
+    if (store.messages !== cachedRawMessages) {
+      cachedRawMessages = store.messages;
+      cachedMappedMessages = Array.isArray(store.messages) ? store.messages.map(mapMessage) : [];
+    }
+
+    if (store.sessions !== cachedRawSessions) {
+      cachedRawSessions = store.sessions;
+      cachedMappedSessions = Array.isArray(store.sessions)
+        ? store.sessions.map((s) => ({
+            id: s.id,
+            title: s.title,
+            updated_at: s.updated_at,
+            last_message: s.last_message,
+          }))
+        : [];
+    }
+
+    const mappedVoiceState = mapVoiceState(voice.voiceState);
+    const connected = store.connectionStatus === "connected";
+    const busy = store.isAgentBusy;
+    const theme = mapTheme(store.themePreference);
+    const voiceRms =
+      mappedVoiceState === CompanionState.Listening || mappedVoiceState === CompanionState.Speaking
+        ? 0.35
+        : 0;
+    const partialTranscript = "";
+
+    if (
+      cachedSnapshot
+      && cachedSnapshot.messages === cachedMappedMessages
+      && cachedSnapshot.sessions === cachedMappedSessions
+      && cachedSnapshot.sessionId === store.sessionId
+      && cachedSnapshot.connected === connected
+      && cachedSnapshot.busy === busy
+      && cachedSnapshot.runtimeStatus === runtimeStatus
+      && cachedSnapshot.theme === theme
+      && cachedSnapshot.speakEnabled === voice.speakEnabled
+      && cachedSnapshot.voiceState === mappedVoiceState
+      && cachedSnapshot.voiceRms === voiceRms
+      && cachedSnapshot.partialTranscript === partialTranscript
+      && cachedSnapshot.voiceError === voice.voiceError
+      && cachedSnapshot.ttsVoice === voice.ttsVoice
+      && cachedSnapshot.ttsSpeed === voice.ttsSpeed
+      && cachedSnapshot.voiceLanguage === voice.voiceLanguage
+    ) {
+      return cachedSnapshot;
+    }
+
+    cachedSnapshot = {
+      messages: cachedMappedMessages,
+      sessions: cachedMappedSessions,
+      sessionId: store.sessionId,
+      connected,
+      busy,
+      runtimeStatus,
+      theme,
+      speakEnabled: voice.speakEnabled,
+      voiceState: mappedVoiceState,
+      voiceRms,
+      partialTranscript,
+      voiceError: voice.voiceError,
+      ttsVoice: voice.ttsVoice,
+      ttsSpeed: voice.ttsSpeed,
+      voiceLanguage: voice.voiceLanguage,
+    };
+    return cachedSnapshot;
+  };
+
   const notify = () => {
+    const next = computeSnapshot();
+    if (next === lastNotifiedSnapshot) {
+      return;
+    }
+    lastNotifiedSnapshot = next;
     for (const listener of listeners) {
       listener();
     }
@@ -179,42 +266,27 @@ export function createPixelWebBridge(depsRef: { current: WebBridgeDeps }): {
       return apiFetch(resolved, init);
     },
 
-    getSnapshot: (): ChatSnapshot => {
-      const store = useChatStore.getState();
-      const { voice } = depsRef.current;
-      const mappedVoiceState = mapVoiceState(voice.voiceState);
-      return {
-        messages: Array.isArray(store.messages) ? store.messages.map(mapMessage) : [],
-        sessions: Array.isArray(store.sessions)
-          ? store.sessions.map((s) => ({
-              id: s.id,
-              title: s.title,
-              updated_at: s.updated_at,
-              last_message: s.last_message,
-            }))
-          : [],
-        sessionId: store.sessionId,
-        connected: store.connectionStatus === "connected",
-        busy: store.isAgentBusy,
-        runtimeStatus,
-        theme: mapTheme(store.themePreference),
-        speakEnabled: voice.speakEnabled,
-        voiceState: mappedVoiceState,
-        voiceRms: mappedVoiceState === CompanionState.Listening || mappedVoiceState === CompanionState.Speaking ? 0.35 : 0,
-        partialTranscript: "",
-        voiceError: voice.voiceError,
-        ttsVoice: voice.ttsVoice,
-        ttsSpeed: voice.ttsSpeed,
-        voiceLanguage: voice.voiceLanguage,
-      };
-    },
+    getSnapshot: computeSnapshot,
 
     subscribe: (listener: () => void) => {
+      if (lastNotifiedSnapshot === null) {
+        lastNotifiedSnapshot = computeSnapshot();
+      }
       listeners.add(listener);
-      const unsubStore = useChatStore.subscribe(() => listener());
+      if (!unsubStore) {
+        unsubStore = useChatStore.subscribe(() => {
+          notify();
+        });
+      }
       return () => {
         listeners.delete(listener);
-        unsubStore();
+        if (listeners.size === 0) {
+          lastNotifiedSnapshot = null;
+          if (unsubStore) {
+            unsubStore();
+            unsubStore = null;
+          }
+        }
       };
     },
 
@@ -266,20 +338,8 @@ export function createPixelWebBridge(depsRef: { current: WebBridgeDeps }): {
       notify();
     },
 
-    openSettings: (section?: string) => {
-      const aliasMap: Record<string, string> = {
-        integrations: "forgejo",
-        security: "policies",
-        devices: "native",
-        grants: "accounts",
-        checkup: "diagnostics",
-        model: "model",
-      };
-      const normalized = section ? (aliasMap[section] ?? section) : undefined;
-      const target = settingsSectionFrom(normalized);
-      if (target) {
-        openSettingsSection(target);
-      }
+    openSettings: (section?: SettingsSection | string, focusTarget?: string) => {
+      depsRef.current.onOpenSettings?.(section, focusTarget);
       useChatStore.getState().setSettingsPanelOpen(true);
     },
   };

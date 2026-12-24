@@ -250,7 +250,7 @@ def _daemon_pairing_consent_sync() -> Consent:
     from datetime import datetime, timezone
     from fastapi import HTTPException
     from src.api.nodes import _find_adapter, _node_inventory
-    from src.extensions.paired_edge import DEFAULT_NODE_EXTENSION_ID, DEFAULT_NODE_REFERENCE, current_pairing
+    from src.extensions.paired_edge import DEFAULT_NODE_EXTENSION_ID, DEFAULT_NODE_REFERENCE, current_pairing, list_pairings
     from src.extensions.state import load_extension_state_payload
     payload = load_extension_state_payload()
     try:
@@ -258,19 +258,45 @@ def _daemon_pairing_consent_sync() -> Consent:
                                 reference=DEFAULT_NODE_REFERENCE)
     except HTTPException:
         return Consent(False, "adapter_consent_missing")
-    _, state = current_pairing(payload, extension_id=adapter.extension_id, reference=adapter.reference,
-                               name=adapter.name)
-    lifecycle = state.lifecycle.value
-    if lifecycle == "revoked":
+    paired_states = [
+        state
+        for _entry, state in list_pairings(
+            payload,
+            extension_id=adapter.extension_id,
+            reference=adapter.reference,
+            name=adapter.name,
+        )
+    ]
+    if not paired_states:
+        _, legacy_state = current_pairing(
+            payload,
+            extension_id=adapter.extension_id,
+            reference=adapter.reference,
+            name=adapter.name,
+        )
+        paired_states = [legacy_state]
+    now = datetime.now(timezone.utc)
+    saw_expired = False
+    saw_revoked = False
+    for state in paired_states:
+        lifecycle = state.lifecycle.value
+        if lifecycle == "revoked":
+            saw_revoked = True
+            continue
+        if lifecycle != "paired":
+            continue
+        if state.expires_at is not None:
+            # The pairing's own lifetime, exactly as daemon ingest already enforces it per request.
+            expires_at = state.expires_at if state.expires_at.tzinfo else state.expires_at.replace(tzinfo=timezone.utc)
+            if now >= expires_at:
+                saw_expired = True
+                continue
+        return Consent(True)
+    if saw_expired:
+        return Consent(False, "adapter_consent_expired")
+    if saw_revoked:
         return Consent(False, "adapter_consent_revoked")
-    if lifecycle != "paired":
-        return Consent(False, "adapter_consent_missing")
-    if state.expires_at is not None:
-        # The pairing's own lifetime, exactly as daemon ingest already enforces it per request.
-        expires_at = state.expires_at if state.expires_at.tzinfo else state.expires_at.replace(tzinfo=timezone.utc)
-        if datetime.now(timezone.utc) >= expires_at:
-            return Consent(False, "adapter_consent_expired")
-    return Consent(True)
+    return Consent(False, "adapter_consent_missing")
 
 
 async def _daemon_ingest_consent() -> Consent:

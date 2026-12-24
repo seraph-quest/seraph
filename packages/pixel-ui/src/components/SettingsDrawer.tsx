@@ -18,23 +18,29 @@ import {
   humanizeReadinessReason,
 } from "../lib/humanErrors";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon, PixelTabs } from "./primitives";
+import { AccountRecoverySection } from "./AccountRecoverySection";
 import { CheckupPanel } from "./CheckupPanel";
 import { ConnectorsTab } from "./ConnectorsTab";
 import { DedicatedBrowserProfileCard } from "./DedicatedBrowserProfileCard";
 import { DesktopControlLaneCard } from "./DesktopControlLaneCard";
 import { DeviceMeshGrid } from "./DeviceMeshGrid";
+import { AddCapabilityWizard } from "./AddCapabilityWizard";
+import { DevicePairingCards } from "./DevicePairingCards";
 import { ExtensionsTab } from "./ExtensionsTab";
 import { LocalModelPackCard } from "./LocalModelPackCard";
+import { ModelConfigSection } from "./ModelConfigSection";
 
 export interface SettingsDrawerProps {
   bridge: SeraphHostBridge;
   open: boolean;
   section: SettingsSection;
   focusTarget?: string | null;
-  onSectionChange: (section: SettingsSection) => void;
+  onSectionChange: (section: SettingsSection, focusTarget?: string | null) => void;
   onClose: () => void;
   onOpenSetup?: () => void;
   onOpenArmory?: () => void;
+  onOpenProtectedReview?: (approval: PendingApprovalItem) => void;
+  onOwnershipRevoked?: () => void;
 }
 
 const DRAWER_TABS = [
@@ -49,34 +55,50 @@ const DRAWER_TABS = [
   { id: SettingsSection.Devices, label: "Devices", icon: <PixelIcon name={PixelIconName.Plug} /> },
 ];
 
-export function normalizeSettingsDrawerTab(section?: SettingsSection | string): SettingsSection {
+export function resolveKnownSettingsDrawerTab(section?: SettingsSection | string | null): SettingsSection | null {
   switch (section) {
     case SettingsSection.Model:
     case "near-slots":
+    case "artifacts":
       return SettingsSection.Model;
     case SettingsSection.Connectors:
     case SettingsSection.Forgejo:
     case SettingsSection.Integrations:
+    case "accounts":
+    case "calendar":
+    case "mail":
+    case "gmail":
+    case "github":
+    case "telegram":
       return SettingsSection.Connectors;
     case SettingsSection.Extensions:
+    case "skills":
+    case "discover":
       return SettingsSection.Extensions;
     case SettingsSection.Checkup:
     case "diagnostics":
       return SettingsSection.Checkup;
     case SettingsSection.Security:
     case SettingsSection.Policies:
+    case "account-recovery":
       return SettingsSection.Security;
     case SettingsSection.Audit:
       return SettingsSection.Audit;
     case SettingsSection.Grants:
       return SettingsSection.Grants;
     case SettingsSection.Devices:
+    case "native":
       return SettingsSection.Devices;
     case SettingsSection.General:
     case SettingsSection.Mcp:
-    default:
       return SettingsSection.General;
+    default:
+      return null;
   }
+}
+
+export function normalizeSettingsDrawerTab(section?: SettingsSection | string): SettingsSection {
+  return resolveKnownSettingsDrawerTab(section) ?? SettingsSection.General;
 }
 
 function makeIdempotencyKey(): string {
@@ -110,8 +132,19 @@ export function SettingsDrawer({
   onClose,
   onOpenSetup,
   onOpenArmory,
+  onOpenProtectedReview,
+  onOwnershipRevoked,
 }: SettingsDrawerProps) {
   const activeTab = normalizeSettingsDrawerTab(section);
+  const [internalFocus, setInternalFocus] = useState<string | null>(focusTarget ?? null);
+  const prevFocusPropRef = useRef<string | null | undefined>(focusTarget);
+  useEffect(() => {
+    if (prevFocusPropRef.current !== focusTarget) {
+      prevFocusPropRef.current = focusTarget;
+      setInternalFocus(focusTarget ?? null);
+    }
+  }, [focusTarget]);
+  const effectiveFocusTarget = focusTarget ?? internalFocus;
   const [mobileLocked, setMobileLocked] = useState<boolean | null>(() =>
     bridge.getMobilePairingStatus ? null : false,
   );
@@ -143,6 +176,7 @@ export function SettingsDrawer({
 
   // Devices
   const [devices, setDevices] = useState<PairedDeviceItem[]>([]);
+  const [addCapabilityOpen, setAddCapabilityOpen] = useState(false);
 
   // Model (read-only ADR-035 / ADR-040 status)
   const [modelStatus, setModelStatus] = useState<{
@@ -577,7 +611,10 @@ export function SettingsDrawer({
           <PixelTabs
             tabs={DRAWER_TABS}
             active={activeTab}
-            onSelect={onSectionChange}
+            onSelect={(next) => {
+              setInternalFocus(null);
+              onSectionChange(next, null);
+            }}
             ariaLabel="Settings Sections"
           />
         </div>
@@ -601,9 +638,16 @@ export function SettingsDrawer({
               </div>
             </PixelFrame>
           ) : activeTab === SettingsSection.Connectors ? (
-            <ConnectorsTab bridge={bridge} focusTarget={focusTarget} />
+            <ConnectorsTab
+              bridge={bridge}
+              focusTarget={effectiveFocusTarget}
+              onOpenAccountRecovery={() => {
+                setInternalFocus("account-recovery");
+                onSectionChange(SettingsSection.Security, "account-recovery");
+              }}
+            />
           ) : activeTab === SettingsSection.Extensions ? (
-            <ExtensionsTab bridge={bridge} focusTarget={focusTarget} onOpenArmory={onOpenArmory} />
+            <ExtensionsTab bridge={bridge} focusTarget={effectiveFocusTarget} onOpenArmory={onOpenArmory} />
           ) : activeTab === SettingsSection.Checkup ? (
             <CheckupPanel
               bridge={bridge}
@@ -634,23 +678,11 @@ export function SettingsDrawer({
               ) : (
                 <div className="px-muted">Loading model status…</div>
               )}
-              <div className="px-editor-grid">
-                <PixelFrame className="px-editor-card">
-                  <strong>Private Cloud (NEAR AI)</strong>
-                  <div className="px-muted">
-                    Uses an approved private-cloud model. Seraph never silently switches providers or models.
-                  </div>
-                </PixelFrame>
-                <PixelFrame className="px-editor-card">
-                  <strong>My Own Server</strong>
-                  <div className="px-muted">
-                    Uses a verified OpenAI-compatible server on your computer, LAN, or Tailscale network with zero provider fees.
-                  </div>
-                </PixelFrame>
-              </div>
-              <div className="px-muted">
-                Read-only summary (no model calls made). Model route credentials and endpoints are managed on your paired Seraph host.
-              </div>
+              <ModelConfigSection
+                bridge={bridge}
+                mobileLocked={mobileLocked}
+                onUpdated={() => void loadTab(SettingsSection.Model)}
+              />
               <LocalModelPackCard bridge={bridge} mobileLocked={mobileLocked} />
             </div>
           ) : activeTab === SettingsSection.General ? (
@@ -744,6 +776,12 @@ export function SettingsDrawer({
             </div>
           ) : activeTab === SettingsSection.Security ? (
             <>
+              <AccountRecoverySection
+                bridge={bridge}
+                mobileLocked={mobileLocked}
+                focused={effectiveFocusTarget === "account-recovery"}
+                onRevoked={onOwnershipRevoked}
+              />
               <div className="px-label">Pending Approvals ({pendingApprovals.length})</div>
               {pendingApprovals.length === 0 ? (
                 <div className="px-muted">No pending approvals.</div>
@@ -774,6 +812,16 @@ export function SettingsDrawer({
                             >
                               <PixelIcon name={PixelIconName.Check} />
                               <span>Approve</span>
+                            </PixelButton>
+                          ) : onOpenProtectedReview && item.tool_name === "connector.send" ? (
+                            <PixelButton
+                              variant={ButtonVariant.Secondary}
+                              disabled={busyKey === `approval:${item.id}`}
+                              data-testid="open-protected-review-btn"
+                              onClick={() => onOpenProtectedReview(item)}
+                            >
+                              <PixelIcon name={PixelIconName.Shield} />
+                              <span>Open protected review</span>
                             </PixelButton>
                           ) : null}
                           <PixelButton
@@ -878,7 +926,39 @@ export function SettingsDrawer({
             </>
           ) : (
             <>
+              {mobileLocked === false ? (
+                <div className="px-row-between">
+                  <span className="px-label">Node Capabilities</span>
+                  <PixelButton
+                    variant={ButtonVariant.Primary}
+                    data-testid="settings-add-capability-btn"
+                    onClick={() => setAddCapabilityOpen(true)}
+                  >
+                    <span>+ Add Capability</span>
+                  </PixelButton>
+                </div>
+              ) : null}
               <DeviceMeshGrid bridge={bridge} mobileLocked={mobileLocked} />
+              {mobileLocked === false ? (
+                <AddCapabilityWizard
+                  bridge={bridge}
+                  open={addCapabilityOpen}
+                  mobileLocked={mobileLocked}
+                  onClose={() => setAddCapabilityOpen(false)}
+                  onOpenSettings={(nextSection) => {
+                    if (nextSection) {
+                      onSectionChange(nextSection);
+                      void loadTab(nextSection);
+                    }
+                  }}
+                  onCompleted={() => void loadTab(SettingsSection.Devices)}
+                />
+              ) : null}
+              <DevicePairingCards
+                bridge={bridge}
+                mobileLocked={mobileLocked}
+                onPaired={() => void loadTab(SettingsSection.Devices)}
+              />
               <div className="px-label">Paired Devices ({devices.length})</div>
               {devices.length === 0 ? (
                 <div className="px-muted">No paired devices found.</div>

@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use seraph_protocol::edge::{
     CaptureUploadPayload, DesktopRpcRequest, DesktopRpcResponse, EMPTY_CONTENT_SHA256,
     EdgeHeartbeatPayload, EdgeHeartbeatTelemetry, MAX_CAPTURE_UPLOAD_BYTES,
-    NotificationPollResponse, NotificationReceiptPayload, ObserverContextPayload,
-    PairedEdgeCredentials, ScreenAnalysisSettings, default_blocklist, default_platform,
-    is_sensitive_app_blocked, validate_backend_origin,
+    NodeCapabilityAnnouncement, NotificationPollResponse, NotificationReceiptPayload,
+    ObserverContextPayload, PairedEdgeCredentials, ScreenAnalysisSettings, default_blocklist,
+    default_platform, is_sensitive_app_blocked, validate_backend_origin,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -519,6 +519,15 @@ impl EdgeBackendClient {
     }
 
     pub fn heartbeat_telemetry(&self, edge_mcp_servers: Vec<String>) -> EdgeHeartbeatTelemetry {
+        self.heartbeat_telemetry_with_capabilities(edge_mcp_servers, Vec::new(), None)
+    }
+
+    pub fn heartbeat_telemetry_with_capabilities(
+        &self,
+        edge_mcp_servers: Vec<String>,
+        advertised_capabilities: Vec<NodeCapabilityAnnouncement>,
+        desktop_control_enabled: Option<bool>,
+    ) -> EdgeHeartbeatTelemetry {
         let mut clean = Vec::new();
         for name in edge_mcp_servers {
             let trimmed = name.trim();
@@ -535,9 +544,67 @@ impl EdgeBackendClient {
                 }
             }
         }
+        let mut clean_caps = Vec::new();
+        for cap in advertised_capabilities {
+            let id = cap.id.trim();
+            if id.is_empty()
+                || id.len() > 64
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+                || clean_caps
+                    .iter()
+                    .any(|existing: &NodeCapabilityAnnouncement| existing.id == id)
+            {
+                continue;
+            }
+            let display_name: String = cap
+                .display_name
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect();
+            let display_name = if display_name.is_empty() {
+                id.to_string()
+            } else {
+                display_name
+            };
+            let tools: Vec<String> = cap
+                .tools
+                .into_iter()
+                .filter_map(|t| {
+                    let t = t.trim();
+                    if !t.is_empty()
+                        && t.len() <= 128
+                        && t.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'_' | b'.' | b':' | b'/' | b'-')
+                        })
+                    {
+                        Some(t.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .take(32)
+                .collect();
+            clean_caps.push(NodeCapabilityAnnouncement {
+                id: id.to_string(),
+                kind: cap.kind,
+                display_name,
+                state: cap.state,
+                tools,
+            });
+            if clean_caps.len() >= 32 {
+                break;
+            }
+        }
         EdgeHeartbeatTelemetry {
             platform: Some(default_platform()),
             edge_mcp_servers: clean,
+            advertised_capabilities: clean_caps,
+            desktop_control_enabled,
         }
     }
 
@@ -545,10 +612,24 @@ impl EdgeBackendClient {
         &mut self,
         edge_mcp_servers: &[String],
     ) -> Result<(), DaemonClientError> {
+        self.post_heartbeat_with_capabilities(edge_mcp_servers, &[], None)
+            .await
+    }
+
+    pub async fn post_heartbeat_with_capabilities(
+        &mut self,
+        edge_mcp_servers: &[String],
+        advertised_capabilities: &[NodeCapabilityAnnouncement],
+        desktop_control_enabled: Option<bool>,
+    ) -> Result<(), DaemonClientError> {
         let Some(creds) = self.creds.clone() else {
             return Ok(());
         };
-        let telemetry = self.heartbeat_telemetry(edge_mcp_servers.to_vec());
+        let telemetry = self.heartbeat_telemetry_with_capabilities(
+            edge_mcp_servers.to_vec(),
+            advertised_capabilities.to_vec(),
+            desktop_control_enabled,
+        );
         for attempt in 0..2 {
             self.heartbeat_seq = self.heartbeat_seq.saturating_add(1);
             let payload = EdgeHeartbeatPayload {
@@ -568,6 +649,8 @@ impl EdgeBackendClient {
                 action_authority: false,
                 platform: telemetry.platform.clone(),
                 edge_mcp_servers: telemetry.edge_mcp_servers.clone(),
+                advertised_capabilities: telemetry.advertised_capabilities.clone(),
+                desktop_control_enabled: telemetry.desktop_control_enabled,
             };
             let resp = self
                 .http

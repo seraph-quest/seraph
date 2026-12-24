@@ -1,14 +1,45 @@
-import { useEffect, useMemo, useRef } from "react";
-import { SeraphPixelApp } from "@seraph/pixel-ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  SeraphPixelApp,
+  SettingsDrawer,
+  SettingsSection,
+  normalizeSettingsDrawerTab,
+  resolveKnownSettingsDrawerTab,
+} from "@seraph/pixel-ui";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { useWebSocket } from "./hooks/useWebSocket";
 import { useVoiceMode } from "./hooks/useVoiceMode";
 import { applyThemePreference } from "./lib/theme";
 import { createPixelWebBridge, type WebBridgeDeps } from "./lib/pixelWebBridge";
+import { appEventBus } from "./lib/appEventBus";
+import {
+  SETTINGS_OPEN_SECTION_EVENT,
+  openSettingsSection,
+  settingsSectionFrom,
+  type SettingsOpenSectionEvent,
+  type SettingsSectionId,
+} from "./lib/settingsNavigation";
 import { useChatStore } from "./stores/chatStore";
-import { OperatorAuthGate } from "./components/auth/OperatorAuthGate";
+import { OperatorAuthGate, useOptionalOperatorAuth } from "./components/auth/OperatorAuthGate";
 import { InterfaceDomainBlockBanner } from "./components/InterfaceDomainBlockBanner";
 import { handleConnectorCallback } from "./lib/connectorCallback";
+
+const LEGACY_WEB_SETTINGS_SECTIONS: ReadonlySet<string> = new Set([
+  "cost-ledger",
+  "workflows",
+  "repo-sandbox",
+  "agent-network",
+  "background-jobs",
+  "screenshot-folder",
+  "reports",
+  "runtime-host",
+  "model-routes",
+  "near-text",
+  "capability-checks",
+  "moltbook",
+  "memory",
+  "guardian",
+]);
 
 function resolveDisplayMode(): "console" | "hud" {
   if (typeof window === "undefined") return "console";
@@ -19,10 +50,55 @@ function resolveDisplayMode(): "console" | "hud" {
 function AuthenticatedApp({ mode }: { mode: "console" | "hud" }) {
   const { sendMessage } = useWebSocket();
   const voice = useVoiceMode();
+  const operatorAuth = useOptionalOperatorAuth();
   const themePreference = useChatStore((s) => s.themePreference);
+  const settingsPanelOpen = useChatStore((s) => s.settingsPanelOpen);
+  const setSettingsPanelOpen = useChatStore((s) => s.setSettingsPanelOpen);
 
-  const depsRef = useRef<WebBridgeDeps>({ sendMessage, voice });
-  depsRef.current = { sendMessage, voice };
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>(SettingsSection.General);
+  const [settingsFocusTarget, setSettingsFocusTarget] = useState<string | null>(null);
+  const [legacySettingsOpen, setLegacySettingsOpen] = useState(false);
+  const pendingLegacySectionRef = useRef<SettingsSectionId | null>(null);
+  const forwardingLegacyEventRef = useRef(false);
+
+  const openLegacySettings = useCallback((legacySection?: SettingsSectionId) => {
+    pendingLegacySectionRef.current = legacySection ?? null;
+    setLegacySettingsOpen(true);
+    setSettingsPanelOpen(true);
+  }, [setSettingsPanelOpen]);
+
+  const handleOpenSettings = useCallback((section?: SettingsSection | string, focusTarget?: string) => {
+    if (typeof section === "string" && LEGACY_WEB_SETTINGS_SECTIONS.has(section)) {
+      const legacyTarget = settingsSectionFrom(section) ?? (section === "memory" ? "general" : undefined);
+      openLegacySettings(legacyTarget);
+      return;
+    }
+    setLegacySettingsOpen(false);
+    setSettingsSection(normalizeSettingsDrawerTab(section));
+    setSettingsFocusTarget(focusTarget ?? null);
+    setSettingsPanelOpen(true);
+  }, [openLegacySettings, setSettingsPanelOpen]);
+
+  useEffect(() => {
+    if (!settingsPanelOpen && legacySettingsOpen) {
+      setLegacySettingsOpen(false);
+    }
+  }, [settingsPanelOpen, legacySettingsOpen]);
+
+  useEffect(() => {
+    if (!legacySettingsOpen || !pendingLegacySectionRef.current) return;
+    const targetSection = pendingLegacySectionRef.current;
+    pendingLegacySectionRef.current = null;
+    forwardingLegacyEventRef.current = true;
+    try {
+      openSettingsSection(targetSection);
+    } finally {
+      forwardingLegacyEventRef.current = false;
+    }
+  }, [legacySettingsOpen]);
+
+  const depsRef = useRef<WebBridgeDeps>({ sendMessage, voice, onOpenSettings: handleOpenSettings });
+  depsRef.current = { sendMessage, voice, onOpenSettings: handleOpenSettings };
 
   const { bridge, notify } = useMemo(() => createPixelWebBridge(depsRef), []);
 
@@ -46,8 +122,29 @@ function AuthenticatedApp({ mode }: { mode: "console" | "hud" }) {
 
   useEffect(() => {
     // #1309: a connector's sign-in comes back to /connectors/callback once.
-    if (typeof window !== "undefined") void handleConnectorCallback();
-  }, []);
+    if (typeof window === "undefined") return;
+    void handleConnectorCallback();
+    // #1761: support deep-link /?settings=connectors (e.g. Desktop Google OAuth handoff).
+    const params = new URLSearchParams(window.location.search);
+    const requestedSettings = params.get("settings");
+    if (requestedSettings) {
+      const knownTab = resolveKnownSettingsDrawerTab(requestedSettings);
+      if (knownTab) {
+        handleOpenSettings(knownTab);
+      }
+    }
+  }, [handleOpenSettings]);
+
+  useEffect(() => {
+    const handleOpenSectionEvent = (event: SettingsOpenSectionEvent) => {
+      if (forwardingLegacyEventRef.current) return;
+      handleOpenSettings(event?.section, event?.focus);
+    };
+    appEventBus.on(SETTINGS_OPEN_SECTION_EVENT, handleOpenSectionEvent);
+    return () => {
+      appEventBus.off(SETTINGS_OPEN_SECTION_EVENT, handleOpenSectionEvent);
+    };
+  }, [handleOpenSettings]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -93,7 +190,39 @@ function AuthenticatedApp({ mode }: { mode: "console" | "hud" }) {
     <>
       {mode === "console" ? <InterfaceDomainBlockBanner /> : null}
       <SeraphPixelApp bridge={bridge} mode={mode} />
-      {mode === "console" ? <SettingsPanel /> : null}
+      {mode === "console" && settingsPanelOpen && !legacySettingsOpen ? (
+        <div className="px-root" style={{ backgroundColor: "transparent" }}>
+          <SettingsDrawer
+            bridge={bridge}
+            open={settingsPanelOpen}
+            section={settingsSection}
+            focusTarget={settingsFocusTarget}
+            onSectionChange={(next, nextFocus) => {
+              setSettingsFocusTarget(nextFocus ?? null);
+              setSettingsSection(next);
+            }}
+            onClose={() => {
+              setSettingsFocusTarget(null);
+              setSettingsPanelOpen(false);
+            }}
+            onOpenProtectedReview={(approval) => {
+              if (approval.tool_name === "connector.send") {
+                openLegacySettings("connectors");
+              } else {
+                setSettingsPanelOpen(false);
+              }
+            }}
+            onOwnershipRevoked={() => {
+              if (operatorAuth) {
+                void operatorAuth.refreshSession();
+              } else if (typeof window !== "undefined") {
+                window.location.reload();
+              }
+            }}
+          />
+        </div>
+      ) : null}
+      {mode === "console" && legacySettingsOpen ? <SettingsPanel /> : null}
     </>
   );
 }

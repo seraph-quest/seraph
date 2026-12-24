@@ -43,8 +43,11 @@ from src.extensions.node_pairing import (
 from src.extensions.state import (
     extension_state_entry,
     load_extension_state_payload,
+    node_adapter_device_pairings,
     node_adapter_pairing_entry,
+    node_adapter_pairing_entry_for_device,
     save_extension_state_payload,
+    set_node_adapter_device_pairing_entry,
     set_node_adapter_pairing_entry,
 )
 from src.vault.repository import vault_repository
@@ -291,13 +294,54 @@ def current_pairing(
     extension_id: str,
     reference: str,
     name: str,
+    device_id: str | None = None,
+    pairing_id: str | None = None,
 ) -> tuple[dict[str, Any], NodePairingState]:
     state_entry = extension_state_entry(payload, extension_id, create=False) or {}
-    raw = node_adapter_pairing_entry(state_entry, reference=reference, name=name, create=False)
+    if device_id is not None or pairing_id is not None:
+        raw = node_adapter_pairing_entry_for_device(
+            state_entry,
+            reference=reference,
+            name=name,
+            device_id=device_id,
+            pairing_id=pairing_id,
+            create=False,
+        )
+    else:
+        raw = node_adapter_pairing_entry(state_entry, reference=reference, name=name, create=False)
     entry = raw if isinstance(raw, dict) else {}
-    device_id = str(entry.get("device_id") or f"device-{hashlib.sha256(f'{extension_id}:{reference}'.encode()).hexdigest()[:12]}")
-    pairing_id = str(entry.get("pairing_id") or f"pairing-{hashlib.sha256(f'{extension_id}:{reference}:{device_id}'.encode()).hexdigest()[:12]}")
-    return entry, pairing_state_from_entry(entry, device_id=device_id, pairing_id=pairing_id)
+    resolved_device_id = str(
+        entry.get("device_id")
+        or device_id
+        or f"device-{hashlib.sha256(f'{extension_id}:{reference}'.encode()).hexdigest()[:12]}"
+    )
+    resolved_pairing_id = str(
+        entry.get("pairing_id")
+        or pairing_id
+        or f"pairing-{hashlib.sha256(f'{extension_id}:{reference}:{resolved_device_id}'.encode()).hexdigest()[:12]}"
+    )
+    return entry, pairing_state_from_entry(entry, device_id=resolved_device_id, pairing_id=resolved_pairing_id)
+
+
+def list_pairings(
+    payload: dict[str, Any],
+    *,
+    extension_id: str,
+    reference: str,
+    name: str,
+) -> list[tuple[dict[str, Any], NodePairingState]]:
+    """Return every device pairing for an adapter (keyed + legacy scalar slot), sorted by ``device_id``."""
+    state_entry = extension_state_entry(payload, extension_id, create=False) or {}
+    by_device = node_adapter_device_pairings(state_entry, reference=reference, name=name)
+    results: list[tuple[dict[str, Any], NodePairingState]] = []
+    for dev_id in sorted(by_device.keys()):
+        entry = by_device[dev_id]
+        pair_id = str(
+            entry.get("pairing_id")
+            or f"pairing-{hashlib.sha256(f'{extension_id}:{reference}:{dev_id}'.encode()).hexdigest()[:12]}"
+        )
+        results.append((entry, pairing_state_from_entry(entry, device_id=dev_id, pairing_id=pair_id)))
+    return results
 
 
 async def verify_pairing_credential(
@@ -307,6 +351,8 @@ async def verify_pairing_credential(
     reference: str,
     name: str,
     presented_credential: str,
+    device_id: str | None = None,
+    pairing_id: str | None = None,
 ) -> tuple[dict[str, Any], NodePairingState]:
     """Compare a raw edge credential with the encrypted vault value.
 
@@ -319,6 +365,8 @@ async def verify_pairing_credential(
         extension_id=extension_id,
         reference=reference,
         name=name,
+        device_id=device_id,
+        pairing_id=pairing_id,
     )
     await resolve_pairing_secret(entry, state, extension_id=extension_id,
         reference=reference, presented_credential=presented_credential)
@@ -374,7 +422,7 @@ def _token() -> str:
     return secrets.token_urlsafe(32)
 
 
-async def create_pairing(
+async def _create_pairing_impl(
     payload: dict[str, Any],
     *,
     extension_id: str,
@@ -389,14 +437,15 @@ async def create_pairing(
     policy: NodePairingPolicy | None = None,
     expected_revision: int | None = None,
     owner_binding: dict[str, str] | None = None,
+    keyed_by_device: bool = False,
 ) -> tuple[dict[str, Any], str, int]:
-    """Pair an edge and return its one-time raw credential to the caller.
-
-    ``owner_binding`` adds caller-owned fields to the entry before its only
-    save, so a pairing is never persisted without them.
-    """
-
-    _, current = current_pairing(payload, extension_id=extension_id, reference=reference, name=name)
+    _, current = current_pairing(
+        payload,
+        extension_id=extension_id,
+        reference=reference,
+        name=name,
+        device_id=device_id if keyed_by_device else None,
+    )
     effective_policy = policy or NodePairingPolicy()
     credential_scope = canonical_edge_scope(
         device_id=device_id,
@@ -436,15 +485,99 @@ async def create_pairing(
         if any(name in entry for name in owner_binding):
             raise ValueError("pairing_owner_binding_conflict")
         entry.update(owner_binding)
-    set_node_adapter_pairing_entry(
+    if keyed_by_device:
+        set_node_adapter_device_pairing_entry(
+            payload,
+            extension_id=extension_id,
+            reference=reference,
+            name=name,
+            device_id=device_id,
+            pairing=entry,
+        )
+    else:
+        set_node_adapter_pairing_entry(
+            payload,
+            extension_id=extension_id,
+            reference=reference,
+            name=name,
+            pairing=entry,
+        )
+    persisted_revision = save_extension_state_payload(payload, expected_revision=expected_revision)
+    return entry, raw_credential, persisted_revision
+
+
+async def create_pairing(
+    payload: dict[str, Any],
+    *,
+    extension_id: str,
+    reference: str,
+    name: str,
+    device_id: str,
+    pairing_id: str,
+    owner_principal_id: str,
+    label: str | None = None,
+    capability_scope: str = "media.ingest",
+    data_purpose: str = "screen_capture",
+    policy: NodePairingPolicy | None = None,
+    expected_revision: int | None = None,
+    owner_binding: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], str, int]:
+    """Pair an edge and return its one-time raw credential to the caller.
+
+    ``owner_binding`` adds caller-owned fields to the entry before its only
+    save, so a pairing is never persisted without them.
+    """
+    return await _create_pairing_impl(
         payload,
         extension_id=extension_id,
         reference=reference,
         name=name,
-        pairing=entry,
+        device_id=device_id,
+        pairing_id=pairing_id,
+        owner_principal_id=owner_principal_id,
+        label=label,
+        capability_scope=capability_scope,
+        data_purpose=data_purpose,
+        policy=policy,
+        expected_revision=expected_revision,
+        owner_binding=owner_binding,
+        keyed_by_device=False,
     )
-    persisted_revision = save_extension_state_payload(payload, expected_revision=expected_revision)
-    return entry, raw_credential, persisted_revision
+
+
+async def create_device_pairing(
+    payload: dict[str, Any],
+    *,
+    extension_id: str,
+    reference: str,
+    name: str,
+    device_id: str,
+    pairing_id: str,
+    owner_principal_id: str,
+    label: str | None = None,
+    capability_scope: str = "media.ingest",
+    data_purpose: str = "screen_capture",
+    policy: NodePairingPolicy | None = None,
+    expected_revision: int | None = None,
+    owner_binding: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], str, int]:
+    """Pair a multi-node edge device keyed by ``device_id`` without clobbering sibling devices."""
+    return await _create_pairing_impl(
+        payload,
+        extension_id=extension_id,
+        reference=reference,
+        name=name,
+        device_id=device_id,
+        pairing_id=pairing_id,
+        owner_principal_id=owner_principal_id,
+        label=label,
+        capability_scope=capability_scope,
+        data_purpose=data_purpose,
+        policy=policy,
+        expected_revision=expected_revision,
+        owner_binding=owner_binding,
+        keyed_by_device=True,
+    )
 
 
 async def rotate_pairing(
@@ -455,8 +588,17 @@ async def rotate_pairing(
     name: str,
     current_credential: str,
     expected_revision: int | None = None,
+    device_id: str | None = None,
+    pairing_id: str | None = None,
 ) -> tuple[dict[str, Any], str, int]:
-    entry, current = current_pairing(payload, extension_id=extension_id, reference=reference, name=name)
+    entry, current = current_pairing(
+        payload,
+        extension_id=extension_id,
+        reference=reference,
+        name=name,
+        device_id=device_id,
+        pairing_id=pairing_id,
+    )
     await resolve_pairing_secret(entry, current, extension_id=extension_id,
         reference=reference, presented_credential=current_credential)
     scope = entry.get("credential_scope")
@@ -504,13 +646,28 @@ async def rotate_pairing(
     entry["credential_owner_scope_version"] = "owner-v1"
     entry["credential_vault_key"] = new_key
     entry.pop("selected_context_target", None)
-    set_node_adapter_pairing_entry(
-        payload,
-        extension_id=extension_id,
-        reference=reference,
-        name=name,
-        pairing=entry,
-    )
+    state_entry = extension_state_entry(payload, extension_id, create=False) or {}
+    by_device = state_entry.get("node_pairings_by_device")
+    if (
+        isinstance(by_device, dict)
+        and current.device_id in by_device
+    ) or device_id is not None:
+        set_node_adapter_device_pairing_entry(
+            payload,
+            extension_id=extension_id,
+            reference=reference,
+            name=name,
+            device_id=current.device_id,
+            pairing=entry,
+        )
+    else:
+        set_node_adapter_pairing_entry(
+            payload,
+            extension_id=extension_id,
+            reference=reference,
+            name=name,
+            pairing=entry,
+        )
     persisted_revision = save_extension_state_payload(payload, expected_revision=expected_revision)
     return entry, raw_credential, persisted_revision
 
@@ -548,7 +705,14 @@ async def authenticate_edge_request(
 ) -> EdgeAuthenticatedRequest:
     """Authenticate a request and build the pure contract envelope."""
 
-    entry, state = current_pairing(payload, extension_id=extension_id, reference=reference, name=name)
+    entry, state = current_pairing(
+        payload,
+        extension_id=extension_id,
+        reference=reference,
+        name=name,
+        device_id=device_id,
+        pairing_id=pairing_id,
+    )
     credential_scope = entry.get("credential_scope")
     credential_ref = entry.get("credential_ref")
     if not isinstance(credential_scope, str) or not isinstance(credential_ref, str):
@@ -648,9 +812,11 @@ __all__ = [
     "authenticate_edge_request",
     "canonical_edge_scope",
     "content_hash",
+    "create_device_pairing",
     "create_pairing",
     "current_pairing",
     "decode_content",
+    "list_pairings",
     "pairing_entry_from_state",
     "pairing_state_from_entry",
     "parse_timestamp",

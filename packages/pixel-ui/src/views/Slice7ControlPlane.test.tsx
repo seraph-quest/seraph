@@ -421,17 +421,16 @@ describe("Slice 7 control plane", () => {
     });
     render(<ArmoryView bridge={bridge} currentTheme={ThemeMode.Night} />);
 
-    await waitFor(() => expect(screen.getByTestId("mcp-host-sync-badge").textContent).toContain("connected"));
-    expect(screen.getByTestId("skill-errors-badge").textContent).toContain("1 error");
-
-    // VPN refresh updates local badge directly from tailscale_offline -> connected.
-    const iosPanel = screen.getByTestId("ios-sidestore-controls");
-    expect(within(iosPanel).getByText("tailscale_offline")).toBeTruthy();
+    // VPN refresh on default Nodes & Hardware subtab updates local badge directly from tailscale_offline -> connected.
+    const iosPanel = await screen.findByTestId("ios-sidestore-controls");
+    await waitFor(() => expect(within(iosPanel).getByText("tailscale_offline")).toBeTruthy());
     fireEvent.click(within(iosPanel).getByRole("button", { name: "Check Tailscale VPN" }));
     await waitFor(() => expect(within(iosPanel).getByText("connected")).toBeTruthy());
     expect(refreshVpnConnectivity).toHaveBeenCalledTimes(2);
 
-    // MCP editor validate + 409 conflict + retry save.
+    // Switch to MCP & Tools subtab: sync badge + editor validate + 409 conflict + retry save.
+    fireEvent.click(screen.getByTestId("system-tab-mcp"));
+    await waitFor(() => expect(screen.getByTestId("mcp-host-sync-badge").textContent).toContain("connected"));
     const notesRow = screen.getByText("notes").closest("li")!;
     fireEvent.click(within(notesRow).getByRole("button", { name: "Edit" }));
     await waitFor(() => expect(screen.getByTestId("mcp-server-editor")).toBeTruthy());
@@ -442,7 +441,9 @@ describe("Slice 7 control plane", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save Config" }));
     await waitFor(() => expect(screen.getByText(/Saved plugin configuration/i)).toBeTruthy());
 
-    // Skill toggle + edit + save.
+    // Switch to Skills subtab: errors badge + skill toggle + edit + save.
+    fireEvent.click(screen.getByTestId("system-tab-skills"));
+    expect(screen.getByTestId("skill-errors-badge").textContent).toContain("1 error");
     fireEvent.click(screen.getByRole("button", { name: "Disable" }));
     await waitFor(() => expect(screen.getByText(/Disabled skill 'alpha'/i)).toBeTruthy());
     const alphaRow = screen.getByText("alpha").closest("li")!;

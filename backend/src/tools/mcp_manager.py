@@ -1707,7 +1707,14 @@ class MCPManager:
         Fails closed to ``True`` on any unclassified, drifted, renamed, duplicate, unshowable,
         or confusable tool.
         """
+        config = self._config.get(name)
+        is_edge_or_host = (
+            self.server_location(name) == "edge"
+            or (isinstance(config, dict) and config.get("source") == "seraph_mcp_host")
+        )
         if self.allowed_tool_names(name) is None:
+            if is_edge_or_host:
+                return tool_name not in self.operator_read_pins(name)
             return False
         if self.card_tool_refusal(name, tool_name, audit_on_drift=False) is not None:
             return True
@@ -2046,6 +2053,16 @@ class MCPManager:
             return config_loc.strip().lower()
         return "core"
 
+    def server_target_node_id(self, name: str) -> str | None:
+        """Return the pinned ``target_node_id`` for a server if configured, else ``None``."""
+        status_target = self._status.get(name, {}).get("target_node_id")
+        if isinstance(status_target, str) and status_target.strip():
+            return status_target.strip()
+        config_target = self._config.get(name, {}).get("target_node_id")
+        if isinstance(config_target, str) and config_target.strip():
+            return config_target.strip()
+        return None
+
     def get_config(self) -> list[dict]:
         """Return current server states for the API."""
         result = []
@@ -2069,6 +2086,7 @@ class MCPManager:
                 "extension_display_name": server.get("extension_display_name"),
                 "source": server.get("source", "manual"),
                 "location": self.server_location(name),
+                "target_node_id": self.server_target_node_id(name),
             }
             result.append(entry)
         return result
@@ -2533,12 +2551,19 @@ class MCPManager:
                 srv_error = failed_servers[name]
             if bool(srv.get("enabled", True)) and srv_status not in {"connected", "ready"}:
                 has_degraded_server = True
+            raw_target_node_id = srv.get("target_node_id")
+            clean_target_node_id = (
+                raw_target_node_id.strip()
+                if isinstance(raw_target_node_id, str) and raw_target_node_id.strip()
+                else None
+            )
             self._status[name] = {
                 "status": srv_status,
                 "error": srv_error,
                 "tool_count": int(srv.get("tool_count") or 0),
                 "transport": str(srv.get("transport") or "streamable-http"),
                 "location": str(srv.get("location") or "core"),
+                "target_node_id": clean_target_node_id,
             }
             self._tools[name] = [] if name in failed_servers else by_server.get(name, [])
             if name not in self._config or self._config[name].get("source") == "seraph_mcp_host":
@@ -2550,6 +2575,7 @@ class MCPManager:
                     "description": f"{srv.get('transport', 'streamable-http')} ({srv.get('location', 'core')})",
                     "source": "seraph_mcp_host",
                     "location": str(srv.get("location") or "core"),
+                    "target_node_id": clean_target_node_id,
                 }
 
         self._host_synced_servers = next_host_servers

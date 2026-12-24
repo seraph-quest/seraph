@@ -700,4 +700,29 @@ describe("EntityWikiTab & SkillDiffReviewer (Release 3 S5)", () => {
     });
     expect(armoryMobile.calls.some((c) => c.path.includes("/api/skills/drafts"))).toBe(false);
   });
+
+  it("shows account ownership setup guidance on 403 ownership_proof_required and sign-in message on 401", async () => {
+    const ownershipBridge = makeS5Bridge().bridge;
+    ownershipBridge.apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/skills/drafts" || path === "/api/memory/dreaming/judgment-rules") {
+        return new Response(
+          JSON.stringify({ detail: { code: "ownership_proof_required", message: "Ownership proof required" } }),
+          { status: 403, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const { unmount } = render(<SkillDiffReviewer bridge={ownershipBridge} mobileLocked={false} />);
+    const ownershipAlert = await screen.findByRole("alert");
+    expect(ownershipAlert).toHaveTextContent("Account ownership setup required (Settings -> Security).");
+    expect(ownershipAlert).not.toHaveTextContent("Operator sign-in required");
+    unmount();
+
+    const unauthBridge = makeS5Bridge().bridge;
+    unauthBridge.apiFetch = vi.fn(async () => new Response(JSON.stringify({ detail: "Unauthorized" }), { status: 401 }));
+    render(<SkillDiffReviewer bridge={unauthBridge} mobileLocked={false} />);
+    const unauthAlert = await screen.findByRole("alert");
+    expect(unauthAlert).toHaveTextContent("Operator sign-in required for SKILL.md drafts (HTTP 401).");
+  });
 });

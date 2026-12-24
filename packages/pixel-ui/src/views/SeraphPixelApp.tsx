@@ -3,6 +3,7 @@ import { isMobilePairingActive, type ChatSnapshot, type SeraphHostBridge } from 
 import {
   BadgeTone,
   ButtonVariant,
+  CatalogSearchKind,
   CockpitOverlayMode,
   CompanionState,
   FrameVariant,
@@ -33,10 +34,10 @@ import { CommandSearchModal } from "../components/CommandSearchModal";
 import { SystemMapCanvas, SystemMapVariant } from "../components/SystemMapCanvas";
 import { SetupWizardModal } from "../components/SetupWizardModal";
 import { humanizeToolName } from "../lib/humanErrors";
-import { ArmoryView } from "./ArmoryView";
+import { ArmoryView, SystemSubTab } from "./ArmoryView";
 import { CodexView } from "./CodexView";
 import { FloatingHudView } from "./FloatingHudView";
-import { QuestLogView } from "./QuestLogView";
+import { QuestLogTab, QuestLogView } from "./QuestLogView";
 import { SanctumView, deriveCompanionState } from "./SanctumView";
 
 const OVERLAY_MODE_STORAGE_KEY = "seraph.cockpit_overlay_mode";
@@ -152,6 +153,17 @@ export function SeraphPixelApp({
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardDismissed, setWizardDismissed] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [requestedQuestTab, setRequestedQuestTab] = useState<{
+    tab: QuestLogTab;
+    token: number;
+    focusTarget?: string | null;
+  } | null>(null);
+  const [requestedArmorySubTab, setRequestedArmorySubTab] = useState<{
+    tab: SystemSubTab;
+    token: number;
+    focusTarget?: string | null;
+  } | null>(null);
+  const subTabTokenRef = useRef(0);
   const [hotkeyBannerDismissed, setHotkeyBannerDismissed] = useState(false);
   const [pendingPairingLink, setPendingPairingLink] = useState<{
     raw: string;
@@ -190,6 +202,12 @@ export function SeraphPixelApp({
   }, []);
 
   const navigateToView = useCallback((view: RpgView) => {
+    if (view !== RpgView.QuestLog) {
+      setRequestedQuestTab(null);
+    }
+    if (view !== RpgView.Armory) {
+      setRequestedArmorySubTab(null);
+    }
     setActiveView(view);
   }, []);
 
@@ -200,10 +218,33 @@ export function SeraphPixelApp({
         return;
       }
       if (entry.target_view === RpgView.QuestLog) {
+        if (
+          entry.focus_target?.startsWith("routine:")
+          || entry.kind === CatalogSearchKind.Routine
+          || entry.kind === CatalogSearchKind.Blueprint
+        ) {
+          subTabTokenRef.current += 1;
+          setRequestedQuestTab({
+            tab: QuestLogTab.Routines,
+            token: subTabTokenRef.current,
+            focusTarget: entry.focus_target ?? null,
+          });
+        }
         navigateToView(RpgView.QuestLog);
       } else if (entry.target_view === RpgView.Codex) {
         navigateToView(RpgView.Codex);
       } else if (entry.target_view === RpgView.Armory) {
+        if (
+          entry.focus_target?.startsWith("tool:")
+          || entry.kind === CatalogSearchKind.Tool
+        ) {
+          subTabTokenRef.current += 1;
+          setRequestedArmorySubTab({
+            tab: SystemSubTab.McpTools,
+            token: subTabTokenRef.current,
+            focusTarget: entry.focus_target ?? null,
+          });
+        }
         navigateToView(RpgView.Armory);
       } else if (entry.target_view === RpgView.Sanctum) {
         navigateToView(RpgView.Sanctum);
@@ -715,6 +756,7 @@ export function SeraphPixelApp({
             <QuestLogView
               bridge={bridge}
               highlightedInboxItemId={highlightedInboxItemId}
+              requestedSubTab={requestedQuestTab}
               onUnreadCountChange={setInboxUnreadCount}
               onDiscussInSanctum={(prompt) => {
                 setPrefillDraft(prompt);
@@ -752,6 +794,7 @@ export function SeraphPixelApp({
               snapshot={snapshot}
               pendingApprovalsCount={pendingApprovalsCount}
               currentTheme={snapshot.theme}
+              requestedSubTab={requestedArmorySubTab}
               onRunSetupWizard={() => setWizardOpen(true)}
               onScannedPairingInput={handleRequestPairingConfirm}
               onOpenSettings={

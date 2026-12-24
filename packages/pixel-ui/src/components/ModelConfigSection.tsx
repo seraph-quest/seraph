@@ -529,8 +529,11 @@ export function ModelConfigSection({
     <div className="px-sidebar-stack" data-testid="model-config-section">
       <div className="px-row-between">
         <span className="px-label">Model Providers</span>
-        <div className="px-row-gap">
+        <div className="px-row-gap" role="tablist" aria-label="Model providers">
           <PixelButton
+            type="button"
+            role="tab"
+            aria-selected={providerTab === ModelProviderTab.OwnServer}
             variant={providerTab === ModelProviderTab.OwnServer ? ButtonVariant.Primary : ButtonVariant.Ghost}
             onClick={() => setProviderTab(ModelProviderTab.OwnServer)}
             data-testid="model-provider-tab-own"
@@ -538,6 +541,9 @@ export function ModelConfigSection({
             <span>Your Own Server</span>
           </PixelButton>
           <PixelButton
+            type="button"
+            role="tab"
+            aria-selected={providerTab === ModelProviderTab.NearTee}
             variant={providerTab === ModelProviderTab.NearTee ? ButtonVariant.Primary : ButtonVariant.Ghost}
             onClick={() => setProviderTab(ModelProviderTab.NearTee)}
             data-testid="model-provider-tab-near"

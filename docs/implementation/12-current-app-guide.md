@@ -8472,8 +8472,12 @@ reports…".
 - **Privacy.** Responses never include archive or receipt paths, raw screen
   samples or a structured per-app breakdown; the stored report text is returned
   as written and may mention apps. The routes sit under `/api/*`, need the
-  operator session and, like `/api/observer/screen-artifacts`, only answer
-  localhost requests.
+  operator session and, like the read-only `GET /api/observer/screen-artifacts*`
+  routes, answer localhost requests as well as authenticated Tailscale Serve
+  HTTPS owner sessions backed by an enrolled, stable operator identity
+  (`POST /api/observer/screenshot-folder/scan` and
+  `POST /api/observer/screen-artifacts/{observation_id}/reanalyze` remain
+  strictly localhost-only).
 
 ### Portable selected browser text profile (#926) {#portable-selected-browser-text-926-branch-local-target}
 

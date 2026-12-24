@@ -28,20 +28,37 @@ const MIN_PANEL_WIDTH = 340;
 const MAX_PANEL_WIDTH_ABS = 720;
 const MIN_PANEL_HEIGHT = 340;
 const EDGE_SNAP_PX = 64;
-const TOP_MARGIN_PX = 68;
+const DEFAULT_TOP_MARGIN_PX = 68;
+const TOPBAR_GAP_PX = 8;
 const MOBILE_BREAKPOINT_PX = 860;
 const DRAG_THRESHOLD_PX = 4;
 
-export function defaultDockLayout(viewportW = 1280, viewportH = 800): DockPanelLayout {
+export function measureTopMarginPx(): number {
+  if (typeof document === "undefined") return DEFAULT_TOP_MARGIN_PX;
+  const topbar = document.querySelector(".px-topbar");
+  if (!topbar) return DEFAULT_TOP_MARGIN_PX;
+  const rect = topbar.getBoundingClientRect();
+  if (!Number.isFinite(rect.bottom) || rect.bottom <= 0) {
+    return DEFAULT_TOP_MARGIN_PX;
+  }
+  return Math.ceil(rect.bottom + TOPBAR_GAP_PX);
+}
+
+export function defaultDockLayout(
+  viewportW = 1280,
+  viewportH = 800,
+  topMarginPx = DEFAULT_TOP_MARGIN_PX,
+): DockPanelLayout {
+  const safeTop = Number.isFinite(topMarginPx) && topMarginPx > 0 ? Math.round(topMarginPx) : DEFAULT_TOP_MARGIN_PX;
   const maxW = Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH_ABS, viewportW - 240));
   const width = Math.min(maxW, Math.max(MIN_PANEL_WIDTH, 420));
-  const height = Math.max(MIN_PANEL_HEIGHT, Math.min(620, viewportH - TOP_MARGIN_PX - 24));
+  const height = Math.max(MIN_PANEL_HEIGHT, Math.min(620, viewportH - safeTop - 24));
   return {
     anchor: DockAnchor.Right,
     width,
     height,
     x: Math.max(12, viewportW - width - 16),
-    y: TOP_MARGIN_PX,
+    y: safeTop,
     collapsed: false,
   };
 }
@@ -50,17 +67,19 @@ export function clampDockLayout(
   raw: DockPanelLayout,
   viewportW: number,
   viewportH: number,
+  topMarginPx = DEFAULT_TOP_MARGIN_PX,
 ): DockPanelLayout {
   const safeVW = Number.isFinite(viewportW) && viewportW > 0 ? viewportW : 1280;
   const safeVH = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 800;
+  const safeTop = Number.isFinite(topMarginPx) && topMarginPx > 0 ? Math.round(topMarginPx) : DEFAULT_TOP_MARGIN_PX;
   const maxW = Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH_ABS, safeVW - 240));
   const width = Math.min(maxW, Math.max(MIN_PANEL_WIDTH, Number.isFinite(raw.width) ? raw.width : 420));
-  const maxH = Math.max(MIN_PANEL_HEIGHT, safeVH - TOP_MARGIN_PX - 16);
+  const maxH = Math.max(MIN_PANEL_HEIGHT, safeVH - safeTop - 16);
   const height = Math.min(maxH, Math.max(MIN_PANEL_HEIGHT, Number.isFinite(raw.height) ? raw.height : maxH));
   const maxX = Math.max(12, safeVW - width - 12);
-  const maxY = Math.max(TOP_MARGIN_PX, safeVH - Math.min(height, 120) - 12);
+  const maxY = Math.max(safeTop, safeVH - Math.min(height, 120) - 12);
   const x = Math.min(maxX, Math.max(12, Number.isFinite(raw.x) ? raw.x : maxX));
-  const y = Math.min(maxY, Math.max(TOP_MARGIN_PX, Number.isFinite(raw.y) ? raw.y : TOP_MARGIN_PX));
+  const y = Math.min(maxY, Math.max(safeTop, Number.isFinite(raw.y) ? raw.y : safeTop));
   const anchor =
     raw.anchor === DockAnchor.Left || raw.anchor === DockAnchor.Floating || raw.anchor === DockAnchor.Right
       ? raw.anchor
@@ -75,8 +94,12 @@ export function clampDockLayout(
   };
 }
 
-export function loadDockLayout(viewportW: number, viewportH: number): DockPanelLayout {
-  const fallback = defaultDockLayout(viewportW, viewportH);
+export function loadDockLayout(
+  viewportW: number,
+  viewportH: number,
+  topMarginPx = DEFAULT_TOP_MARGIN_PX,
+): DockPanelLayout {
+  const fallback = defaultDockLayout(viewportW, viewportH, topMarginPx);
   if (typeof window === "undefined") return fallback;
   try {
     const raw = window.localStorage.getItem(DOCK_PANEL_STORAGE_KEY);
@@ -101,6 +124,7 @@ export function loadDockLayout(viewportW: number, viewportH: number): DockPanelL
       },
       viewportW,
       viewportH,
+      topMarginPx,
     );
   } catch {
     return fallback;
@@ -148,9 +172,12 @@ export function DockablePanel({
   className = "",
 }: DockablePanelProps) {
   const [viewport, setViewport] = useState<{ w: number; h: number }>(getViewportSize);
+  const [topMarginPx, setTopMarginPx] = useState<number>(measureTopMarginPx);
+  const topMarginRef = useRef(topMarginPx);
+  topMarginRef.current = topMarginPx;
   const [layout, setLayout] = useState<DockPanelLayout>(() => {
     const vp = getViewportSize();
-    return loadDockLayout(vp.w, vp.h);
+    return loadDockLayout(vp.w, vp.h, measureTopMarginPx());
   });
   const [snapPreview, setSnapPreview] = useState<DockAnchor.Left | DockAnchor.Right | null>(null);
   const layoutRef = useRef(layout);
@@ -160,24 +187,53 @@ export function DockablePanel({
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const onResize = () => {
+    const syncViewportAndTopMargin = () => {
       const nextVp = getViewportSize();
-      setViewport(nextVp);
+      const nextTop = measureTopMarginPx();
+      setViewport((prev) => (prev.w === nextVp.w && prev.h === nextVp.h ? prev : nextVp));
+      if (nextTop !== topMarginRef.current) {
+        topMarginRef.current = nextTop;
+        setTopMarginPx(nextTop);
+      }
       if (nextVp.w <= MOBILE_BREAKPOINT_PX && dragRef.current) {
         dragRef.current = null;
         setSnapPreview(null);
       }
-      const clamped = clampDockLayout(layoutRef.current, nextVp.w, nextVp.h);
+      const clamped = clampDockLayout(layoutRef.current, nextVp.w, nextVp.h, nextTop);
       layoutRef.current = clamped;
-      setLayout(clamped);
+      setLayout((prev) => (
+        prev.anchor === clamped.anchor
+        && prev.width === clamped.width
+        && prev.height === clamped.height
+        && prev.x === clamped.x
+        && prev.y === clamped.y
+        && prev.collapsed === clamped.collapsed
+          ? prev
+          : clamped
+      ));
     };
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
+
+    syncViewportAndTopMargin();
+    window.addEventListener("resize", syncViewportAndTopMargin);
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && typeof document !== "undefined") {
+      const topbar = document.querySelector(".px-topbar");
+      if (topbar) {
+        observer = new ResizeObserver(syncViewportAndTopMargin);
+        observer.observe(topbar);
+      }
+    }
+
+    return () => {
+      window.removeEventListener("resize", syncViewportAndTopMargin);
+      observer?.disconnect();
+    };
   }, []);
 
   const commitLayout = useCallback((next: DockPanelLayout, persist = true) => {
     const vp = getViewportSize();
-    const clamped = clampDockLayout(next, vp.w, vp.h);
+    const clamped = clampDockLayout(next, vp.w, vp.h, topMarginRef.current);
     layoutRef.current = clamped;
     setLayout(clamped);
     if (persist) {
@@ -187,7 +243,7 @@ export function DockablePanel({
 
   const handleReset = useCallback(() => {
     const vp = getViewportSize();
-    commitLayout(defaultDockLayout(vp.w, vp.h), true);
+    commitLayout(defaultDockLayout(vp.w, vp.h, topMarginRef.current), true);
   }, [commitLayout]);
 
   const cycleAnchor = useCallback(() => {
@@ -201,7 +257,7 @@ export function DockablePanel({
           ...cur,
           anchor: DockAnchor.Floating,
           x: Math.round((vp.w - cur.width) / 2),
-          y: TOP_MARGIN_PX + 20,
+          y: topMarginRef.current + 20,
         },
         true,
       );
@@ -359,7 +415,7 @@ export function DockablePanel({
       ? {
           position: "fixed",
           left: `${layout.x}px`,
-          top: `${layout.y}px`,
+          top: `${Math.max(topMarginPx, layout.y)}px`,
           width: `${layout.width}px`,
           height: `${layout.height}px`,
           maxHeight: "none",
@@ -367,7 +423,7 @@ export function DockablePanel({
         }
       : {
           position: "fixed",
-          top: `${TOP_MARGIN_PX}px`,
+          top: `${topMarginPx}px`,
           bottom: "12px",
           [layout.anchor === DockAnchor.Left ? "left" : "right"]: "12px",
           width: `${layout.width}px`,

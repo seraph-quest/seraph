@@ -82,6 +82,8 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--px-space-2);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .px-sysmap-activity {
@@ -148,10 +150,10 @@
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 760px;
-  height: 520px;
-  margin-left: -380px;
-  margin-top: -260px;
+  width: 900px;
+  height: 620px;
+  margin-left: -450px;
+  margin-top: -310px;
   transform-origin: center center;
   contain: paint;
   isolation: isolate;
@@ -234,7 +236,7 @@
   align-items: center;
   gap: 8px;
   min-width: 120px;
-  max-width: 172px;
+  max-width: 196px;
   padding: 7px 10px;
   border: 2px solid var(--px-line);
   background-color: var(--px-bg-1);
@@ -324,9 +326,12 @@
 .px-sysmap-node-label {
   font-weight: 700;
   color: var(--px-ink);
-  white-space: nowrap;
+  line-height: 1.2;
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .px-sysmap-node-sub {
@@ -659,6 +664,19 @@
   background: var(--px-bg-1);
   background: color-mix(in srgb, var(--px-bg-1) 95%, transparent);
   box-shadow: 0 6px 20px var(--px-shadow-soft);
+}
+
+@media (min-width: 861px) {
+  .px-sysmap-toolbar--floating {
+    max-width: calc(100% - 460px);
+  }
+}
+
+@media (max-width: 1120px) {
+  .px-sysmap-toolbar--floating {
+    padding: 6px 10px;
+    gap: 6px 10px;
+  }
 }
 
 .px-sysmap-inspector--floating {

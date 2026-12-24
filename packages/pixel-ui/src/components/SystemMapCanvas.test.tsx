@@ -16,7 +16,17 @@ import {
   ThemeMode,
 } from "../types";
 import { ArmoryView, SystemSubTab } from "../views/ArmoryView";
-import { SystemMapCanvas, SystemMapVariant } from "./SystemMapCanvas";
+import {
+  CENTER_X,
+  CENTER_Y,
+  SystemMapCanvas,
+  SystemMapVariant,
+  VIEW_H,
+  VIEW_W,
+  computeRadialPositions,
+  extractMcpServers,
+  resetSystemMapTelemetryCacheForTest,
+} from "./SystemMapCanvas";
 
 const BASE_SNAPSHOT: ChatSnapshot = {
   messages: [],
@@ -482,5 +492,176 @@ describe("SystemMapCanvas", () => {
       expect(Number.isFinite(x2)).toBe(true);
       expect(Number.isFinite(y2)).toBe(true);
     }
+  });
+
+  it("extracts MCP servers from both array and record /api/mcp/servers payloads (#1772)", async () => {
+    expect(
+      extractMcpServers({
+        servers: [
+          { name: "forgejo", enabled: true, connected: true, tool_count: 14, managed_by_mcp_host: true },
+          { name: "obsidian", enabled: true, connected: false, tool_count: 0 },
+          { name: "__proto__", enabled: true, connected: true, tool_count: 1 },
+          { name: "constructor", enabled: true, connected: true, tool_count: 1 },
+          { name: "prototype", enabled: true, connected: true, tool_count: 1 },
+        ],
+      }),
+    ).toEqual({
+      forgejo: { name: "forgejo", enabled: true, connected: true, tool_count: 14, managed_by_mcp_host: true },
+      obsidian: { name: "obsidian", enabled: true, connected: false, tool_count: 0 },
+    });
+
+    expect(
+      extractMcpServers({
+        servers: {
+          github: { enabled: true, connected: true, tool_count: 5 },
+        },
+      }),
+    ).toEqual({
+      github: { enabled: true, connected: true, tool_count: 5 },
+    });
+
+    resetSystemMapTelemetryCacheForTest();
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/mcp/servers") {
+        return new Response(
+          JSON.stringify({
+            servers: [{ name: "forgejo", enabled: true, connected: true, tool_count: 14, managed_by_mcp_host: true }],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    render(<SystemMapCanvas bridge={makeBridge(apiFetch)} snapshot={BASE_SNAPSHOT} />);
+    expect(await screen.findByTestId("sysmap-node-mcp:forgejo")).toBeInTheDocument();
+  });
+
+  it("keeps all radial node positions inside stage margins, clear of center/caption, and free of pairwise overlap (#1773)", () => {
+    const nodeHalfW = 98; // max-width: 196px
+    const nodeHalfH = 32; // 2-line wrapped height: 64px
+    const margin = 10;
+    // Companion center angel (172x172 around CENTER_X,CENTER_Y) + .px-sysmap-center-caption below it
+    const centerRect = {
+      left: CENTER_X - 90,
+      right: CENTER_X + 90,
+      top: CENTER_Y - 86,
+      bottom: CENTER_Y + 124,
+    };
+
+    for (let count = 1; count <= 14; count += 1) {
+      const nodes = Array.from({ length: count }, (_, idx) => ({
+        id: `node-${idx}`,
+        kind: SystemNodeKind.McpServer,
+        label: `Node ${idx}`,
+        status: SystemNodeStatus.Ready,
+        summary: "Ready",
+        detail: "Detail",
+      }));
+      const positions = computeRadialPositions(nodes);
+      expect(positions.size).toBe(count);
+
+      const rects: Array<{ id: string; left: number; right: number; top: number; bottom: number; x: number; y: number }> = [];
+      for (const node of nodes) {
+        const pos = positions.get(node.id);
+        expect(pos).toBeDefined();
+        if (!pos) continue;
+
+        const left = pos.x - nodeHalfW;
+        const right = pos.x + nodeHalfW;
+        const top = pos.y - nodeHalfH;
+        const bottom = pos.y + nodeHalfH;
+
+        expect(left, `count=${count} ${node.id} left`).toBeGreaterThanOrEqual(margin);
+        expect(right, `count=${count} ${node.id} right`).toBeLessThanOrEqual(VIEW_W - margin);
+        expect(top, `count=${count} ${node.id} top`).toBeGreaterThanOrEqual(margin);
+        expect(bottom, `count=${count} ${node.id} bottom`).toBeLessThanOrEqual(VIEW_H - margin);
+
+        const overlapsCenter =
+          left < centerRect.right
+          && right > centerRect.left
+          && top < centerRect.bottom
+          && bottom > centerRect.top;
+        expect(overlapsCenter, `count=${count} ${node.id} at (${pos.x},${pos.y}) overlaps center`).toBe(false);
+        rects.push({ id: node.id, left, right, top, bottom, x: pos.x, y: pos.y });
+      }
+
+      for (let i = 0; i < rects.length; i += 1) {
+        for (let j = i + 1; j < rects.length; j += 1) {
+          const a = rects[i];
+          const b = rects[j];
+          const overlapsPair =
+            a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+          expect(
+            overlapsPair,
+            `count=${count} ${a.id}(${a.x},${a.y}) overlaps ${b.id}(${b.x},${b.y})`,
+          ).toBe(false);
+        }
+      }
+    }
+  });
+
+  it("clears refreshing state on aborted fetch and preserves cached telemetry across remount (#1774)", async () => {
+    resetSystemMapTelemetryCacheForTest();
+    let mode: "ok" | "abort" | "pending" = "abort";
+    const apiFetch = vi.fn((path: string) => {
+      if (mode === "abort") {
+        return Promise.reject(new DOMException("Aborted", "AbortError"));
+      }
+      if (mode === "pending") {
+        return new Promise<Response>(() => {});
+      }
+      if (path === "/api/mcp/servers") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              servers: [{ name: "forgejo", enabled: true, connected: true, tool_count: 9 }],
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (path === "/api/connectors") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              connectors: [{ connector_id: "gcal", display_name: "Google Calendar", enabled: true, available: true }],
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (path === "/api/memory/records?limit=1") {
+        return Promise.resolve(new Response(JSON.stringify({ total_count: 12 }), { status: 200 }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const bridge = makeBridge(apiFetch);
+    const { unmount } = render(<SystemMapCanvas bridge={bridge} snapshot={BASE_SNAPSHOT} />);
+
+    // Aborted initial fetch must never leave Refresh stuck on "Refreshing..."
+    await waitFor(() => {
+      const refreshBtn = screen.getByTestId("sysmap-refresh");
+      expect(refreshBtn).toHaveTextContent("Refresh");
+      expect(refreshBtn).not.toBeDisabled();
+    });
+
+    // Now succeed and populate cache
+    mode = "ok";
+    fireEvent.click(screen.getByTestId("sysmap-refresh"));
+    await waitFor(() => {
+      expect(screen.getByTestId("sysmap-node-mcp:forgejo")).toBeInTheDocument();
+      expect(screen.getByTestId("sysmap-node-connector:gcal")).toBeInTheDocument();
+      expect(screen.getByTestId("sysmap-refresh")).toHaveTextContent("Refresh");
+    });
+
+    // Unmount (tab switch away) and remount with a pending background refresh:
+    // cached nodes must appear immediately without losing state.
+    unmount();
+    mode = "pending";
+    render(<SystemMapCanvas bridge={bridge} snapshot={BASE_SNAPSHOT} />);
+    expect(screen.getByTestId("sysmap-node-mcp:forgejo")).toBeInTheDocument();
+    expect(screen.getByTestId("sysmap-node-connector:gcal")).toBeInTheDocument();
   });
 });

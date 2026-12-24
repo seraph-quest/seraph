@@ -17,6 +17,8 @@ import {
 } from "../types";
 import { ArmoryView, SystemSubTab } from "../views/ArmoryView";
 import {
+  CENTER_X,
+  CENTER_Y,
   SystemMapCanvas,
   SystemMapVariant,
   VIEW_H,
@@ -498,6 +500,9 @@ describe("SystemMapCanvas", () => {
         servers: [
           { name: "forgejo", enabled: true, connected: true, tool_count: 14, managed_by_mcp_host: true },
           { name: "obsidian", enabled: true, connected: false, tool_count: 0 },
+          { name: "__proto__", enabled: true, connected: true, tool_count: 1 },
+          { name: "constructor", enabled: true, connected: true, tool_count: 1 },
+          { name: "prototype", enabled: true, connected: true, tool_count: 1 },
         ],
       }),
     ).toEqual({
@@ -532,13 +537,17 @@ describe("SystemMapCanvas", () => {
     expect(await screen.findByTestId("sysmap-node-mcp:forgejo")).toBeInTheDocument();
   });
 
-  it("keeps all radial node positions inside stage margins and clear of the center angel and caption (#1773)", () => {
+  it("keeps all radial node positions inside stage margins, clear of center/caption, and free of pairwise overlap (#1773)", () => {
     const nodeHalfW = 98; // max-width: 196px
-    const nodeHalfH = 26;
-    const margin = 8;
-    // Companion center angel (172x172 around 380,260 -> [294..466] x [174..346])
-    // plus .px-sysmap-center-caption ([290..470] x [356..384])
-    const centerRect = { left: 290, right: 470, top: 174, bottom: 384 };
+    const nodeHalfH = 32; // 2-line wrapped height: 64px
+    const margin = 10;
+    // Companion center angel (172x172 around CENTER_X,CENTER_Y) + .px-sysmap-center-caption below it
+    const centerRect = {
+      left: CENTER_X - 90,
+      right: CENTER_X + 90,
+      top: CENTER_Y - 86,
+      bottom: CENTER_Y + 124,
+    };
 
     for (let count = 1; count <= 14; count += 1) {
       const nodes = Array.from({ length: count }, (_, idx) => ({
@@ -552,6 +561,7 @@ describe("SystemMapCanvas", () => {
       const positions = computeRadialPositions(nodes);
       expect(positions.size).toBe(count);
 
+      const rects: Array<{ id: string; left: number; right: number; top: number; bottom: number; x: number; y: number }> = [];
       for (const node of nodes) {
         const pos = positions.get(node.id);
         expect(pos).toBeDefined();
@@ -573,6 +583,20 @@ describe("SystemMapCanvas", () => {
           && top < centerRect.bottom
           && bottom > centerRect.top;
         expect(overlapsCenter, `count=${count} ${node.id} at (${pos.x},${pos.y}) overlaps center`).toBe(false);
+        rects.push({ id: node.id, left, right, top, bottom, x: pos.x, y: pos.y });
+      }
+
+      for (let i = 0; i < rects.length; i += 1) {
+        for (let j = i + 1; j < rects.length; j += 1) {
+          const a = rects[i];
+          const b = rects[j];
+          const overlapsPair =
+            a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+          expect(
+            overlapsPair,
+            `count=${count} ${a.id}(${a.x},${a.y}) overlaps ${b.id}(${b.x},${b.y})`,
+          ).toBe(false);
+        }
       }
     }
   });

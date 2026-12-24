@@ -150,10 +150,10 @@
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 760px;
-  height: 520px;
-  margin-left: -380px;
-  margin-top: -260px;
+  width: 900px;
+  height: 620px;
+  margin-left: -450px;
+  margin-top: -310px;
   transform-origin: center center;
   contain: paint;
   isolation: isolate;

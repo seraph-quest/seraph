@@ -190,7 +190,7 @@ export function DockablePanel({
     const syncViewportAndTopMargin = () => {
       const nextVp = getViewportSize();
       const nextTop = measureTopMarginPx();
-      setViewport(nextVp);
+      setViewport((prev) => (prev.w === nextVp.w && prev.h === nextVp.h ? prev : nextVp));
       if (nextTop !== topMarginRef.current) {
         topMarginRef.current = nextTop;
         setTopMarginPx(nextTop);
@@ -201,7 +201,16 @@ export function DockablePanel({
       }
       const clamped = clampDockLayout(layoutRef.current, nextVp.w, nextVp.h, nextTop);
       layoutRef.current = clamped;
-      setLayout(clamped);
+      setLayout((prev) => (
+        prev.anchor === clamped.anchor
+        && prev.width === clamped.width
+        && prev.height === clamped.height
+        && prev.x === clamped.x
+        && prev.y === clamped.y
+        && prev.collapsed === clamped.collapsed
+          ? prev
+          : clamped
+      ));
     };
 
     syncViewportAndTopMargin();

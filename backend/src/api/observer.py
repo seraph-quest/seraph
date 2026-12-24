@@ -18,7 +18,10 @@ from sqlmodel import col, select
 from config.settings import settings
 from src.audit.runtime import READ_PATH_AUDIT_WAIT_MS, log_integration_event
 from src.agent.session import session_manager
-from src.auth.service import AuthenticatedOperator, auth_enabled
+from src.auth.middleware import _hostname
+from src.auth.ownership import require_current_operator_identity
+from src.auth.service import AuthFailure, AuthenticatedOperator, LOCAL_ROOT_TOKEN_MARKER, auth_enabled
+from src.auth.tailscale_transport import is_tailscale_https_transport
 from src.db.engine import get_session
 from src.db.models import PairedEdgeArtifact, ScreenObservation
 from src.observer.image_metadata import local_image_metadata
@@ -889,19 +892,47 @@ def _screen_artifact_root() -> Path:
 def _require_local_artifact_request(request: Request) -> tuple[str, str]:
     owner_principal_id, operator_session_id = _require_authenticated_operator_binding(request)
     client_host = request.client.host if request.client is not None else ""
+    if client_host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        raise HTTPException(status_code=403, detail="Screen artifacts are only available from localhost")
+    return owner_principal_id, operator_session_id
+
+
+async def _require_artifact_read_request(request: Request) -> tuple[str, str]:
+    """Authorize read-only screen-artifact and EOD report access.
+
+    Loopback requests keep the existing authenticated-operator check. Remote
+    reads are allowed only for authenticated Tailscale Serve HTTPS owner
+    sessions with a real (non-local-root) credential and a live, enrolled,
+    stable operator identity verified against the database.
+    """
+    owner_principal_id, operator_session_id = _require_authenticated_operator_binding(request)
+    client_host = request.client.host if request.client is not None else ""
     if client_host in {"127.0.0.1", "::1", "localhost", "testclient"}:
         return owner_principal_id, operator_session_id
     operator = getattr(request.state, "operator", None)
     if (
-        auth_enabled()
-        and request.url.scheme == "https"
-        and isinstance(operator, AuthenticatedOperator)
-        and bool(operator._token_hash)
-        and operator.ownership_continuity == "stable"
-        and bool(operator.operator_identity_id)
+        not auth_enabled()
+        or not is_tailscale_https_transport(
+            scheme=request.url.scheme,
+            host=_hostname(request.headers.get("host", "")),
+            peer=client_host,
+        )
+        or type(operator) is not AuthenticatedOperator
+        or not operator._token_hash
+        or operator._token_hash == LOCAL_ROOT_TOKEN_MARKER
+        or operator.ownership_continuity != "stable"
+        or not operator.operator_identity_id
     ):
-        return owner_principal_id, operator_session_id
-    raise HTTPException(status_code=403, detail="Screen artifacts are only available from localhost")
+        raise HTTPException(status_code=403, detail="Screen artifacts are only available from localhost")
+    async with get_session() as db:
+        try:
+            await require_current_operator_identity(db, operator)
+        except AuthFailure as exc:
+            raise HTTPException(
+                status_code=403,
+                detail="Screen artifacts are only available from localhost",
+            ) from exc
+    return owner_principal_id, operator_session_id
 
 
 def _screen_artifact_path(raw_path: str | None) -> Path:
@@ -1038,7 +1069,7 @@ async def _screen_artifact_observation(observation_id: str) -> ScreenObservation
 @router.get("/observer/screen-artifacts")
 async def list_screen_artifacts(request: Request, limit: int = 20) -> dict[str, Any]:
     """List recent preserved screen captures with provider-neutral artifact links."""
-    _require_local_artifact_request(request)
+    await _require_artifact_read_request(request)
     capped_limit = min(max(limit, 1), 100)
     async with get_session() as db:
         result = await db.execute(
@@ -1063,7 +1094,7 @@ async def list_screen_artifacts(request: Request, limit: int = 20) -> dict[str, 
 @router.get("/observer/screen-artifacts/{observation_id}/image")
 async def get_screen_artifact_image(observation_id: str, request: Request) -> Response:
     """Return a preserved screenshot image for local operator inspection."""
-    owner_principal_id, _ = _require_local_artifact_request(request)
+    owner_principal_id, _ = await _require_artifact_read_request(request)
     observation = await _screen_artifact_observation(observation_id)
     artifacts = _screen_capture_artifacts(observation) or {}
     if artifacts.get("provider") == "paired_edge":
@@ -1086,7 +1117,7 @@ async def _get_screen_artifact_provider_output(
     observation_id: str,
     request: Request,
 ) -> PlainTextResponse:
-    _require_local_artifact_request(request)
+    await _require_artifact_read_request(request)
     observation = await _screen_artifact_observation(observation_id)
     artifacts = _screen_capture_artifacts(observation) or {}
     if artifacts.get("provider") == "paired_edge":
@@ -1121,7 +1152,7 @@ async def get_screen_artifact_codex_output(observation_id: str, request: Request
 @router.get("/observer/screen-artifacts/{observation_id}/analysis")
 async def get_screen_artifact_analysis(observation_id: str, request: Request) -> dict[str, Any]:
     """Return the normalized JSON analysis saved beside the preserved screenshot."""
-    _require_local_artifact_request(request)
+    await _require_artifact_read_request(request)
     observation = await _screen_artifact_observation(observation_id)
     artifacts = _screen_capture_artifacts(observation) or {}
     if artifacts.get("provider") == "paired_edge":

@@ -67,8 +67,8 @@ interface SafeFetchResult {
   aborted: boolean;
 }
 
-export const VIEW_W = 760;
-export const VIEW_H = 520;
+export const VIEW_W = 900;
+export const VIEW_H = 620;
 export const CENTER_X = VIEW_W / 2;
 export const CENTER_Y = VIEW_H / 2;
 const MIN_ZOOM = 0.6;
@@ -76,6 +76,8 @@ const MAX_ZOOM = 1.8;
 const ZOOM_STEP = 0.2;
 const DRAG_THRESHOLD_PX = 5;
 const TOTAL_FETCH_ENDPOINTS = 7;
+
+const FORBIDDEN_RECORD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 let telemetryCacheByBridge = new WeakMap<SeraphHostBridge, FetchedTelemetryState>();
 
@@ -180,44 +182,44 @@ export function computeRadialPositions(nodes: ReadonlyArray<SystemTelemetryNode>
   if (count === 1) {
     positions.set(nodes[0].id, {
       x: CENTER_X,
-      y: CENTER_Y - 185,
+      y: CENTER_Y - 190,
     });
     return positions;
   }
 
-  // Keep every node strictly within [margin, VIEW_W - margin] and outside the
-  // companion center angel + caption rect ([290..470] x [174..384]).
-  const outerRx = 266;
-  const outerRy = 216;
-
-  if (count <= 9) {
+  // Keep every 196x64 node strictly inside [10, VIEW_W - 10] x [10, VIEW_H - 10],
+  // clear of the companion center angel + caption rect, and free of pairwise overlap.
+  if (count <= 10) {
+    const rx = 335;
+    const ry = 260;
     for (let i = 0; i < count; i += 1) {
       const angle = -Math.PI / 2 + (i * 2 * Math.PI) / count;
       positions.set(nodes[i].id, {
-        x: Math.round(CENTER_X + Math.cos(angle) * outerRx),
-        y: Math.round(CENTER_Y + Math.sin(angle) * outerRy),
+        x: Math.round(CENTER_X + Math.cos(angle) * rx),
+        y: Math.round(CENTER_Y + Math.sin(angle) * ry),
       });
     }
     return positions;
   }
 
-  // For 10+ nodes, place up to 4 inner nodes on cardinal axes with clearance
-  // above the angel, beside the center, and below the center caption (y >= 400).
-  const innerAngles = [-Math.PI / 2, 0, Math.PI, Math.PI / 2];
-  const innerCount = Math.min(innerAngles.length, Math.floor(count / 3));
+  // For 11+ nodes, place up to 4 inner nodes in cardinal gaps between the 10-node
+  // outer ring and the companion center + caption exclusion rect.
+  const innerSpecs: ReadonlyArray<NodePosition> = [
+    { x: CENTER_X + 210, y: CENTER_Y },
+    { x: CENTER_X - 210, y: CENTER_Y },
+    { x: CENTER_X, y: CENTER_Y - 148 },
+    { x: CENTER_X, y: CENTER_Y + 166 },
+  ];
+  const innerCount = Math.min(innerSpecs.length, count - 10);
   const outerCount = count - innerCount;
-  const innerRx = 205;
-  const innerRy = 166;
 
   for (let i = 0; i < innerCount; i += 1) {
-    const angle = innerAngles[i];
-    positions.set(nodes[i].id, {
-      x: Math.round(CENTER_X + Math.cos(angle) * innerRx),
-      y: Math.round(CENTER_Y + Math.sin(angle) * innerRy),
-    });
+    positions.set(nodes[i].id, innerSpecs[i]);
   }
+  const outerRx = 340;
+  const outerRy = 264;
   for (let j = 0; j < outerCount; j += 1) {
-    const angle = -Math.PI / 2 + Math.PI / outerCount + (j * 2 * Math.PI) / outerCount;
+    const angle = -Math.PI / 2 + (j * 2 * Math.PI) / outerCount;
     positions.set(nodes[innerCount + j].id, {
       x: Math.round(CENTER_X + Math.cos(angle) * outerRx),
       y: Math.round(CENTER_Y + Math.sin(angle) * outerRy),
@@ -269,7 +271,7 @@ export function extractMcpServers(payload: unknown): Record<string, McpServerSta
       ? payload.servers
       : null;
   if (rawList) {
-    const result: Record<string, McpServerStatusLike> = {};
+    const result: Record<string, McpServerStatusLike> = Object.create(null);
     for (const entry of rawList) {
       if (!isRecord(entry)) continue;
       const rawName = typeof entry.name === "string"
@@ -277,13 +279,20 @@ export function extractMcpServers(payload: unknown): Record<string, McpServerSta
         : typeof entry.id === "string"
           ? entry.id.trim()
           : "";
-      if (!rawName) continue;
+      if (!rawName || FORBIDDEN_RECORD_KEYS.has(rawName)) continue;
       result[rawName] = entry as McpServerStatusLike;
     }
-    return result;
+    return { ...result };
   }
   if (!isRecord(payload)) return {};
-  if (isRecord(payload.servers)) return payload.servers as Record<string, McpServerStatusLike>;
+  if (isRecord(payload.servers)) {
+    const result: Record<string, McpServerStatusLike> = Object.create(null);
+    for (const [key, value] of Object.entries(payload.servers)) {
+      if (!key || FORBIDDEN_RECORD_KEYS.has(key) || !isRecord(value)) continue;
+      result[key] = value as McpServerStatusLike;
+    }
+    return { ...result };
+  }
   return {};
 }
 
@@ -420,6 +429,7 @@ export function SystemMapCanvas({
       if (!mountedRef.current || fetchGenRef.current !== gen || controller.signal.aborted) return;
 
       if (pairedMobile) {
+        telemetryCacheByBridge.delete(bridge);
         setMobileLocked(true);
         setLoadError(null);
         setInitialLoadFailed(false);
@@ -490,6 +500,7 @@ export function SystemMapCanvas({
       if (failedCount === 0) {
         setLoadError(null);
       } else if (hasAuthFailure && successCount === 0) {
+        telemetryCacheByBridge.delete(bridge);
         setLoadError("Sign in is required to load live system telemetry.");
       } else if (hasAuthFailure) {
         setLoadError("Some system telemetry sources require sign-in or access.");
@@ -513,6 +524,14 @@ export function SystemMapCanvas({
 
   useEffect(() => {
     if (!bridge || projectionProp) return;
+    const cached = telemetryCacheByBridge.get(bridge);
+    const seed = cached ?? EMPTY_FETCHED_STATE;
+    fetchedRef.current = seed;
+    hasLoadedOnceRef.current = Boolean(cached);
+    setFetched(seed);
+    setInitialLoadFailed(false);
+    setLoadError(null);
+    setMobileLocked(false);
     void fetchTelemetry();
   }, [bridge, projectionProp, fetchTelemetry]);
 
@@ -934,7 +953,11 @@ export function SystemMapCanvas({
             >
               <g className="px-sysmap-astrolabe" data-testid="sysmap-astrolabe">
                 {/* Prominent Motherboard / PCB Bus Traces (Cobalt + Gold, visible in Light & Dark) */}
-                <g className="px-sysmap-pcb" data-testid="sysmap-pcb-traces">
+                <g
+                  className="px-sysmap-pcb"
+                  data-testid="sysmap-pcb-traces"
+                  transform={`translate(${CENTER_X - 380}, ${CENTER_Y - 260})`}
+                >
                   {PCB_BUS_TRACES.map((trace) => (
                     <g key={trace.id}>
                       <path

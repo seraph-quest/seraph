@@ -1396,22 +1396,34 @@ def _solid_png(color: tuple[int, int, int]) -> bytes:
 async def test_remote_https_authenticated_owner_can_read_screen_artifacts_and_eod_reports(
     app, async_db, tmp_path, monkeypatch
 ):
-    """#1778: Tailscale HTTPS owner sessions with stable enrolled identity may read artifacts & EOD reports."""
+    """#1778: Tailscale HTTPS owner sessions with stable enrolled identity may read artifacts & EOD reports,
+    while mutating scan/reanalyze endpoints and non-Tailscale/plain-HTTP/unenrolled/unauthenticated requests stay 403.
+    """
     from config.settings import settings
     from src.api.auth import _reset_login_throttle_for_tests
     from src.auth.service import AuthenticatedOperator
 
     password = "tailscale-owner-secret-1778"
-    https_origin = "https://seraph.example.ts.net"
-    http_origin = "http://seraph.example.ts.net"
+    ts_host = "jupyter.tailc2cf6a.ts.net"
+    https_origin = f"https://{ts_host}"
+    http_origin = f"http://{ts_host}"
+    other_https_origin = "https://example.com"
 
     _reset_login_throttle_for_tests()
     monkeypatch.setattr("src.api.observer.settings.screen_capture_archive_dir", str(tmp_path))
     monkeypatch.setattr("src.api.observer.settings.workspace_dir", str(tmp_path / "workspace"))
     monkeypatch.setattr(settings, "operator_auth_secret", password)
     monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
-    monkeypatch.setattr(settings, "operator_auth_allowed_hosts", "seraph.example.ts.net,test,localhost,127.0.0.1")
-    monkeypatch.setattr(settings, "operator_auth_allowed_origins", f"{https_origin},{http_origin}")
+    monkeypatch.setattr(
+        settings,
+        "operator_auth_allowed_hosts",
+        f"{ts_host},example.com,test,localhost,127.0.0.1",
+    )
+    monkeypatch.setattr(
+        settings,
+        "operator_auth_allowed_origins",
+        f"{https_origin},{http_origin},{other_https_origin}",
+    )
     monkeypatch.setattr(settings, "operator_auth_cookie_secure", False)
 
     try:
@@ -1427,7 +1439,7 @@ async def test_remote_https_authenticated_owner_can_read_screen_artifacts_and_eo
             assert token
             https_client.cookies.set(settings.operator_auth_cookie_name, token)
 
-            # 1. Negative: remote HTTPS without enrolled operator_identity_id -> 403
+            # 1. Negative: remote Tailscale HTTPS without enrolled operator_identity_id -> 403
             assert (await https_client.get("/api/observer/screen-artifacts")).status_code == 403
             assert (await https_client.get("/api/reports/end-of-day")).status_code == 403
 
@@ -1438,26 +1450,54 @@ async def test_remote_https_authenticated_owner_can_read_screen_artifacts_and_eo
             )
             assert enroll_resp.status_code == 200, enroll_resp.text
 
-            # 2. Remote Tailscale IP over HTTPS with enrolled stable owner session -> 200 on both endpoints
+            # 2. Positive: remote Tailscale HTTPS with enrolled stable owner session -> 200 on GET reads
             artifacts_resp = await https_client.get("/api/observer/screen-artifacts")
             assert artifacts_resp.status_code == 200, artifacts_resp.text
 
             eod_resp = await https_client.get("/api/reports/end-of-day")
             assert eod_resp.status_code == 200, eod_resp.text
 
-        # 3. Negative: same remote IP and enrolled session cookie over plain HTTP -> 403
+            # 3. Negative: mutating scan and reanalyze endpoints remain strictly localhost-only -> 403
+            scan_resp = await https_client.post(
+                "/api/observer/screenshot-folder/scan",
+                json={"screenshot_folder": str(tmp_path), "limit": 10},
+                headers={"Origin": https_origin},
+            )
+            assert scan_resp.status_code == 403
+
+            reanalyze_resp = await https_client.post(
+                "/api/observer/screen-artifacts/obs-1/reanalyze",
+                json={"reanalysis_reason": "manual_operator_request"},
+                headers={"Origin": https_origin},
+            )
+            assert reanalyze_resp.status_code == 403
+
+        # 4. Negative: non-Tailscale remote HTTPS peer -> 403
+        non_ts_transport = ASGITransport(app=app, client=("203.0.113.10", 53212))
+        async with AsyncClient(transport=non_ts_transport, base_url=other_https_origin) as non_ts_client:
+            non_ts_client.cookies.set(settings.operator_auth_cookie_name, token)
+            assert (await non_ts_client.get("/api/observer/screen-artifacts")).status_code == 403
+            assert (await non_ts_client.get("/api/reports/end-of-day")).status_code == 403
+
+        # 5. Negative: plain HTTP with spoofed X-Forwarded-Proto: https -> 403
         http_transport = ASGITransport(app=app, client=("100.64.0.10", 53211))
         async with AsyncClient(transport=http_transport, base_url=http_origin) as http_client:
             http_client.cookies.set(settings.operator_auth_cookie_name, token)
 
-            http_artifacts = await http_client.get("/api/observer/screen-artifacts")
+            http_artifacts = await http_client.get(
+                "/api/observer/screen-artifacts",
+                headers={"X-Forwarded-Proto": "https"},
+            )
             assert http_artifacts.status_code == 403
             assert http_artifacts.json()["detail"] == "Screen artifacts are only available from localhost"
 
-            http_eod = await http_client.get("/api/reports/end-of-day")
+            http_eod = await http_client.get(
+                "/api/reports/end-of-day",
+                headers={"X-Forwarded-Proto": "https"},
+            )
             assert http_eod.status_code == 403
 
-        # 4. Negative: remote IP over HTTPS with non-stable ownership_continuity -> 403
+        # 6. Negative: remote Tailscale HTTPS with non-stable ownership_continuity -> 403
         from src.auth import middleware as auth_middleware
 
         real_authenticate = auth_middleware.authenticate_token
@@ -1480,5 +1520,13 @@ async def test_remote_https_authenticated_owner_can_read_screen_artifacts_and_eo
             legacy_client.cookies.set(settings.operator_auth_cookie_name, token)
             assert (await legacy_client.get("/api/observer/screen-artifacts")).status_code == 403
             assert (await legacy_client.get("/api/reports/end-of-day")).status_code == 403
+
+        # 7. Negative: auth_enabled()=False remote HTTPS -> 403
+        monkeypatch.setattr(auth_middleware, "authenticate_token", real_authenticate)
+        monkeypatch.setattr(settings, "operator_auth_secret", "")
+        monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
+        async with AsyncClient(transport=https_transport, base_url=https_origin) as no_auth_client:
+            assert (await no_auth_client.get("/api/observer/screen-artifacts")).status_code == 403
+            assert (await no_auth_client.get("/api/reports/end-of-day")).status_code == 403
     finally:
         _reset_login_throttle_for_tests()

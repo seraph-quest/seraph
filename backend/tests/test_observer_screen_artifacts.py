@@ -1390,3 +1390,95 @@ def _solid_png(color: tuple[int, int, int]) -> bytes:
     image = Image.new("RGB", (8, 8), color)
     image.save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_remote_https_authenticated_owner_can_read_screen_artifacts_and_eod_reports(
+    app, async_db, tmp_path, monkeypatch
+):
+    """#1778: Tailscale HTTPS owner sessions with stable enrolled identity may read artifacts & EOD reports."""
+    from config.settings import settings
+    from src.api.auth import _reset_login_throttle_for_tests
+    from src.auth.service import AuthenticatedOperator
+
+    password = "tailscale-owner-secret-1778"
+    https_origin = "https://seraph.example.ts.net"
+    http_origin = "http://seraph.example.ts.net"
+
+    _reset_login_throttle_for_tests()
+    monkeypatch.setattr("src.api.observer.settings.screen_capture_archive_dir", str(tmp_path))
+    monkeypatch.setattr("src.api.observer.settings.workspace_dir", str(tmp_path / "workspace"))
+    monkeypatch.setattr(settings, "operator_auth_secret", password)
+    monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
+    monkeypatch.setattr(settings, "operator_auth_allowed_hosts", "seraph.example.ts.net,test,localhost,127.0.0.1")
+    monkeypatch.setattr(settings, "operator_auth_allowed_origins", f"{https_origin},{http_origin}")
+    monkeypatch.setattr(settings, "operator_auth_cookie_secure", False)
+
+    try:
+        https_transport = ASGITransport(app=app, client=("100.64.0.10", 53210))
+        async with AsyncClient(transport=https_transport, base_url=https_origin) as https_client:
+            login_resp = await https_client.post(
+                "/api/auth/login",
+                json={"password": password},
+                headers={"Origin": https_origin},
+            )
+            assert login_resp.status_code == 200, login_resp.text
+            token = login_resp.cookies.get(settings.operator_auth_cookie_name)
+            assert token
+            https_client.cookies.set(settings.operator_auth_cookie_name, token)
+
+            # 1. Negative: remote HTTPS without enrolled operator_identity_id -> 403
+            assert (await https_client.get("/api/observer/screen-artifacts")).status_code == 403
+            assert (await https_client.get("/api/reports/end-of-day")).status_code == 403
+
+            # Enroll operator owner identity on the authenticated session
+            enroll_resp = await https_client.post(
+                "/api/auth/ownership/enroll",
+                headers={"Origin": https_origin},
+            )
+            assert enroll_resp.status_code == 200, enroll_resp.text
+
+            # 2. Remote Tailscale IP over HTTPS with enrolled stable owner session -> 200 on both endpoints
+            artifacts_resp = await https_client.get("/api/observer/screen-artifacts")
+            assert artifacts_resp.status_code == 200, artifacts_resp.text
+
+            eod_resp = await https_client.get("/api/reports/end-of-day")
+            assert eod_resp.status_code == 200, eod_resp.text
+
+        # 3. Negative: same remote IP and enrolled session cookie over plain HTTP -> 403
+        http_transport = ASGITransport(app=app, client=("100.64.0.10", 53211))
+        async with AsyncClient(transport=http_transport, base_url=http_origin) as http_client:
+            http_client.cookies.set(settings.operator_auth_cookie_name, token)
+
+            http_artifacts = await http_client.get("/api/observer/screen-artifacts")
+            assert http_artifacts.status_code == 403
+            assert http_artifacts.json()["detail"] == "Screen artifacts are only available from localhost"
+
+            http_eod = await http_client.get("/api/reports/end-of-day")
+            assert http_eod.status_code == 403
+
+        # 4. Negative: remote IP over HTTPS with non-stable ownership_continuity -> 403
+        from src.auth import middleware as auth_middleware
+
+        real_authenticate = auth_middleware.authenticate_token
+
+        async def _legacy_continuity(raw_token: str, **kwargs):
+            op = await real_authenticate(raw_token, **kwargs)
+            assert op is not None
+            return AuthenticatedOperator(
+                session_id=op.session_id,
+                principal=op.principal,
+                idle_expires_at=op.idle_expires_at,
+                absolute_expires_at=op.absolute_expires_at,
+                _token_hash=op._token_hash,
+                ownership_continuity="legacy_rebind_required",
+                operator_identity_id=op.operator_identity_id,
+            )
+
+        monkeypatch.setattr(auth_middleware, "authenticate_token", _legacy_continuity)
+        async with AsyncClient(transport=https_transport, base_url=https_origin) as legacy_client:
+            legacy_client.cookies.set(settings.operator_auth_cookie_name, token)
+            assert (await legacy_client.get("/api/observer/screen-artifacts")).status_code == 403
+            assert (await legacy_client.get("/api/reports/end-of-day")).status_code == 403
+    finally:
+        _reset_login_throttle_for_tests()

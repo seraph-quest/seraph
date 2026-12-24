@@ -67,15 +67,21 @@ interface SafeFetchResult {
   aborted: boolean;
 }
 
-const VIEW_W = 760;
-const VIEW_H = 520;
-const CENTER_X = VIEW_W / 2;
-const CENTER_Y = VIEW_H / 2;
+export const VIEW_W = 760;
+export const VIEW_H = 520;
+export const CENTER_X = VIEW_W / 2;
+export const CENTER_Y = VIEW_H / 2;
 const MIN_ZOOM = 0.6;
 const MAX_ZOOM = 1.8;
 const ZOOM_STEP = 0.2;
 const DRAG_THRESHOLD_PX = 5;
 const TOTAL_FETCH_ENDPOINTS = 7;
+
+let telemetryCacheByBridge = new WeakMap<SeraphHostBridge, FetchedTelemetryState>();
+
+export function resetSystemMapTelemetryCacheForTest(): void {
+  telemetryCacheByBridge = new WeakMap<SeraphHostBridge, FetchedTelemetryState>();
+}
 
 const EMPTY_FETCHED_STATE: FetchedTelemetryState = {
   runtimeStatusPayload: null,
@@ -166,38 +172,55 @@ const VERNIER_TICKS = Array.from({ length: 72 }, (_, idx) => idx * 5);
 const DEGREE_LABELS = [0, 60, 120, 180, 240, 300];
 const OSC_BARS = Array.from({ length: 60 }, (_, idx) => idx * 6);
 
-function computeRadialPositions(nodes: ReadonlyArray<SystemTelemetryNode>): Map<string, NodePosition> {
+export function computeRadialPositions(nodes: ReadonlyArray<SystemTelemetryNode>): Map<string, NodePosition> {
   const positions = new Map<string, NodePosition>();
   const count = nodes.length;
   if (count === 0) return positions;
 
-  if (count <= 8) {
-    const rx = count === 1 ? 0 : 250;
-    const ry = count === 1 ? 155 : 178;
+  if (count === 1) {
+    positions.set(nodes[0].id, {
+      x: CENTER_X,
+      y: CENTER_Y - 185,
+    });
+    return positions;
+  }
+
+  // Keep every node strictly within [margin, VIEW_W - margin] and outside the
+  // companion center angel + caption rect ([290..470] x [174..384]).
+  const outerRx = 266;
+  const outerRy = 216;
+
+  if (count <= 9) {
     for (let i = 0; i < count; i += 1) {
       const angle = -Math.PI / 2 + (i * 2 * Math.PI) / count;
       positions.set(nodes[i].id, {
-        x: Math.round(CENTER_X + Math.cos(angle) * rx),
-        y: Math.round(CENTER_Y + Math.sin(angle) * ry),
+        x: Math.round(CENTER_X + Math.cos(angle) * outerRx),
+        y: Math.round(CENTER_Y + Math.sin(angle) * outerRy),
       });
     }
     return positions;
   }
 
-  const innerCount = Math.min(6, Math.floor(count / 2));
+  // For 10+ nodes, place up to 4 inner nodes on cardinal axes with clearance
+  // above the angel, beside the center, and below the center caption (y >= 400).
+  const innerAngles = [-Math.PI / 2, 0, Math.PI, Math.PI / 2];
+  const innerCount = Math.min(innerAngles.length, Math.floor(count / 3));
   const outerCount = count - innerCount;
+  const innerRx = 205;
+  const innerRy = 166;
+
   for (let i = 0; i < innerCount; i += 1) {
-    const angle = -Math.PI / 2 + (i * 2 * Math.PI) / innerCount;
+    const angle = innerAngles[i];
     positions.set(nodes[i].id, {
-      x: Math.round(CENTER_X + Math.cos(angle) * 195),
-      y: Math.round(CENTER_Y + Math.sin(angle) * 128),
+      x: Math.round(CENTER_X + Math.cos(angle) * innerRx),
+      y: Math.round(CENTER_Y + Math.sin(angle) * innerRy),
     });
   }
   for (let j = 0; j < outerCount; j += 1) {
     const angle = -Math.PI / 2 + Math.PI / outerCount + (j * 2 * Math.PI) / outerCount;
     positions.set(nodes[innerCount + j].id, {
-      x: Math.round(CENTER_X + Math.cos(angle) * 305),
-      y: Math.round(CENTER_Y + Math.sin(angle) * 212),
+      x: Math.round(CENTER_X + Math.cos(angle) * outerRx),
+      y: Math.round(CENTER_Y + Math.sin(angle) * outerRy),
     });
   }
   return positions;
@@ -239,7 +262,26 @@ function extractNodes(payload: unknown): DeviceMeshNodeLike[] {
   return [];
 }
 
-function extractMcpServers(payload: unknown): Record<string, McpServerStatusLike> {
+export function extractMcpServers(payload: unknown): Record<string, McpServerStatusLike> {
+  const rawList = Array.isArray(payload)
+    ? payload
+    : isRecord(payload) && Array.isArray(payload.servers)
+      ? payload.servers
+      : null;
+  if (rawList) {
+    const result: Record<string, McpServerStatusLike> = {};
+    for (const entry of rawList) {
+      if (!isRecord(entry)) continue;
+      const rawName = typeof entry.name === "string"
+        ? entry.name.trim()
+        : typeof entry.id === "string"
+          ? entry.id.trim()
+          : "";
+      if (!rawName) continue;
+      result[rawName] = entry as McpServerStatusLike;
+    }
+    return result;
+  }
   if (!isRecord(payload)) return {};
   if (isRecord(payload.servers)) return payload.servers as Record<string, McpServerStatusLike>;
   return {};
@@ -306,7 +348,12 @@ export function SystemMapCanvas({
   const [bridgeSnapshot, setBridgeSnapshot] = useState<ChatSnapshot | undefined>(() =>
     bridge?.getSnapshot(),
   );
-  const [fetched, setFetched] = useState<FetchedTelemetryState>(EMPTY_FETCHED_STATE);
+  const initialCachedTelemetry = bridge && !projectionProp ? telemetryCacheByBridge.get(bridge) : undefined;
+  const [fetched, setFetched] = useState<FetchedTelemetryState>(
+    () => initialCachedTelemetry ?? EMPTY_FETCHED_STATE,
+  );
+  const fetchedRef = useRef<FetchedTelemetryState>(fetched);
+  fetchedRef.current = fetched;
   const [initialLoadFailed, setInitialLoadFailed] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [mobileLocked, setMobileLocked] = useState(false);
@@ -336,7 +383,7 @@ export function SystemMapCanvas({
   const dragRef = useRef<DragState | null>(null);
   const suppressClickRef = useRef(false);
   const fetchGenRef = useRef(0);
-  const hasLoadedOnceRef = useRef(false);
+  const hasLoadedOnceRef = useRef(Boolean(initialCachedTelemetry));
   const abortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
 
@@ -368,93 +415,100 @@ export function SystemMapCanvas({
     fetchGenRef.current = gen;
     setRefreshing(true);
 
-    const pairedMobile = await isMobilePairingActive(bridge);
-    if (!mountedRef.current || fetchGenRef.current !== gen || controller.signal.aborted) return;
+    try {
+      const pairedMobile = await isMobilePairingActive(bridge);
+      if (!mountedRef.current || fetchGenRef.current !== gen || controller.signal.aborted) return;
 
-    if (pairedMobile) {
-      setMobileLocked(true);
-      setLoadError(null);
-      setInitialLoadFailed(false);
-      setRefreshing(false);
-      return;
+      if (pairedMobile) {
+        setMobileLocked(true);
+        setLoadError(null);
+        setInitialLoadFailed(false);
+        return;
+      }
+
+      setMobileLocked(false);
+
+      const settled = await Promise.allSettled([
+        safeFetchJson(bridge, "/api/runtime/status", controller.signal),
+        safeFetchJson(bridge, "/api/nodes/mesh", controller.signal),
+        safeFetchJson(bridge, "/api/mcp/servers", controller.signal),
+        safeFetchJson(bridge, "/api/connectors", controller.signal),
+        safeFetchJson(bridge, "/api/browser/dedicated-profile", controller.signal),
+        safeFetchJson(bridge, "/api/desktop-control/status", controller.signal),
+        safeFetchJson(bridge, "/api/memory/records?limit=1", controller.signal),
+      ]);
+
+      if (!mountedRef.current || fetchGenRef.current !== gen || controller.signal.aborted) return;
+
+      const parsed = settled.map(unwrapResult);
+      if (parsed.every((r) => r.aborted)) {
+        return;
+      }
+
+      const [
+        runtimeRes,
+        nodesRes,
+        mcpRes,
+        connectorsRes,
+        browserRes,
+        desktopRes,
+        memoryRes,
+      ] = parsed;
+
+      const successCount = parsed.filter((r) => r.ok).length;
+      const failedCount = TOTAL_FETCH_ENDPOINTS - successCount;
+      const hasAuthFailure = parsed.some((r) => r.status === 401 || r.status === 403);
+
+      // Preserve prior successful telemetry when individual or refresh fetches fail.
+      const prev = fetchedRef.current;
+      const nextFetched: FetchedTelemetryState = {
+        runtimeStatusPayload: runtimeRes.ok
+          ? (isRecord(runtimeRes.data) ? runtimeRes.data : null)
+          : prev.runtimeStatusPayload,
+        nodes: nodesRes.ok ? extractNodes(nodesRes.data) : prev.nodes,
+        mcpServers: mcpRes.ok ? extractMcpServers(mcpRes.data) : prev.mcpServers,
+        connectors: connectorsRes.ok ? extractConnectors(connectorsRes.data) : prev.connectors,
+        browserLane: browserRes.ok
+          ? (isRecord(browserRes.data) ? (browserRes.data as BrowserLaneStatusLike) : null)
+          : prev.browserLane,
+        desktopLane: desktopRes.ok
+          ? (isRecord(desktopRes.data) ? (desktopRes.data as DesktopLaneStatusLike) : null)
+          : prev.desktopLane,
+        memoryFactCount: memoryRes.ok ? extractMemoryFactCount(memoryRes.data) : prev.memoryFactCount,
+      };
+      fetchedRef.current = nextFetched;
+      setFetched(nextFetched);
+
+      if (successCount > 0) {
+        hasLoadedOnceRef.current = true;
+        telemetryCacheByBridge.set(bridge, nextFetched);
+        setInitialLoadFailed(false);
+      } else if (!hasLoadedOnceRef.current) {
+        setInitialLoadFailed(true);
+      }
+
+      if (failedCount === 0) {
+        setLoadError(null);
+      } else if (hasAuthFailure && successCount === 0) {
+        setLoadError("Sign in is required to load live system telemetry.");
+      } else if (hasAuthFailure) {
+        setLoadError("Some system telemetry sources require sign-in or access.");
+      } else if (successCount === 0) {
+        setLoadError(
+          hasLoadedOnceRef.current
+            ? "Could not reach system telemetry endpoints. Showing last known state."
+            : "Could not reach system telemetry endpoints.",
+        );
+      } else {
+        setLoadError(
+          `${failedCount} of ${TOTAL_FETCH_ENDPOINTS} telemetry sources could not be refreshed.`,
+        );
+      }
+    } finally {
+      if (mountedRef.current && fetchGenRef.current === gen) {
+        setRefreshing(false);
+      }
     }
-
-    setMobileLocked(false);
-
-    const settled = await Promise.allSettled([
-      safeFetchJson(bridge, "/api/runtime/status", controller.signal),
-      safeFetchJson(bridge, "/api/nodes/mesh", controller.signal),
-      safeFetchJson(bridge, "/api/mcp/servers", controller.signal),
-      safeFetchJson(bridge, "/api/connectors", controller.signal),
-      safeFetchJson(bridge, "/api/browser/dedicated-profile", controller.signal),
-      safeFetchJson(bridge, "/api/desktop-control/status", controller.signal),
-      safeFetchJson(bridge, "/api/memory/records?limit=1", controller.signal),
-    ]);
-
-    if (!mountedRef.current || fetchGenRef.current !== gen || controller.signal.aborted) return;
-
-    const parsed = settled.map(unwrapResult);
-    if (parsed.every((r) => r.aborted)) {
-      return;
-    }
-
-    const [
-      runtimeRes,
-      nodesRes,
-      mcpRes,
-      connectorsRes,
-      browserRes,
-      desktopRes,
-      memoryRes,
-    ] = parsed;
-
-    const successCount = parsed.filter((r) => r.ok).length;
-    const failedCount = TOTAL_FETCH_ENDPOINTS - successCount;
-    const hasAuthFailure = parsed.some((r) => r.status === 401 || r.status === 403);
-
-    // Preserve prior successful telemetry when individual or refresh fetches fail.
-    setFetched((prev) => ({
-      runtimeStatusPayload: runtimeRes.ok
-        ? (isRecord(runtimeRes.data) ? runtimeRes.data : null)
-        : prev.runtimeStatusPayload,
-      nodes: nodesRes.ok ? extractNodes(nodesRes.data) : prev.nodes,
-      mcpServers: mcpRes.ok ? extractMcpServers(mcpRes.data) : prev.mcpServers,
-      connectors: connectorsRes.ok ? extractConnectors(connectorsRes.data) : prev.connectors,
-      browserLane: browserRes.ok
-        ? (isRecord(browserRes.data) ? (browserRes.data as BrowserLaneStatusLike) : null)
-        : prev.browserLane,
-      desktopLane: desktopRes.ok
-        ? (isRecord(desktopRes.data) ? (desktopRes.data as DesktopLaneStatusLike) : null)
-        : prev.desktopLane,
-      memoryFactCount: memoryRes.ok ? extractMemoryFactCount(memoryRes.data) : prev.memoryFactCount,
-    }));
-
-    if (successCount > 0) {
-      hasLoadedOnceRef.current = true;
-      setInitialLoadFailed(false);
-    } else if (!hasLoadedOnceRef.current) {
-      setInitialLoadFailed(true);
-    }
-
-    if (failedCount === 0) {
-      setLoadError(null);
-    } else if (hasAuthFailure && successCount === 0) {
-      setLoadError("Sign in is required to load live system telemetry.");
-    } else if (hasAuthFailure) {
-      setLoadError("Some system telemetry sources require sign-in or access.");
-    } else if (successCount === 0) {
-      setLoadError(
-        hasLoadedOnceRef.current
-          ? "Could not reach system telemetry endpoints. Showing last known state."
-          : "Could not reach system telemetry endpoints.",
-      );
-    } else {
-      setLoadError(
-        `${failedCount} of ${TOTAL_FETCH_ENDPOINTS} telemetry sources could not be refreshed.`,
-      );
-    }
-
-    setRefreshing(false);
   }, [bridge, projectionProp]);
 
   useEffect(() => {

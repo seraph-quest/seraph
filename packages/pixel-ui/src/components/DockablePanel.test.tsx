@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   DOCK_PANEL_STORAGE_KEY,
@@ -7,6 +7,7 @@ import {
   clampDockLayout,
   defaultDockLayout,
   loadDockLayout,
+  measureTopMarginPx,
 } from "./DockablePanel";
 
 describe("DockablePanel", () => {
@@ -142,5 +143,66 @@ describe("DockablePanel", () => {
     expect(screen.getByTestId("dockable-companion-panel").getAttribute("data-dock-anchor")).toBe(
       DockAnchor.Right,
     );
+  });
+
+  it("dynamically measures .px-topbar bottom + 8px and updates on ResizeObserver and window resize (#1773)", () => {
+    expect(measureTopMarginPx()).toBe(68);
+
+    const topbar = document.createElement("header");
+    topbar.className = "px-topbar";
+    let topbarBottom = 104;
+    topbar.getBoundingClientRect = () =>
+      ({
+        top: 0,
+        left: 0,
+        right: 980,
+        bottom: topbarBottom,
+        width: 980,
+        height: topbarBottom,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    document.body.appendChild(topbar);
+
+    let resizeCallback: ResizeObserverCallback | null = null;
+    const originalRO = globalThis.ResizeObserver;
+    class FakeResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        resizeCallback = cb;
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver;
+
+    try {
+      render(
+        <DockablePanel ariaLabel="Seraph Chat">
+          <div>Chat Body</div>
+        </DockablePanel>,
+      );
+
+      const panel = screen.getByTestId("dockable-companion-panel");
+      expect(panel.style.top).toBe("112px");
+
+      // Simulate topbar growing further (e.g., auth strip + wrapped nav row)
+      topbarBottom = 136;
+      act(() => {
+        resizeCallback?.([], {} as ResizeObserver);
+      });
+      expect(panel.style.top).toBe("144px");
+
+      // Simulate window resize shrinking topbar back to single row
+      topbarBottom = 56;
+      act(() => {
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(panel.style.top).toBe("64px");
+    } finally {
+      globalThis.ResizeObserver = originalRO;
+      topbar.remove();
+    }
   });
 });

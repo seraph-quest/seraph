@@ -18,7 +18,7 @@ from sqlmodel import col, select
 from config.settings import settings
 from src.audit.runtime import READ_PATH_AUDIT_WAIT_MS, log_integration_event
 from src.agent.session import session_manager
-from src.auth.service import AuthenticatedOperator
+from src.auth.service import AuthenticatedOperator, auth_enabled
 from src.db.engine import get_session
 from src.db.models import PairedEdgeArtifact, ScreenObservation
 from src.observer.image_metadata import local_image_metadata
@@ -889,9 +889,19 @@ def _screen_artifact_root() -> Path:
 def _require_local_artifact_request(request: Request) -> tuple[str, str]:
     owner_principal_id, operator_session_id = _require_authenticated_operator_binding(request)
     client_host = request.client.host if request.client is not None else ""
-    if client_host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
-        raise HTTPException(status_code=403, detail="Screen artifacts are only available from localhost")
-    return owner_principal_id, operator_session_id
+    if client_host in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        return owner_principal_id, operator_session_id
+    operator = getattr(request.state, "operator", None)
+    if (
+        auth_enabled()
+        and request.url.scheme == "https"
+        and isinstance(operator, AuthenticatedOperator)
+        and bool(operator._token_hash)
+        and operator.ownership_continuity == "stable"
+        and bool(operator.operator_identity_id)
+    ):
+        return owner_principal_id, operator_session_id
+    raise HTTPException(status_code=403, detail="Screen artifacts are only available from localhost")
 
 
 def _screen_artifact_path(raw_path: str | None) -> Path:

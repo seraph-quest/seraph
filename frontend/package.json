@@ -1,7 +1,7 @@
 {
   "name": "seraph-frontend",
   "private": true,
-  "version": "2026.12.9",
+  "version": "2026.12.10",
   "type": "module",
   "scripts": {
     "dev": "vite",

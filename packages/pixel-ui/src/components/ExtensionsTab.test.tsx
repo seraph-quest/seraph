@@ -78,6 +78,21 @@ describe("ExtensionsTab", () => {
                   installed: false,
                   bundled: true,
                 },
+                {
+                  catalog_id: "seraph-research-pack",
+                  name: "Research Pack MCP",
+                  type: "mcp_server",
+                  description: "Colliding MCP server name",
+                  installed: false,
+                  bundled: true,
+                },
+                {
+                  name: "daily-briefing",
+                  type: "skill",
+                  description: "Catalog duplicate of installed skill",
+                  installed: true,
+                  bundled: true,
+                },
               ],
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
@@ -91,20 +106,40 @@ describe("ExtensionsTab", () => {
       );
       const packTitle = await screen.findByText("Research Pack");
       const packCard = packTitle.closest("li");
+      const collidingMcpCard = screen.getByText("Research Pack MCP").closest("li");
       expect(packCard).toHaveAttribute("data-focused", "true");
+      expect(collidingMcpCard).not.toHaveAttribute("data-focused", "true");
       await waitFor(() => {
+        expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
         expect(scrollIntoViewMock).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
       });
 
+      // Clicking Refresh must not yank scroll position back to the already-scrolled focusTarget.
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(4));
+      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+
+      // Focusing an installed skill present in BOTH /api/skills and /api/catalog highlights only Installed Skills.
       scrollIntoViewMock.mockClear();
       rerender(<ExtensionsTab bridge={makeBridge(apiFetch)} focusTarget="skill:daily-briefing" />);
-      const skillCard = screen.getByText("daily-briefing").closest("li");
-      expect(skillCard).toHaveAttribute("data-focused", "true");
+      const skillsList = screen.getByTestId("extensions-skills-list");
+      const catalogList = screen.getByTestId("extensions-catalog-list");
+      const installedSkillCard = skillsList.querySelector("li");
+      const catalogSkillCard = Array.from(catalogList.querySelectorAll("li")).find((li) =>
+        li.textContent?.includes("daily-briefing"),
+      );
+      expect(installedSkillCard).toHaveAttribute("data-focused", "true");
+      expect(catalogSkillCard).not.toHaveAttribute("data-focused", "true");
       await waitFor(() => {
+        expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
         expect(scrollIntoViewMock).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
       });
     } finally {
-      Element.prototype.scrollIntoView = originalScrollIntoView;
+      if (originalScrollIntoView === undefined) {
+        delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+      } else {
+        Element.prototype.scrollIntoView = originalScrollIntoView;
+      }
     }
   });
 });

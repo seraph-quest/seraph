@@ -1291,7 +1291,6 @@ html.px-console-document #root > :not(.px-shell) {
   min-height: 0;
   min-width: 0;
   overflow-y: auto;
-  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: var(--px-space-3);

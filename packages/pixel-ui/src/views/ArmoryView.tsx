@@ -294,24 +294,32 @@ function hostSyncTone(state?: string): BadgeTone {
   }
 }
 
+const FORBIDDEN_MCP_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+
 export function normalizeMcpServers(raw: unknown): Record<string, McpServerStatus> {
   if (!raw || typeof raw !== "object") {
     return {};
   }
+  const normalized: Record<string, McpServerStatus> = {};
   if (Array.isArray(raw)) {
-    const normalized: Record<string, McpServerStatus> = {};
     raw.forEach((entry, index) => {
-      if (!entry || typeof entry !== "object") return;
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return;
       const record = entry as McpServerStatus & { name?: unknown };
       const rawName = typeof record.name === "string" ? record.name.trim() : "";
-      const key = rawName || `server-${index + 1}`;
+      const baseKey = rawName && !FORBIDDEN_MCP_KEYS.has(rawName) ? rawName : `server-${index + 1}`;
+      let key = baseKey;
+      let suffix = 2;
+      while (Object.prototype.hasOwnProperty.call(normalized, key)) {
+        key = `${baseKey}-${suffix}`;
+        suffix += 1;
+      }
       normalized[key] = record;
     });
     return normalized;
   }
-  const normalized: Record<string, McpServerStatus> = {};
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!value || typeof value !== "object") continue;
+    if (FORBIDDEN_MCP_KEYS.has(key)) continue;
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
     normalized[key] = value as McpServerStatus;
   }
   return normalized;
@@ -498,8 +506,8 @@ export function ArmoryView({
     ) {
       setStatusMessage("Operator sign-in required for remote backend.");
     } else if (srvResp?.ok) {
-      const data = (await srvResp.json()) as { servers?: unknown };
-      setServers(normalizeMcpServers(data.servers));
+      const data = (await srvResp.json().catch(() => null)) as { servers?: unknown } | null;
+      setServers(normalizeMcpServers(data?.servers));
     }
     if (cfgResp?.ok) {
       const parsed = (await cfgResp.json()) as PluginsConfigStatus;

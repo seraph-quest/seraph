@@ -377,13 +377,14 @@ describe("ResearchRoutinesPanel", () => {
       if (path === "/api/signals/dossiers/dossier-2026-12-24-inline123/markdown") {
         return jsonResp({
           dossier_id: "dossier-2026-12-24-inline123",
-          markdown: "- **Dossier ID**: `dossier-2026-12-24-inline123`\nParagraph with **bold** and `inline_code`.",
+          markdown:
+            "- **Dossier ID**: `dossier-2026-12-24-inline123`\nParagraph with **bold**, `inline_code`, **<img src=x onerror=alert(1)>**, and `<script>alert(1)</script>`.",
         });
       }
       return jsonResp({}, 404);
     });
 
-    render(<ResearchRoutinesPanel bridge={makeBridge({ apiFetch })} />);
+    const { container } = render(<ResearchRoutinesPanel bridge={makeBridge({ apiFetch })} />);
 
     const templateSelect = await screen.findByLabelText("Blueprint template");
     expect(templateSelect.className).toContain("px-select");
@@ -406,8 +407,12 @@ describe("ResearchRoutinesPanel", () => {
       const codes = Array.from(blocks.querySelectorAll("code")).map((el) => el.textContent);
       expect(strongs).toContain("Dossier ID");
       expect(strongs).toContain("bold");
+      expect(strongs).toContain("<img src=x onerror=alert(1)>");
       expect(codes).toContain("dossier-2026-12-24-inline123");
       expect(codes).toContain("inline_code");
+      expect(codes).toContain("<script>alert(1)</script>");
+      expect(container.querySelector("img")).toBeNull();
+      expect(container.querySelector("script")).toBeNull();
     });
   });
 });

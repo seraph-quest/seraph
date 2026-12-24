@@ -61,12 +61,14 @@ function diffLineStyle(line: string): { color?: string; fontWeight?: number } {
 async function isOwnershipProofRequired(resp: Response): Promise<boolean> {
   if (resp.status !== 403) return false;
   try {
-    const body = (await resp.json()) as { code?: unknown; detail?: unknown };
-    if (body.code === "ownership_proof_required") return true;
+    const body = (await resp.json()) as unknown;
+    if (!body || typeof body !== "object") return false;
+    const record = body as { code?: unknown; detail?: unknown };
+    if (record.code === "ownership_proof_required") return true;
     if (
-      body.detail
-      && typeof body.detail === "object"
-      && (body.detail as { code?: unknown }).code === "ownership_proof_required"
+      record.detail
+      && typeof record.detail === "object"
+      && (record.detail as { code?: unknown }).code === "ownership_proof_required"
     ) {
       return true;
     }
@@ -126,7 +128,7 @@ export function SkillDiffReviewer({
         if (!mountedRef.current || seqRef.current !== seq) return;
         errors.push(
           ownershipRequired
-            ? "Account ownership setup required (Settings -> Security)"
+            ? "Account ownership setup required (Settings -> Security)."
             : `Operator sign-in required for SKILL.md drafts (HTTP ${skillsRes.value.status}).`,
         );
       } else if (skillsRes.value.status !== 404 && skillsRes.value.status >= 400) {
@@ -149,7 +151,7 @@ export function SkillDiffReviewer({
         if (!mountedRef.current || seqRef.current !== seq) return;
         errors.push(
           ownershipRequired
-            ? "Account ownership setup required (Settings -> Security)"
+            ? "Account ownership setup required (Settings -> Security)."
             : `Operator sign-in required for drafted judgment rules (HTTP ${rulesRes.value.status}).`,
         );
       } else if (rulesRes.value.status !== 404 && rulesRes.value.status >= 400) {

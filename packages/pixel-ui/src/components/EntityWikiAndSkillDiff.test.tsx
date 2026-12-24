@@ -715,7 +715,7 @@ describe("EntityWikiTab & SkillDiffReviewer (Release 3 S5)", () => {
 
     const { unmount } = render(<SkillDiffReviewer bridge={ownershipBridge} mobileLocked={false} />);
     const ownershipAlert = await screen.findByRole("alert");
-    expect(ownershipAlert).toHaveTextContent("Account ownership setup required (Settings -> Security)");
+    expect(ownershipAlert).toHaveTextContent("Account ownership setup required (Settings -> Security).");
     expect(ownershipAlert).not.toHaveTextContent("Operator sign-in required");
     unmount();
 

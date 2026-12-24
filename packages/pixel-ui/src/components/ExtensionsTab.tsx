@@ -27,8 +27,13 @@ interface CatalogItemRow {
   bundled?: boolean;
 }
 
+enum FocusTargetKind {
+  Pack = "pack",
+  Skill = "skill",
+}
+
 interface ParsedFocusTarget {
-  kind: "pack" | "skill" | null;
+  kind: FocusTargetKind | null;
   value: string;
 }
 
@@ -39,22 +44,35 @@ function parseFocusTarget(focusTarget?: string | null): ParsedFocusTarget | null
   const lower = trimmed.toLowerCase();
   if (lower.startsWith("pack:")) {
     const val = trimmed.slice(5).trim().toLowerCase();
-    return val ? { kind: "pack", value: val } : null;
+    return val ? { kind: FocusTargetKind.Pack, value: val } : null;
   }
   if (lower.startsWith("skill:")) {
     const val = trimmed.slice(6).trim().toLowerCase();
-    return val ? { kind: "skill", value: val } : null;
+    return val ? { kind: FocusTargetKind.Skill, value: val } : null;
   }
   return { kind: null, value: lower };
 }
 
 function matchesSkillFocus(skill: SkillSummary, parsed: ParsedFocusTarget | null): boolean {
-  if (!parsed || parsed.kind === "pack") return false;
+  if (!parsed || parsed.kind === FocusTargetKind.Pack) return false;
+  if (typeof skill.name !== "string") return false;
   return skill.name.trim().toLowerCase() === parsed.value;
 }
 
-function matchesCatalogFocus(item: CatalogItemRow, parsed: ParsedFocusTarget | null): boolean {
+function matchesCatalogFocus(
+  item: CatalogItemRow,
+  parsed: ParsedFocusTarget | null,
+  matchedInSkills: boolean,
+): boolean {
   if (!parsed) return false;
+  const itemType = typeof item.type === "string" ? item.type.trim().toLowerCase() : "";
+  if (parsed.kind === FocusTargetKind.Pack) {
+    if (itemType !== "extension_pack") return false;
+  } else if (parsed.kind === FocusTargetKind.Skill) {
+    if (matchedInSkills || itemType !== "skill") return false;
+  } else if (matchedInSkills) {
+    return false;
+  }
   const candidates = [item.catalog_id, item.extension_id, item.id, item.name]
     .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
     .map((v) => v.trim().toLowerCase());
@@ -69,7 +87,12 @@ export function ExtensionsTab({ bridge, focusTarget, onOpenArmory }: ExtensionsT
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const focusedItemRef = useRef<HTMLLIElement | null>(null);
+  const lastScrolledTargetRef = useRef<string | null>(null);
   const parsedFocus = useMemo(() => parseFocusTarget(focusTarget), [focusTarget]);
+  const matchedInSkills = useMemo(
+    () => skills.some((skill) => matchesSkillFocus(skill, parsedFocus)),
+    [skills, parsedFocus],
+  );
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -116,10 +139,18 @@ export function ExtensionsTab({ bridge, focusTarget, onOpenArmory }: ExtensionsT
   }, [loadAll]);
 
   useEffect(() => {
-    if (loading || !parsedFocus) return;
+    if (!parsedFocus) {
+      lastScrolledTargetRef.current = null;
+      return;
+    }
+    const targetKey = `${parsedFocus.kind ?? "any"}:${parsedFocus.value}`;
+    if (loading || lastScrolledTargetRef.current === targetKey) return;
     const el = focusedItemRef.current;
-    if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (el) {
+      lastScrolledTargetRef.current = targetKey;
+      if (typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
     }
   }, [loading, parsedFocus, skills, catalogItems]);
 
@@ -234,7 +265,7 @@ export function ExtensionsTab({ bridge, focusTarget, onOpenArmory }: ExtensionsT
       ) : (
         <ul className="px-list" data-testid="extensions-catalog-list">
           {catalogItems.map((item) => {
-            const isFocused = matchesCatalogFocus(item, parsedFocus);
+            const isFocused = matchesCatalogFocus(item, parsedFocus, matchedInSkills);
             return (
               <li
                 key={`${item.type}:${item.catalog_id ?? item.extension_id ?? item.name}`}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { isMobilePairingActive, type SeraphHostBridge } from "../runtime/hostBridge";
 import {
   AttentionSourceKind,
@@ -32,7 +32,7 @@ import { RoutinesTab } from "../components/RoutinesTab";
 import { WorkBoardNewTaskMenu } from "../components/WorkBoardNewTaskMenu";
 import { WorkBoardTaskInspector } from "../components/WorkBoardTaskInspector";
 
-enum QuestLogTab {
+export enum QuestLogTab {
   Quests = "quests",
   WorkBoard = "workboard",
   Routines = "routines",
@@ -154,6 +154,7 @@ export interface QuestLogViewProps {
   onOpenConnectors?: (focusTarget?: string) => void;
   onUnreadCountChange?: (count: number) => void;
   highlightedInboxItemId?: string | null;
+  requestedSubTab?: { tab: QuestLogTab; token: number; focusTarget?: string | null } | null;
 }
 
 const GOAL_LEVEL_LABELS: Readonly<Record<GoalLevel, string>> = {
@@ -235,6 +236,7 @@ export function QuestLogView({
   onOpenConnectors,
   onUnreadCountChange,
   highlightedInboxItemId = null,
+  requestedSubTab = null,
 }: QuestLogViewProps) {
   const [goals, setGoals] = useState<GoalNode[]>([]);
   const [dashboard, setDashboard] = useState<GoalDashboardStats | null>(null);
@@ -658,7 +660,14 @@ export function QuestLogView({
     }
   };
 
-  const [activeTab, setActiveTab] = useState<QuestLogTab>(QuestLogTab.Quests);
+  const [activeTab, setActiveTab] = useState<QuestLogTab>(requestedSubTab?.tab ?? QuestLogTab.Quests);
+  const lastRequestedTabTokenRef = useRef<number | null>(requestedSubTab?.token ?? null);
+  useEffect(() => {
+    if (!requestedSubTab) return;
+    if (lastRequestedTabTokenRef.current === requestedSubTab.token) return;
+    lastRequestedTabTokenRef.current = requestedSubTab.token;
+    setActiveTab(requestedSubTab.tab);
+  }, [requestedSubTab]);
   const [workTasks, setWorkTasks] = useState<WorkBoardTaskSummary[]>([]);
   const [workStatusFilter, setWorkStatusFilter] = useState<string>("");
   const [workLoading, setWorkLoading] = useState(false);

@@ -1407,4 +1407,107 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     await waitFor(() => expect(screen.getByTestId("sanctum-view")).toBeInTheDocument());
     expect(screen.getByTestId("overlay-mode-companion")).toBeInTheDocument();
   });
+
+  it("renders named MCP servers from array /api/mcp/servers payloads instead of numeric indices", async () => {
+    const { bridge } = createMockBridge();
+    const baseFetch = bridge.apiFetch;
+    bridge.apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/mcp/servers")) {
+        return new Response(
+          JSON.stringify({
+            servers: [
+              { name: "github", enabled: true, connected: true, tool_count: 12, description: "GitHub MCP" },
+              { name: "http-request", enabled: true, connected: false, tool_count: 0, description: "HTTP adapter" },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path.startsWith("/api/mcp/plugins-config")) {
+        return new Response(JSON.stringify({ exists: true, config: { mcp_servers: {} } }), { status: 200 });
+      }
+      return baseFetch(path, init);
+    });
+
+    render(<SeraphPixelApp bridge={bridge} initialView={RpgView.Armory} />);
+    fireEvent.click(screen.getByTestId("system-tab-mcp"));
+    const panel = await waitFor(() => {
+      const el = document.getElementById("system-panel-mcp");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    await waitFor(() => {
+      expect(within(panel).getByText("github")).toBeInTheDocument();
+      expect(within(panel).getByText("http-request")).toBeInTheDocument();
+    });
+    const strongLabels = Array.from(panel.querySelectorAll("li strong")).map((el) => el.textContent);
+    expect(strongLabels).toContain("github");
+    expect(strongLabels).toContain("http-request");
+    expect(strongLabels).not.toContain("0");
+    expect(strongLabels).not.toContain("1");
+  });
+
+  it("routes CommandSearchModal clicks for Routines and Tools (including when already on Armory)", async () => {
+    const openSettings = vi.fn();
+    const { bridge } = createMockBridge({ openSettings });
+    const baseFetch = bridge.apiFetch;
+    bridge.apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/catalog/search")) {
+        return new Response(
+          JSON.stringify({
+            total: 3,
+            items: [
+              {
+                id: "routine:morning-briefing",
+                kind: "routine",
+                title: "Morning Briefing",
+                target_view: "quest_log",
+                focus_target: "routine:morning-briefing",
+              },
+              {
+                id: "tool:github.search",
+                kind: "tool",
+                title: "GitHub Search Tool",
+                target_view: "armory",
+                focus_target: "tool:github.search",
+              },
+              {
+                id: "pack:research-pack",
+                kind: "pack",
+                title: "Research Pack",
+                target_section: "extensions",
+                focus_target: "pack:research-pack",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return baseFetch(path, init);
+    });
+
+    render(<SeraphPixelApp bridge={bridge} />);
+
+    // 1. Routine search result -> navigates to Work -> Routines tab
+    fireEvent.click(screen.getByTestId("topbar-search-button"));
+    const routineResult = await screen.findByTestId("search-result-routine:morning-briefing");
+    fireEvent.click(within(routineResult).getByRole("button"));
+    await waitFor(() => expect(screen.getByTestId("quest-log-view")).toBeInTheDocument());
+    expect(screen.getByRole("tab", { name: /Routines/i })).toHaveAttribute("aria-selected", "true");
+
+    // 2. Navigate to System (Armory, default Nodes & Hardware subtab), then click Tool search result -> switches to MCP & Tools
+    fireEvent.click(screen.getByRole("tab", { name: /System/i }));
+    await waitFor(() => expect(screen.getByTestId("system-tab-nodes")).toHaveAttribute("aria-selected", "true"));
+
+    fireEvent.click(screen.getByTestId("topbar-search-button"));
+    const toolResult = await screen.findByTestId("search-result-tool:github.search");
+    fireEvent.click(within(toolResult).getByRole("button"));
+    await waitFor(() => expect(screen.getByTestId("system-tab-mcp")).toHaveAttribute("aria-selected", "true"));
+
+    // 3. Pack search result -> opens Settings Extensions with pack focus target
+    fireEvent.click(screen.getByTestId("topbar-search-button"));
+    const packResult = await screen.findByTestId("search-result-pack:research-pack");
+    fireEvent.click(within(packResult).getByRole("button"));
+    expect(openSettings).toHaveBeenCalledWith(SettingsSection.Extensions, "pack:research-pack");
+  });
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BadgeTone,
   ButtonVariant,
@@ -16,12 +16,49 @@ export interface ExtensionsTabProps {
 }
 
 interface CatalogItemRow {
+  id?: string;
+  catalog_id?: string;
+  extension_id?: string;
   name: string;
   type: string;
   description?: string;
   category?: string;
   installed?: boolean;
   bundled?: boolean;
+}
+
+interface ParsedFocusTarget {
+  kind: "pack" | "skill" | null;
+  value: string;
+}
+
+function parseFocusTarget(focusTarget?: string | null): ParsedFocusTarget | null {
+  if (!focusTarget) return null;
+  const trimmed = focusTarget.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("pack:")) {
+    const val = trimmed.slice(5).trim().toLowerCase();
+    return val ? { kind: "pack", value: val } : null;
+  }
+  if (lower.startsWith("skill:")) {
+    const val = trimmed.slice(6).trim().toLowerCase();
+    return val ? { kind: "skill", value: val } : null;
+  }
+  return { kind: null, value: lower };
+}
+
+function matchesSkillFocus(skill: SkillSummary, parsed: ParsedFocusTarget | null): boolean {
+  if (!parsed || parsed.kind === "pack") return false;
+  return skill.name.trim().toLowerCase() === parsed.value;
+}
+
+function matchesCatalogFocus(item: CatalogItemRow, parsed: ParsedFocusTarget | null): boolean {
+  if (!parsed) return false;
+  const candidates = [item.catalog_id, item.extension_id, item.id, item.name]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v.trim().toLowerCase());
+  return candidates.includes(parsed.value);
 }
 
 export function ExtensionsTab({ bridge, focusTarget, onOpenArmory }: ExtensionsTabProps) {
@@ -31,6 +68,8 @@ export function ExtensionsTab({ bridge, focusTarget, onOpenArmory }: ExtensionsT
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const focusedItemRef = useRef<HTMLLIElement | null>(null);
+  const parsedFocus = useMemo(() => parseFocusTarget(focusTarget), [focusTarget]);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -75,6 +114,14 @@ export function ExtensionsTab({ bridge, focusTarget, onOpenArmory }: ExtensionsT
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (loading || !parsedFocus) return;
+    const el = focusedItemRef.current;
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [loading, parsedFocus, skills, catalogItems]);
 
   const handleToggleSkill = async (skill: SkillSummary) => {
     setBusyKey(`skill:${skill.name}`);
@@ -150,26 +197,34 @@ export function ExtensionsTab({ bridge, focusTarget, onOpenArmory }: ExtensionsT
         <div className="px-muted">No skills installed yet.</div>
       ) : (
         <ul className="px-list" data-testid="extensions-skills-list">
-          {skills.map((skill) => (
-            <li key={skill.name} className="px-list-item">
-              <div className="px-row-between">
-                <strong>{skill.name}</strong>
-                <div className="px-row-gap">
-                  <PixelBadge tone={skill.enabled ? BadgeTone.Ready : BadgeTone.Off}>
-                    {skill.enabled ? "Enabled" : "Disabled"}
-                  </PixelBadge>
-                  <PixelButton
-                    variant={ButtonVariant.Secondary}
-                    disabled={busyKey !== null}
-                    onClick={() => void handleToggleSkill(skill)}
-                  >
-                    <span>{skill.enabled ? "Disable" : "Enable"}</span>
-                  </PixelButton>
+          {skills.map((skill) => {
+            const isFocused = matchesSkillFocus(skill, parsedFocus);
+            return (
+              <li
+                key={skill.name}
+                ref={isFocused ? focusedItemRef : undefined}
+                data-focused={isFocused ? "true" : undefined}
+                className={isFocused ? "px-list-item px-editor-card--focused" : "px-list-item"}
+              >
+                <div className="px-row-between">
+                  <strong>{skill.name}</strong>
+                  <div className="px-row-gap">
+                    <PixelBadge tone={skill.enabled ? BadgeTone.Ready : BadgeTone.Off}>
+                      {skill.enabled ? "Enabled" : "Disabled"}
+                    </PixelBadge>
+                    <PixelButton
+                      variant={ButtonVariant.Secondary}
+                      disabled={busyKey !== null}
+                      onClick={() => void handleToggleSkill(skill)}
+                    >
+                      <span>{skill.enabled ? "Disable" : "Enable"}</span>
+                    </PixelButton>
+                  </div>
                 </div>
-              </div>
-              {skill.description ? <div className="px-muted">{skill.description}</div> : null}
-            </li>
-          ))}
+                {skill.description ? <div className="px-muted">{skill.description}</div> : null}
+              </li>
+            );
+          })}
         </ul>
       )}
 
@@ -178,28 +233,36 @@ export function ExtensionsTab({ bridge, focusTarget, onOpenArmory }: ExtensionsT
         <div className="px-muted">No catalog items available.</div>
       ) : (
         <ul className="px-list" data-testid="extensions-catalog-list">
-          {catalogItems.map((item) => (
-            <li key={`${item.type}:${item.name}`} className="px-list-item">
-              <div className="px-row-between">
-                <strong>{item.name}</strong>
-                <div className="px-row-gap">
-                  <PixelBadge tone={item.installed ? BadgeTone.Ready : BadgeTone.Off}>
-                    {item.installed ? "Installed" : item.type}
-                  </PixelBadge>
-                  {!item.installed && item.bundled !== false ? (
-                    <PixelButton
-                      variant={ButtonVariant.Primary}
-                      disabled={busyKey !== null}
-                      onClick={() => void handleInstallCatalogItem(item)}
-                    >
-                      <span>Install</span>
-                    </PixelButton>
-                  ) : null}
+          {catalogItems.map((item) => {
+            const isFocused = matchesCatalogFocus(item, parsedFocus);
+            return (
+              <li
+                key={`${item.type}:${item.catalog_id ?? item.extension_id ?? item.name}`}
+                ref={isFocused ? focusedItemRef : undefined}
+                data-focused={isFocused ? "true" : undefined}
+                className={isFocused ? "px-list-item px-editor-card--focused" : "px-list-item"}
+              >
+                <div className="px-row-between">
+                  <strong>{item.name}</strong>
+                  <div className="px-row-gap">
+                    <PixelBadge tone={item.installed ? BadgeTone.Ready : BadgeTone.Off}>
+                      {item.installed ? "Installed" : item.type}
+                    </PixelBadge>
+                    {!item.installed && item.bundled !== false ? (
+                      <PixelButton
+                        variant={ButtonVariant.Primary}
+                        disabled={busyKey !== null}
+                        onClick={() => void handleInstallCatalogItem(item)}
+                      >
+                        <span>Install</span>
+                      </PixelButton>
+                    ) : null}
+                  </div>
                 </div>
-              </div>
-              {item.description ? <div className="px-muted">{item.description}</div> : null}
-            </li>
-          ))}
+                {item.description ? <div className="px-muted">{item.description}</div> : null}
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>

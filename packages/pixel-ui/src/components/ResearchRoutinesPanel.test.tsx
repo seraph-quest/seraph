@@ -336,4 +336,78 @@ describe("ResearchRoutinesPanel", () => {
       );
     }
   });
+
+  it("applies px-form-row/px-select/px-input classes and renders inline bold/code markdown safely", async () => {
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/signals/blueprints/templates") {
+        return jsonResp({
+          templates: [
+            {
+              template_id: "blueprint.research.feed.v1",
+              version: "1.0.0",
+              name: "Feed Monitor",
+              description: "Monitors a topic feed.",
+              signal_adapter: "feed",
+              delivery_policy: "session_low_risk_draft",
+              input_slots: [{ name: "topic", input_type: "string", description: "Topic keyword", required: true }],
+            },
+          ],
+        });
+      }
+      if (path === "/api/signals/blueprints") return jsonResp({ instances: [] });
+      if (path === "/api/signals/dossiers") {
+        return jsonResp({
+          dossiers: [
+            {
+              dossier_id: "dossier-2026-12-24-inline123",
+              dossier_date: "2026-12-24",
+              title: "Inline Markdown Dossier",
+              generated_at: "2026-12-24T08:00:00Z",
+              push_summary: "Inline test.",
+              sections: [],
+              action_cards: [],
+              blueprint_receipt_count: 1,
+              inbox_capture_count: 0,
+              changed_signal_count: 1,
+              synthesizer_invoked: false,
+            },
+          ],
+        });
+      }
+      if (path === "/api/signals/dossiers/dossier-2026-12-24-inline123/markdown") {
+        return jsonResp({
+          dossier_id: "dossier-2026-12-24-inline123",
+          markdown: "- **Dossier ID**: `dossier-2026-12-24-inline123`\nParagraph with **bold** and `inline_code`.",
+        });
+      }
+      return jsonResp({}, 404);
+    });
+
+    render(<ResearchRoutinesPanel bridge={makeBridge({ apiFetch })} />);
+
+    const templateSelect = await screen.findByLabelText("Blueprint template");
+    expect(templateSelect.className).toContain("px-select");
+    expect(templateSelect.closest("label")?.className).toContain("px-form-row");
+
+    const instanceInput = screen.getByLabelText("Blueprint instance name");
+    expect(instanceInput.className).toContain("px-input");
+    expect(instanceInput.closest("label")?.className).toContain("px-form-row");
+
+    const slotInput = screen.getByLabelText("Blueprint input topic");
+    expect(slotInput.className).toContain("px-input");
+    expect(slotInput.closest("label")?.className).toContain("px-form-row");
+
+    await waitFor(() => {
+      const blocks = screen.getByTestId("dossier-markdown-blocks");
+      expect(blocks.textContent).toContain("Dossier ID");
+      expect(blocks.textContent).not.toContain("**Dossier ID**");
+      expect(blocks.textContent).not.toContain("`dossier-2026-12-24-inline123`");
+      const strongs = Array.from(blocks.querySelectorAll("strong")).map((el) => el.textContent);
+      const codes = Array.from(blocks.querySelectorAll("code")).map((el) => el.textContent);
+      expect(strongs).toContain("Dossier ID");
+      expect(strongs).toContain("bold");
+      expect(codes).toContain("dossier-2026-12-24-inline123");
+      expect(codes).toContain("inline_code");
+    });
+  });
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   BadgeTone,
   ButtonVariant,
@@ -163,6 +163,36 @@ export function parseSafeMarkdownBlocks(markdown: string): SafeMarkdownBlock[] {
     }
   }
   return blocks;
+}
+
+/**
+ * Pure, safe inline Markdown renderer for **bold** and `code` spans.
+ * Emits React elements only; never produces raw HTML or uses dangerouslySetInnerHTML.
+ */
+export function renderSafeInlineMarkdown(text: string): ReactNode {
+  if (!text.includes("**") && !text.includes("`")) {
+    return text;
+  }
+  const nodes: ReactNode[] = [];
+  const tokenRegex = /(\*\*([^*\n]+?)\*\*|`([^`\n]+?)`)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+  while ((match = tokenRegex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(text.slice(lastIndex, match.index));
+    }
+    if (match[2] !== undefined) {
+      nodes.push(<strong key={`b-${key++}`}>{match[2]}</strong>);
+    } else if (match[3] !== undefined) {
+      nodes.push(<code key={`c-${key++}`} className="px-md-code">{match[3]}</code>);
+    }
+    lastIndex = tokenRegex.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex));
+  }
+  return nodes.length > 0 ? nodes : text;
 }
 
 function buildFallbackDossierMarkdown(dossier: DailyResearchDossierItem): string {
@@ -602,9 +632,10 @@ export function ResearchRoutinesPanel({ bridge }: ResearchRoutinesPanelProps) {
             <strong>New Research Blueprint</strong>
             <PixelBadge tone={BadgeTone.Off}>{templates.length} templates</PixelBadge>
           </div>
-          <label className="px-muted">
-            Template
+          <label className="px-form-row">
+            <span className="px-label">Template</span>
             <select
+              className="px-select"
               aria-label="Blueprint template"
               value={selectedTemplateId}
               onChange={(e) => {
@@ -622,9 +653,10 @@ export function ResearchRoutinesPanel({ bridge }: ResearchRoutinesPanelProps) {
           {selectedTemplate ? (
             <>
               <div className="px-muted">{selectedTemplate.description}</div>
-              <label className="px-muted">
-                Instance Name
+              <label className="px-form-row">
+                <span className="px-label">Instance Name</span>
                 <input
+                  className="px-input"
                   type="text"
                   aria-label="Blueprint instance name"
                   placeholder={selectedTemplate.name}
@@ -635,9 +667,10 @@ export function ResearchRoutinesPanel({ bridge }: ResearchRoutinesPanelProps) {
               {selectedTemplate.input_slots
                 .filter((slot) => slot.required)
                 .map((slot) => (
-                  <label key={slot.name} className="px-muted">
-                    {slot.name} (required)
+                  <label key={slot.name} className="px-form-row">
+                    <span className="px-label">{slot.name} (required)</span>
                     <input
+                      className="px-input"
                       type="text"
                       aria-label={`Blueprint input ${slot.name}`}
                       placeholder={slot.description || slot.name}
@@ -763,18 +796,18 @@ export function ResearchRoutinesPanel({ bridge }: ResearchRoutinesPanelProps) {
                 <div className="px-sidebar-stack" data-testid="dossier-markdown-blocks">
                   {markdownBlocks.map((block, idx) => {
                     if (block.kind === MarkdownBlockKind.Heading1) {
-                      return <h4 key={idx} className="px-title">{block.text}</h4>;
+                      return <h4 key={idx} className="px-title">{renderSafeInlineMarkdown(block.text)}</h4>;
                     }
                     if (block.kind === MarkdownBlockKind.Heading2) {
-                      return <h5 key={idx} className="px-title">{block.text}</h5>;
+                      return <h5 key={idx} className="px-title">{renderSafeInlineMarkdown(block.text)}</h5>;
                     }
                     if (block.kind === MarkdownBlockKind.Heading3) {
-                      return <strong key={idx}>{block.text}</strong>;
+                      return <strong key={idx}>{renderSafeInlineMarkdown(block.text)}</strong>;
                     }
                     if (block.kind === MarkdownBlockKind.Bullet) {
-                      return <div key={idx} className="px-muted">• {block.text}</div>;
+                      return <div key={idx} className="px-muted">• {renderSafeInlineMarkdown(block.text)}</div>;
                     }
-                    return <p key={idx} className="px-muted">{block.text}</p>;
+                    return <p key={idx} className="px-muted">{renderSafeInlineMarkdown(block.text)}</p>;
                   })}
                 </div>
 

@@ -58,6 +58,24 @@ function diffLineStyle(line: string): { color?: string; fontWeight?: number } {
   return {};
 }
 
+async function isOwnershipProofRequired(resp: Response): Promise<boolean> {
+  if (resp.status !== 403) return false;
+  try {
+    const body = (await resp.json()) as { code?: unknown; detail?: unknown };
+    if (body.code === "ownership_proof_required") return true;
+    if (
+      body.detail
+      && typeof body.detail === "object"
+      && (body.detail as { code?: unknown }).code === "ownership_proof_required"
+    ) {
+      return true;
+    }
+  } catch {
+    // Ignore non-JSON error bodies.
+  }
+  return false;
+}
+
 export function SkillDiffReviewer({
   bridge,
   mobileLocked = true,
@@ -104,7 +122,13 @@ export function SkillDiffReviewer({
     } else if (skillsRes.status === "fulfilled") {
       if (skillsRes.value.status === 401 || skillsRes.value.status === 403) {
         setSkillDrafts([]);
-        errors.push(`Operator sign-in required for SKILL.md drafts (HTTP ${skillsRes.value.status}).`);
+        const ownershipRequired = await isOwnershipProofRequired(skillsRes.value);
+        if (!mountedRef.current || seqRef.current !== seq) return;
+        errors.push(
+          ownershipRequired
+            ? "Account ownership setup required (Settings -> Security)"
+            : `Operator sign-in required for SKILL.md drafts (HTTP ${skillsRes.value.status}).`,
+        );
       } else if (skillsRes.value.status !== 404 && skillsRes.value.status >= 400) {
         errors.push(`Could not load pending SKILL.md drafts (HTTP ${skillsRes.value.status}).`);
       }
@@ -121,7 +145,13 @@ export function SkillDiffReviewer({
     } else if (rulesRes.status === "fulfilled") {
       if (rulesRes.value.status === 401 || rulesRes.value.status === 403) {
         setRuleDrafts([]);
-        errors.push(`Operator sign-in required for drafted judgment rules (HTTP ${rulesRes.value.status}).`);
+        const ownershipRequired = await isOwnershipProofRequired(rulesRes.value);
+        if (!mountedRef.current || seqRef.current !== seq) return;
+        errors.push(
+          ownershipRequired
+            ? "Account ownership setup required (Settings -> Security)"
+            : `Operator sign-in required for drafted judgment rules (HTTP ${rulesRes.value.status}).`,
+        );
       } else if (rulesRes.value.status !== 404 && rulesRes.value.status >= 400) {
         errors.push(`Could not load drafted judgment rules (HTTP ${rulesRes.value.status}).`);
       }
@@ -130,7 +160,8 @@ export function SkillDiffReviewer({
     }
 
     if (mountedRef.current && seqRef.current === seq) {
-      setErrorMessage(errors.length > 0 ? errors.join(" ") : null);
+      const uniqueErrors = Array.from(new Set(errors));
+      setErrorMessage(uniqueErrors.length > 0 ? uniqueErrors.join(" ") : null);
     }
   }, [bridge, mobileLocked]);
 

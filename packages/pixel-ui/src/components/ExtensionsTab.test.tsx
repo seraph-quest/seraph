@@ -51,4 +51,60 @@ describe("ExtensionsTab", () => {
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("HTTP 401");
   });
+
+  it("highlights and scrolls to a focused pack by catalog_id/extension_id and a focused skill", async () => {
+    const scrollIntoViewMock = vi.fn();
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+    try {
+      const apiFetch = vi.fn().mockImplementation(async (url: string) => {
+        if (url === "/api/skills") {
+          return new Response(
+            JSON.stringify({ skills: [{ name: "daily-briefing", description: "Morning summary", enabled: true }] }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url === "/api/catalog") {
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  catalog_id: "seraph-research-pack",
+                  extension_id: "ext.research.v1",
+                  name: "Research Pack",
+                  type: "extension_pack",
+                  description: "Proactive research pack",
+                  installed: false,
+                  bundled: true,
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      });
+
+      const { rerender } = render(
+        <ExtensionsTab bridge={makeBridge(apiFetch)} focusTarget="pack:seraph-research-pack" />,
+      );
+      const packTitle = await screen.findByText("Research Pack");
+      const packCard = packTitle.closest("li");
+      expect(packCard).toHaveAttribute("data-focused", "true");
+      await waitFor(() => {
+        expect(scrollIntoViewMock).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
+      });
+
+      scrollIntoViewMock.mockClear();
+      rerender(<ExtensionsTab bridge={makeBridge(apiFetch)} focusTarget="skill:daily-briefing" />);
+      const skillCard = screen.getByText("daily-briefing").closest("li");
+      expect(skillCard).toHaveAttribute("data-focused", "true");
+      await waitFor(() => {
+        expect(scrollIntoViewMock).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
+      });
+    } finally {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
 });

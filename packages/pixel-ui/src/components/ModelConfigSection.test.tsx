@@ -345,4 +345,39 @@ describe("ModelConfigSection", () => {
     expect(nearSave.near_tee.slots.text.temperature).toBe(0.25);
     expect(nearSave.near_tee.slots.text.allow_outdated_tcb).toBe(true);
   });
+
+  it("exposes accessible tablist/tab semantics and switches Own Server -> NEAR AI -> Own Server", async () => {
+    const apiFetch = vi.fn(async () =>
+      jsonResp({
+        configuration_status: "ready",
+        egress_revision: 1,
+        own_server: { status: "not_configured", base_url: "" },
+        near_tee: { configured: false, key_present: false, slots: {} },
+      }),
+    );
+
+    render(<ModelConfigSection bridge={makeBridge(apiFetch)} />);
+    await waitFor(() => expect(screen.getByTestId("own-server-config-panel")).toBeTruthy());
+
+    const tablist = screen.getByRole("tablist", { name: "Model providers" });
+    expect(tablist).toBeTruthy();
+
+    const ownTab = screen.getByRole("tab", { name: "Your Own Server" });
+    const nearTab = screen.getByRole("tab", { name: "NEAR AI" });
+
+    expect(ownTab.getAttribute("type")).toBe("button");
+    expect(nearTab.getAttribute("type")).toBe("button");
+    expect(ownTab.getAttribute("aria-selected")).toBe("true");
+    expect(nearTab.getAttribute("aria-selected")).toBe("false");
+
+    fireEvent.click(nearTab);
+    await waitFor(() => expect(screen.getByTestId("near-tee-config-panel")).toBeTruthy());
+    expect(ownTab.getAttribute("aria-selected")).toBe("false");
+    expect(nearTab.getAttribute("aria-selected")).toBe("true");
+
+    fireEvent.click(ownTab);
+    await waitFor(() => expect(screen.getByTestId("own-server-config-panel")).toBeTruthy());
+    expect(ownTab.getAttribute("aria-selected")).toBe("true");
+    expect(nearTab.getAttribute("aria-selected")).toBe("false");
+  });
 });

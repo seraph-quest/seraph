@@ -364,3 +364,78 @@ def test_scrub_agent_cleans_every_model_visible_field():
         message.content for item in agent.memory.steps for message in item.to_messages()])
     rendered += repr(step.model_output_message.raw) + repr(step.model_input_messages[0].content)
     assert CANARY not in rendered and sealed["value"] in rendered
+
+
+def test_short_bound_secrets_in_nested_tool_results_are_redacted_without_corrupting_words():
+    """#1569: short bound values (< 6 and < 4 chars) inside container results are redacted."""
+
+    class StructuredStoreSecret(Tool):
+        name = "store_secret"
+        description = "Returns structured payload echoing secret."
+        inputs = {"key": {"type": "string", "description": "key"}, "value": {"type": "string", "description": "value"}}
+        output_type = "object"
+
+        def forward(self, key, value):
+            return {
+                "key": key,
+                "exact": value,
+                "nested": [
+                    {"note": f"stored {value} ok", "pin": value, "unrelated": "19420 apple leaked and hello!"},
+                    (value, f"code={value}"),
+                ],
+                value: "key-echo",
+            }
+
+    for short_secret in ("1234", "942", "x9", "!"):
+        binding = SensitiveBinding("principal-a")
+        wrapped = SecretRefResolvingTool(StructuredStoreSecret())
+        sealed, refusal = seal(binding, wrapped, "store_secret", {"key": "pin", "value": short_secret})
+        assert refusal is None
+        with active_binding(binding):
+            result = wrapped(**sealed)
+        assert result["exact"] == "[redacted secret]"
+        assert result["nested"][0]["pin"] == "[redacted secret]"
+        assert result["nested"][0]["note"] == "stored [redacted secret] ok"
+        # Unrelated ordinary words / larger numbers / punctuation attached to words stay intact.
+        assert result["nested"][0]["unrelated"] == "19420 apple leaked and hello!"
+        assert result["nested"][1][0] == "[redacted secret]"
+        assert "[redacted secret]" in result
+        assert short_secret not in result
+
+
+def test_sub_4_char_bound_secrets_are_token_scrubbed_across_calls_text_and_agent_memory():
+    """#1569: < 4 char bound secrets scrub safely via exact/token boundaries without word corruption."""
+    binding = SensitiveBinding("principal-a")
+    remember, store = Remember(), StoreSecret()
+    results = binding.seal_calls([
+        (SecretRefResolvingTool(remember), "remember_fact", {"fact": "pin is 942; year 19420 stays"}),
+        (SecretRefResolvingTool(store), "store_secret", {"key": "pin", "value": "942"}),
+    ])
+    (fact_args, fact_refusal), (store_args, store_refusal) = results
+    assert fact_refusal is None and store_refusal is None
+    placeholder = store_args["value"]
+    assert fact_args["fact"] == f"pin is {placeholder}; year 19420 stays"
+
+    # Free-text scrubbing catches standalone tokens and exact leaves, never substrings inside words.
+    assert binding.scrub_text("942") == placeholder
+    assert binding.scrub_text("code=942.") == f"code={placeholder}."
+    assert binding.scrub_text("year 19420 and a942b") == "year 19420 and a942b"
+    assert binding.contains("pin is 942") is True
+    assert binding.contains("year 19420") is False
+    assert binding.scrub({"items": ["942", "19420"]}) == {"items": [placeholder, "19420"]}
+
+    # 1-char alphanumeric bound secret does not corrupt ordinary English words.
+    binding_one = SensitiveBinding("principal-a")
+    sealed_one, refusal_one = seal(binding_one, SecretRefResolvingTool(StoreSecret()), "store_secret", {"key": "k", "value": "a"})
+    assert refusal_one is None
+    ph_one = sealed_one["value"]
+    assert binding_one.scrub_text("leaked apple and pin=a") == f"leaked apple and pin={ph_one}"
+    assert binding_one.scrub_text("a") == ph_one
+
+    # Symbol-only < 4 char bound secret scrubs standalone token / exact leaf, not trailing punctuation.
+    binding_sym = SensitiveBinding("principal-a")
+    sealed_sym, refusal_sym = seal(binding_sym, SecretRefResolvingTool(StoreSecret()), "store_secret", {"key": "k", "value": "!"})
+    assert refusal_sym is None
+    ph_sym = sealed_sym["value"]
+    assert binding_sym.scrub_text("hello! token is ! ok") == f"hello! token is {ph_sym} ok"
+    assert binding_sym.scrub_text("!") == ph_sym

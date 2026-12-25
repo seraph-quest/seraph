@@ -14,7 +14,10 @@ from src.agent.session import (
 )
 from src.conversation.task_context import ContinueTaskRequest
 from src.db.engine import get_session
-from src.vault.redaction import redact_secrets_in_text_readonly
+from src.vault.redaction import (
+    load_readonly_redaction_values,
+    redact_text_with_values,
+)
 from src.work_board.repository import BoardError
 from src.auth.service import AuthFailure
 
@@ -201,56 +204,57 @@ async def get_session_context_state(
         if str(msg.get("role") or "").lower() in _CONTEXT_STATE_ALLOWED_ROLES
         and (msg.get("owner_principal_id") is None or msg.get("owner_principal_id") == owner_principal_id)
     ]
-    structured = await asyncio.to_thread(
-        build_structured_context_window,
-        filtered_messages,
-        token_budget=token_budget,
-        session_id=session_id,
-        use_llm_summary=False,
-    )
-
     async with get_session() as db:
-        redacted_nodes = [
-            node.model_copy(
-                update={
-                    "summary": await redact_secrets_in_text_readonly(
-                        db, node.summary, fail_closed=True
-                    )
-                }
-            )
-            for node in structured.graph.nodes
-        ]
-        redacted_spans = [
-            span.model_copy(
-                update={
-                    "summary": await redact_secrets_in_text_readonly(
-                        db, span.summary, fail_closed=True
-                    )
-                }
-            )
-            for span in structured.folded_spans
-        ]
-        preview_blocks: list[ContextTurnBlock] = []
-        for block in structured.blocks[:_MAX_CONTEXT_PREVIEW_BLOCKS]:
-            redacted_content = await redact_secrets_in_text_readonly(
-                db, block.content, fail_closed=True
-            )
-            if len(redacted_content) > _MAX_BLOCK_PREVIEW_CHARS:
-                redacted_content = redacted_content[: _MAX_BLOCK_PREVIEW_CHARS - 3].rstrip() + "..."
-            preview_blocks.append(block.model_copy(update={"content": redacted_content}))
+        secret_values = await load_readonly_redaction_values(db)
 
-    return SessionContextStateResponse(
-        session_id=session_id,
-        token_budget=structured.budget.budget_tokens,
-        estimated_tokens=structured.budget.estimated_tokens,
-        active_turn_count=structured.budget.active_turn_count,
-        folded_turn_count=structured.budget.folded_turn_count,
-        total_turn_count=structured.budget.total_turn_count,
-        within_budget=structured.budget.within_budget,
-        graph=SessionContextGraph(nodes=redacted_nodes),
-        folded_spans=redacted_spans,
-        blocks=preview_blocks,
-    )
+    def _redact_and_build() -> tuple[SessionContextStateResponse, None]:
+        redacted_messages = [
+            {
+                **msg,
+                "content": redact_text_with_values(
+                    str(msg.get("content") or ""),
+                    secret_values,
+                    fail_closed=True,
+                ),
+            }
+            for msg in filtered_messages
+        ]
+        structured = build_structured_context_window(
+            redacted_messages,
+            token_budget=token_budget,
+            session_id=session_id,
+            use_llm_summary=False,
+        )
+        preview_blocks = [
+            block.model_copy(
+                update={
+                    "content": (
+                        block.content[: _MAX_BLOCK_PREVIEW_CHARS - 3].rstrip() + "..."
+                        if len(block.content) > _MAX_BLOCK_PREVIEW_CHARS
+                        else block.content
+                    )
+                }
+            )
+            for block in structured.blocks[:_MAX_CONTEXT_PREVIEW_BLOCKS]
+        ]
+        return (
+            SessionContextStateResponse(
+                session_id=session_id,
+                token_budget=structured.budget.budget_tokens,
+                estimated_tokens=structured.budget.estimated_tokens,
+                active_turn_count=structured.budget.active_turn_count,
+                folded_turn_count=structured.budget.folded_turn_count,
+                total_turn_count=structured.budget.total_turn_count,
+                within_budget=structured.budget.within_budget,
+                graph=structured.graph,
+                folded_spans=structured.folded_spans,
+                blocks=preview_blocks,
+            ),
+            None,
+        )
+
+    payload, _ = await asyncio.to_thread(_redact_and_build)
+    return payload
 
 
 @router.patch("/sessions/{session_id}")

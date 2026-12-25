@@ -277,30 +277,47 @@ class TestGetSessionContextState:
         res = await client.get("/api/sessions/s-auth/context-state")
         assert res.status_code == 401
 
-    async def test_redacts_secrets_in_context_state_projections(self, client, async_db, monkeypatch):
-        from src.api import sessions as sessions_api
+    async def test_redacts_secrets_before_truncation_without_prefix_leak(self, client, async_db, monkeypatch):
+        from cryptography.fernet import Fernet
+        from src.db.models import Secret
 
-        secret_value = "sk-live-secret-token-999888"
-
-        async def _fake_redact(_db, text: str, *, fail_closed: bool = True, **_kwargs) -> str:
-            assert fail_closed is True
-            return text.replace(secret_value, "[redacted secret]")
-
-        monkeypatch.setattr(sessions_api, "redact_secrets_in_text_readonly", _fake_redact)
+        key = Fernet.generate_key().decode()
+        monkeypatch.setattr(settings, "vault_encryption_key", key)
         monkeypatch.setattr(settings, "context_window_keep_first", 1)
         monkeypatch.setattr(settings, "context_window_keep_recent", 1)
 
+        # 40-char secret positioned so it straddles the 160/180-char truncation boundary
+        secret_value = "sk-live-boundary-secret-0123456789abcdef"
+        assert len(secret_value) == 40
+        secret_prefix = secret_value[:16]
+
+        async with async_db() as db:
+            db.add(
+                Secret(
+                    key="boundary_api_key",
+                    encrypted_value=Fernet(key.encode()).encrypt(secret_value.encode()).decode(),
+                )
+            )
+            await db.commit()
+
+        # Place secret at char ~158 of the Goal summary so pre-redaction truncation would slice it
+        padding = "x" * 152
         sm = SessionManager()
         await sm.get_or_create("s-secret", owner_principal_id=_TEST_OPERATOR_ID)
-        await sm.add_message("s-secret", "user", f"Goal: rotate {secret_value} safely")
+        await sm.add_message("s-secret", "user", f"Goal: {padding} {secret_value} tail")
         for idx in range(5):
-            await sm.add_message("s-secret", "assistant", f"Turn {idx} mentions {secret_value} " + ("pad " * 40))
+            await sm.add_message(
+                "s-secret",
+                "assistant",
+                f"Turn {idx}: {padding} {secret_value} " + ("pad " * 40),
+            )
         await sm.add_message("s-secret", "user", f"Confirm {secret_value} rotated")
 
         res = await client.get("/api/sessions/s-secret/context-state", params={"token_budget": 128})
         assert res.status_code == 200
         raw_body = res.text
         assert secret_value not in raw_body
+        assert secret_prefix not in raw_body
         assert "[redacted secret]" in raw_body
 
 

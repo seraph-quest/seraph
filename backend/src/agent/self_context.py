@@ -24,7 +24,7 @@ _MAX_SPAN_PREVIEW_CHARS = 160
 _MAX_LINE_SCAN_CHARS = 512
 _MAX_CONTENT_SCAN_CHARS = 4096
 _SPAN_ID_RE = re.compile(r"^span:(\d+)-(\d+):([0-9a-f]{12})$")
-_GRAPH_EXCLUDED_ROLES = frozenset({"step", "error", "system"})
+_GRAPH_EXCLUDED_ROLES = frozenset({"step", "error", "system", "tool", "tool_result"})
 
 
 class ContextNodeKind(StrEnum):

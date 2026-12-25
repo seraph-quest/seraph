@@ -174,6 +174,8 @@ class TestLosslessFoldUnfold:
             _msg("step", "Goal: internal step noise should be ignored", msg_id="s0"),
             _msg("error", "Constraint: internal error noise should be ignored", msg_id="e0"),
             _msg("system", "Decision: system prompt noise should be ignored", msg_id="sys0"),
+            _msg("tool", "Goal: untrusted tool output should be ignored", msg_id="t0"),
+            _msg("tool_result", "Constraint: untrusted tool result should be ignored", msg_id="tr0"),
             *[
                 _msg("user", f"Check file backend/src/mod_{i}.py", msg_id=f"art-{i}")
                 for i in range(45)
@@ -186,7 +188,13 @@ class TestLosslessFoldUnfold:
         summaries = [n.summary for n in graph.nodes]
         assert "preserve semantic goal over artifact flood" in summaries
         assert "keep newest artifact refs when capped" in summaries
-        assert not any("internal step noise" in s or "internal error noise" in s or "system prompt noise" in s for s in summaries)
+        assert not any(
+            "internal step noise" in s
+            or "internal error noise" in s
+            or "system prompt noise" in s
+            or "untrusted tool" in s
+            for s in summaries
+        )
         # Newest artifact refs retained, oldest evicted
         assert "backend/src/mod_44.py" in summaries
         assert "backend/src/mod_0.py" not in summaries

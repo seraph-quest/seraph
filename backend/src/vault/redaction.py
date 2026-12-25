@@ -43,33 +43,25 @@ async def redact_secrets_in_text(text: str, *, fail_closed: bool = False) -> str
     return redacted
 
 
-async def redact_secrets_in_text_readonly(
+async def load_readonly_redaction_values(
     db,
-    text: str,
     *,
-    fail_closed: bool = True,
     minimum_secret_length: int = _MIN_SECRET_LENGTH,
-) -> str:
-    """Redact through a caller-owned session without opening an audit writer.
+) -> list[str] | None:
+    """Load and decrypt secret values once from a caller-owned read-only DB session.
 
-    Work-board and evidence-detail writes may already hold a SQLite transaction,
-    while passive projections must not create a nested vault audit transaction.
-    This opt-in path reads the canonical secret rows using that same session;
-    normal callers keep the audited helper above.
+    Returns secret strings sorted longest-first, `[]` when no secrets are stored,
+    or `None` when the secret rows or vault key cannot be read/decrypted (fail-closed).
     """
     if type(minimum_secret_length) is not int or not 1 <= minimum_secret_length <= _MIN_SECRET_LENGTH:
         raise ValueError("secret redaction minimum must be an integer from 1 to 6")
-    if not text:
-        return text
     try:
         secrets = list((await db.execute(select(Secret))).scalars())
     except Exception:
         logger.warning("Read-only vault redaction could not read the secret rows", exc_info=True)
-        if fail_closed:
-            return "[redaction unavailable]"
-        return text
+        return None
     if not secrets:
-        return text
+        return []
 
     fernet: Fernet | None = None
     configured_key = settings.vault_encryption_key
@@ -108,7 +100,7 @@ async def redact_secrets_in_text_readonly(
                     pass
     if fernet is None:
         logger.warning("Read-only vault redaction found no usable vault key")
-        return "[redaction unavailable]" if fail_closed else text
+        return None
 
     values: list[str] = []
     try:
@@ -118,12 +110,53 @@ async def redact_secrets_in_text_readonly(
                 values.append(value)
     except (InvalidToken, OSError, RuntimeError, TypeError, ValueError):
         logger.warning("Read-only vault redaction could not decrypt a stored secret with the current vault key")
-        return "[redaction unavailable]" if fail_closed else text
+        return None
 
+    return sorted(values, key=len, reverse=True)
+
+
+def redact_text_with_values(
+    text: str,
+    secret_values: list[str] | None,
+    *,
+    fail_closed: bool = True,
+) -> str:
+    """Apply pre-loaded secret values to `text`, failing closed when `secret_values is None`."""
+    if not text:
+        return text
+    if secret_values is None:
+        return "[redaction unavailable]" if fail_closed else text
+    if not secret_values:
+        return text
     redacted = text
-    for value in sorted(values, key=len, reverse=True):
+    for value in secret_values:
         redacted = re.sub(re.escape(value), "[redacted secret]", redacted)
     return redacted
+
+
+async def redact_secrets_in_text_readonly(
+    db,
+    text: str,
+    *,
+    fail_closed: bool = True,
+    minimum_secret_length: int = _MIN_SECRET_LENGTH,
+) -> str:
+    """Redact through a caller-owned session without opening an audit writer.
+
+    Work-board and evidence-detail writes may already hold a SQLite transaction,
+    while passive projections must not create a nested vault audit transaction.
+    This opt-in path reads the canonical secret rows using that same session;
+    normal callers keep the audited helper above.
+    """
+    if type(minimum_secret_length) is not int or not 1 <= minimum_secret_length <= _MIN_SECRET_LENGTH:
+        raise ValueError("secret redaction minimum must be an integer from 1 to 6")
+    if not text:
+        return text
+    secret_values = await load_readonly_redaction_values(
+        db,
+        minimum_secret_length=minimum_secret_length,
+    )
+    return redact_text_with_values(text, secret_values, fail_closed=fail_closed)
 
 
 async def redact_secrets_for_streaming_snapshot(text: str, emitted_chars: int) -> tuple[str, int]:

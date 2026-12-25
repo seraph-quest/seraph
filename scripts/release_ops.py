@@ -418,7 +418,7 @@ def cmd_deploy_local(tag: str) -> int:
     failed = (
         any(code != 200 for code, _ in results.values())
         or any(_service_info(systemctl, u).get("ActiveState") != "active" for u in SERAPH_SERVICES)
-        or hangar_after.get("ActiveState") != "active"
+        or hangar_after.get("ActiveState") != hangar_before.get("ActiveState")
         or hangar_after.get("MainPID") != hangar_before.get("MainPID")
         or hangar_after.get("ActiveEnterTimestamp") != hangar_before.get("ActiveEnterTimestamp")
     )

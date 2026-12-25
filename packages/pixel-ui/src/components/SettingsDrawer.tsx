@@ -592,7 +592,7 @@ export function SettingsDrawer({
     >
       <PixelFrame
         variant={FrameVariant.Gold}
-        className="px-drawer-panel"
+        className="px-drawer-panel px-drawer-panel--settings"
         role="dialog"
         aria-modal="true"
         aria-label="Settings"

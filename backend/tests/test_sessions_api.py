@@ -198,6 +198,86 @@ class TestDeleteSession:
         assert res.status_code == 404
 
 
+class TestGetSessionContextState:
+    async def test_returns_typed_context_state_and_graph_without_llm_calls(self, client, async_db, monkeypatch):
+        from src.agent import context_window
+
+        def _fail_llm(*args, **kwargs):
+            raise AssertionError("context-state endpoint must never call LLM inference")
+
+        monkeypatch.setattr(context_window, "completion_with_fallback_sync", _fail_llm)
+
+        sm = SessionManager()
+        await sm.get_or_create("s-ctx", owner_principal_id=_TEST_OPERATOR_ID)
+        await sm.add_message("s-ctx", "user", "Goal: build self-context in backend/src/agent/self_context.py for #1754")
+        await sm.add_message("s-ctx", "assistant", "Decision: we will use lossless span references")
+        await sm.add_message("s-ctx", "user", "Constraint: must not call any LLM during inspection")
+
+        res = await client.get("/api/sessions/s-ctx/context-state")
+        assert res.status_code == 200
+        assert res.headers.get("cache-control") == "no-store"
+
+        payload = res.json()
+        assert payload["session_id"] == "s-ctx"
+        assert payload["token_budget"] > 0
+        assert payload["estimated_tokens"] > 0
+        assert payload["active_turn_count"] == 3
+        assert payload["folded_turn_count"] == 0
+        assert payload["total_turn_count"] == 3
+        assert isinstance(payload["graph"]["nodes"], list)
+        node_kinds = {node["kind"] for node in payload["graph"]["nodes"]}
+        assert {"goal", "decision", "constraint", "artifact_ref"}.issubset(node_kinds)
+        assert payload["folded_spans"] == []
+        assert len(payload["blocks"]) >= 3
+
+    async def test_folds_older_turns_when_token_budget_is_tight(self, client, async_db, monkeypatch):
+        from src.agent import context_window
+
+        def _fail_llm(*args, **kwargs):
+            raise AssertionError("context-state endpoint must never call LLM inference")
+
+        monkeypatch.setattr(context_window, "completion_with_fallback_sync", _fail_llm)
+        monkeypatch.setattr(settings, "context_window_keep_first", 1)
+        monkeypatch.setattr(settings, "context_window_keep_recent", 2)
+
+        sm = SessionManager()
+        await sm.get_or_create("s-fold", owner_principal_id=_TEST_OPERATOR_ID)
+        for idx in range(8):
+            await sm.add_message(
+                "s-fold",
+                "user" if idx % 2 == 0 else "assistant",
+                f"Turn {idx}: " + ("long session payload " * 40),
+            )
+
+        res = await client.get("/api/sessions/s-fold/context-state", params={"token_budget": 128})
+        assert res.status_code == 200
+        payload = res.json()
+        assert payload["token_budget"] == 128
+        assert payload["folded_turn_count"] == 5
+        assert payload["active_turn_count"] == 3
+        assert len(payload["folded_spans"]) == 1
+        assert payload["folded_spans"][0]["turn_count"] == 5
+        assert len(payload["folded_spans"][0]["message_ids"]) == 5
+
+    async def test_not_found_returns_404(self, client):
+        res = await client.get("/api/sessions/nonexistent/context-state")
+        assert res.status_code == 404
+
+    async def test_foreign_session_returns_403(self, client, async_db):
+        sm = SessionManager()
+        await sm.get_or_create("foreign-ctx", owner_principal_id="operator:other")
+        res = await client.get("/api/sessions/foreign-ctx/context-state")
+        assert res.status_code == 403
+        assert res.json()["detail"]["code"] == "session_owner_forbidden"
+
+    async def test_unauthenticated_request_fails_closed(self, client, async_db):
+        sm = SessionManager()
+        await sm.get_or_create("s-auth", owner_principal_id=_TEST_OPERATOR_ID)
+        client.cookies.clear()
+        res = await client.get("/api/sessions/s-auth/context-state")
+        assert res.status_code == 401
+
+
 @pytest.mark.parametrize("owner", [None, "operator:other"])
 async def test_ownerless_and_foreign_session_endpoints_remain_forbidden(client, async_db, owner):
     sm = SessionManager()

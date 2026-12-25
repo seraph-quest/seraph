@@ -4,6 +4,8 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from sqlalchemy.exc import SQLAlchemyError
 from pydantic import BaseModel, Field
 
+from src.agent.context_window import ContextTurnBlock, build_structured_context_window
+from src.agent.self_context import FoldedSpan, SessionContextGraph
 from src.agent.session import (
     SessionOwnerMismatchError,
     SessionNotFoundError,
@@ -58,6 +60,23 @@ async def continue_task(body: ContinueTaskRequest, request: Request, response: R
 
 class SessionUpdate(BaseModel):
     title: str = Field(..., min_length=1)
+
+
+_MAX_CONTEXT_PREVIEW_BLOCKS = 50
+_MAX_BLOCK_PREVIEW_CHARS = 320
+
+
+class SessionContextStateResponse(BaseModel):
+    session_id: str
+    token_budget: int
+    estimated_tokens: int
+    active_turn_count: int
+    folded_turn_count: int
+    total_turn_count: int
+    within_budget: bool
+    graph: SessionContextGraph
+    folded_spans: list[FoldedSpan]
+    blocks: list[ContextTurnBlock]
 
 
 def _require_operator_owner(request: Request) -> tuple[object, str]:
@@ -137,6 +156,65 @@ async def get_session_todos(session_id: str, request: Request):
             detail={"code": "session_owner_forbidden", "session_id": exc.session_id},
         ) from exc
     return await session_manager.get_todos(session_id)
+
+
+@router.get(
+    "/sessions/{session_id}/context-state",
+    response_model=SessionContextStateResponse,
+)
+async def get_session_context_state(
+    session_id: str,
+    request: Request,
+    response: Response,
+    token_budget: int | None = Query(default=None, ge=128, le=2_000_000),
+):
+    """Inspect deterministic Self-Context state (graph, folded spans, structured blocks) for a session."""
+    response.headers["Cache-Control"] = "no-store"
+    _, owner_principal_id = _require_operator_owner(request)
+    try:
+        await session_manager.get_for_ingress(
+            session_id,
+            owner_principal_id=owner_principal_id,
+        )
+    except SessionNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Session not found") from exc
+    except SessionOwnerMismatchError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "session_owner_forbidden", "session_id": exc.session_id},
+        ) from exc
+
+    messages = await session_manager.get_messages(session_id, limit=500, offset=0)
+    structured = build_structured_context_window(
+        messages,
+        token_budget=token_budget,
+        session_id=session_id,
+        use_llm_summary=False,
+    )
+    preview_blocks = [
+        block.model_copy(
+            update={
+                "content": (
+                    block.content[: _MAX_BLOCK_PREVIEW_CHARS - 3].rstrip() + "..."
+                    if len(block.content) > _MAX_BLOCK_PREVIEW_CHARS
+                    else block.content
+                )
+            }
+        )
+        for block in structured.blocks[:_MAX_CONTEXT_PREVIEW_BLOCKS]
+    ]
+    return SessionContextStateResponse(
+        session_id=session_id,
+        token_budget=structured.budget.budget_tokens,
+        estimated_tokens=structured.budget.estimated_tokens,
+        active_turn_count=structured.budget.active_turn_count,
+        folded_turn_count=structured.budget.folded_turn_count,
+        total_turn_count=structured.budget.total_turn_count,
+        within_budget=structured.budget.within_budget,
+        graph=structured.graph,
+        folded_spans=structured.folded_spans,
+        blocks=preview_blocks,
+    )
 
 
 @router.patch("/sessions/{session_id}")

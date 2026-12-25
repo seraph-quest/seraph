@@ -1,6 +1,6 @@
 {
- "version": "2026.12.9",
- "build_id": "SERAPH_PRIME_v2026.12.9",
+ "version": "2026.12.10",
+ "build_id": "SERAPH_PRIME_v2026.12.10",
  "provider": "openrouter",
  "model": "x-ai/grok-4.1-fast",
  "model_label": "grok-4.1-fast",

@@ -1260,17 +1260,36 @@ html.px-console-document #root > :not(.px-shell) {
   font-family: var(--px-font-body);
   box-sizing: border-box;
   overflow: hidden;
+  overflow-x: hidden;
 }
 
 .px-drawer-header {
   display: flex;
   flex-direction: column;
   gap: var(--px-space-2);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.px-drawer-header .px-tabs {
+  flex-wrap: wrap;
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 100%;
+  gap: 4px;
+}
+
+.px-drawer-header .px-tab {
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: var(--px-text-xs);
+  gap: 5px;
 }
 
 .px-drawer-body {
   flex: 1 1 auto;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;

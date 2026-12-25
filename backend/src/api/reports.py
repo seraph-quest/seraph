@@ -19,7 +19,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from src.api.observer import _require_local_artifact_request
+from src.api.observer import _require_artifact_read_request
 from src.db.models import MemoryEpisode
 from src.memory.repository import (
     END_OF_DAY_REPORT_LIST_MAX,
@@ -208,16 +208,16 @@ def _public_summary(report: dict[str, Any] | None, metadata: dict[str, Any]) -> 
 
 @router.get("/reports/end-of-day")
 async def list_end_of_day_reports(request: Request, limit: int = Query(30, ge=1, le=END_OF_DAY_REPORT_LIST_MAX)):
-    # Screen-derived content: same authenticated-operator + localhost guard as
-    # /api/observer/screen-artifacts.
-    _require_local_artifact_request(request)
+    # Screen-derived content: same authenticated-operator read guard as
+    # /api/observer/screen-artifacts (localhost or Tailscale HTTPS owner).
+    await _require_artifact_read_request(request)
     episodes = await memory_repository.list_end_of_day_report_episodes(limit=limit)
     return {"items": [_list_item(episode) for episode in episodes], "limit": limit}
 
 
 @router.get("/reports/end-of-day/{episode_id}")
 async def get_end_of_day_report(request: Request, episode_id: str):
-    _require_local_artifact_request(request)
+    await _require_artifact_read_request(request)
     episode = await memory_repository.get_end_of_day_report_episode(episode_id)
     if episode is None:
         raise HTTPException(status_code=404, detail="End-of-day report not found")

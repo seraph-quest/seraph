@@ -8,9 +8,9 @@ export {
   isNonRetryableVoiceError,
   type SanctumViewProps,
 } from "./views/SanctumView";
-export { QuestLogView, type QuestLogViewProps } from "./views/QuestLogView";
+export { QuestLogView, QuestLogTab, type QuestLogViewProps } from "./views/QuestLogView";
 export { CodexView, type CodexViewProps } from "./views/CodexView";
-export { ArmoryView, SystemSubTab, type ArmoryViewProps } from "./views/ArmoryView";
+export { ArmoryView, SystemSubTab, normalizeMcpServers, type ArmoryViewProps } from "./views/ArmoryView";
 export { FloatingHudView, type FloatingHudViewProps } from "./views/FloatingHudView";
 export {
   SeraphPixelApp,
@@ -173,6 +173,7 @@ export {
   DossierActionCardRiskTier,
   MarkdownBlockKind,
   parseSafeMarkdownBlocks,
+  renderSafeInlineMarkdown,
   type ResearchRoutinesPanelProps,
   type SignalBlueprintTemplate,
   type SignalBlueprintInstance,

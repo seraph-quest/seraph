@@ -583,13 +583,14 @@ class CordisTurn:
     def record_completed_tool(self, *, tool_name: str, arguments: object, observation: str) -> None:
         if len(self._completed_tool_summaries) >= _MAX_COMPLETED_TOOL_SUMMARIES:
             return
+        # Scrub structured arguments before JSON serialization so exact-leaf matching
+        # catches short symbol-only secrets before quoting, while deferring short
+        # truncation until build_approval_resume_message() (#1561, #1569).
+        scrubbed_args = self.sensitive.scrub(arguments)
         try:
-            raw_args = json.dumps(arguments, sort_keys=True, default=str)
+            raw_args = json.dumps(scrubbed_args, sort_keys=True, default=str)
         except Exception:
-            raw_args = str(arguments)
-        # Scrub immediately with currently bound values, but defer short truncation
-        # until build_approval_resume_message() so secrets sealed in a later step
-        # are scrubbed in full before slicing (#1561).
+            raw_args = str(scrubbed_args)
         safe_args = self.sensitive.scrub_text(raw_args)[:_MAX_COMPLETED_TOOL_STORED_CHARS]
         safe_obs = self.sensitive.scrub_text(str(observation or ""))[:_MAX_COMPLETED_TOOL_STORED_CHARS]
         self._completed_tool_summaries.append((str(tool_name), safe_args, safe_obs))

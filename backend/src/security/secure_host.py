@@ -255,10 +255,19 @@ def build_provider_replay_receipt(
     return receipt
 
 
-def _short_token_pattern(secret_value: str) -> str:
+def short_secret_token_pattern(secret_value: str) -> str:
+    """Build a regex branch for a short secret (< min_length) with edge-aware Unicode boundaries.
+
+    If ``secret_value`` contains any alphanumeric character, each edge is guarded
+    independently with Unicode alphanumeric ``[^\\W_]`` only when that edge
+    character is alphanumeric. Symbol-only values require whitespace or string
+    boundaries so ordinary punctuation attached to words is never corrupted.
+    """
     escaped = re.escape(secret_value)
     if any(ch.isalnum() for ch in secret_value):
-        return rf"(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])"
+        left = r"(?<![^\W_])" if secret_value[0].isalnum() else ""
+        right = r"(?![^\W_])" if secret_value[-1].isalnum() else ""
+        return f"{left}{escaped}{right}"
     return rf"(?<!\S){escaped}(?!\S)"
 
 
@@ -293,7 +302,7 @@ def redact_secret_values_from_payload(
     if not long_values and not short_values:
         return value, False
     branches = [re.escape(secret_value) for secret_value in long_values]
-    branches.extend(_short_token_pattern(secret_value) for secret_value in short_values)
+    branches.extend(short_secret_token_pattern(secret_value) for secret_value in short_values)
     pattern = re.compile("|".join(branches))
 
     def _walk(node: Any) -> tuple[Any, bool]:

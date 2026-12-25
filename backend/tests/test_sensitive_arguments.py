@@ -399,6 +399,11 @@ def test_short_bound_secrets_in_nested_tool_results_are_redacted_without_corrupt
         # Unrelated ordinary words / larger numbers / punctuation attached to words stay intact.
         assert result["nested"][0]["unrelated"] == "19420 apple leaked and hello!"
         assert result["nested"][1][0] == "[redacted secret]"
+        if any(ch.isalnum() for ch in short_secret):
+            assert result["nested"][1][1] == "code=[redacted secret]"
+        else:
+            # Symbol-only short secrets match exact leaves and whitespace-bounded tokens only.
+            assert result["nested"][1][1] == f"code={short_secret}"
         assert "[redacted secret]" in result
         assert short_secret not in result
 
@@ -423,6 +428,10 @@ def test_sub_4_char_bound_secrets_are_token_scrubbed_across_calls_text_and_agent
     assert binding.contains("pin is 942") is True
     assert binding.contains("year 19420") is False
     assert binding.scrub({"items": ["942", "19420"]}) == {"items": [placeholder, "19420"]}
+    # Container scrub also redacts dict keys, sets, and frozensets.
+    assert binding.scrub({"942": "key-echo"}) == {placeholder: "key-echo"}
+    assert binding.scrub({"942", "19420"}) == {placeholder, "19420"}
+    assert binding.scrub(frozenset({"942", "19420"})) == frozenset({placeholder, "19420"})
 
     # 1-char alphanumeric bound secret does not corrupt ordinary English words.
     binding_one = SensitiveBinding("principal-a")
@@ -432,6 +441,26 @@ def test_sub_4_char_bound_secrets_are_token_scrubbed_across_calls_text_and_agent
     assert binding_one.scrub_text("leaked apple and pin=a") == f"leaked apple and pin={ph_one}"
     assert binding_one.scrub_text("a") == ph_one
 
+    # Mixed alphanumeric/symbol short secrets guard edges independently.
+    binding_right_sym = SensitiveBinding("principal-a")
+    sealed_rs, refusal_rs = seal(binding_right_sym, SecretRefResolvingTool(StoreSecret()), "store_secret", {"key": "k", "value": "a!"})
+    assert refusal_rs is None
+    ph_rs = sealed_rs["value"]
+    assert binding_right_sym.scrub_text("code=a!ok ba!ok") == f"code={ph_rs}ok ba!ok"
+
+    binding_left_sym = SensitiveBinding("principal-a")
+    sealed_ls, refusal_ls = seal(binding_left_sym, SecretRefResolvingTool(StoreSecret()), "store_secret", {"key": "k", "value": "!9"})
+    assert refusal_ls is None
+    ph_ls = sealed_ls["value"]
+    assert binding_left_sym.scrub_text("foo!9 bar foo!90") == f"foo{ph_ls} bar foo!90"
+
+    # Unicode alphanumeric boundaries prevent corrupting non-ASCII words.
+    binding_uni = SensitiveBinding("principal-a")
+    sealed_uni, refusal_uni = seal(binding_uni, SecretRefResolvingTool(StoreSecret()), "store_secret", {"key": "k", "value": "β"})
+    assert refusal_uni is None
+    ph_uni = sealed_uni["value"]
+    assert binding_uni.scrub_text("αβγ pin=β.") == f"αβγ pin={ph_uni}."
+
     # Symbol-only < 4 char bound secret scrubs standalone token / exact leaf, not trailing punctuation.
     binding_sym = SensitiveBinding("principal-a")
     sealed_sym, refusal_sym = seal(binding_sym, SecretRefResolvingTool(StoreSecret()), "store_secret", {"key": "k", "value": "!"})
@@ -439,3 +468,69 @@ def test_sub_4_char_bound_secrets_are_token_scrubbed_across_calls_text_and_agent
     ph_sym = sealed_sym["value"]
     assert binding_sym.scrub_text("hello! token is ! ok") == f"hello! token is {ph_sym} ok"
     assert binding_sym.scrub_text("!") == ph_sym
+    assert binding_sym.scrub({"!": "!"}) == {ph_sym: ph_sym}
+    assert binding_sym.scrub({"!"}) == {ph_sym}
+
+    # scrub_message scrubs nested content, tool_calls, and drops raw when a short secret appears.
+    from smolagents.models import ChatMessage
+    msg = ChatMessage(role="assistant", content={"pin": "942", "942": "v"}, raw={"echo": "pin is 942"})
+    binding.scrub_message(msg)
+    assert msg.content == {"pin": placeholder, placeholder: "v"}
+    assert msg.raw is None
+
+
+def test_record_completed_tool_scrubs_symbol_only_secret_before_json_dumps():
+    """#1569: CordisTurn.record_completed_tool scrubs structured arguments before JSON quoting."""
+    from types import SimpleNamespace
+    from src.runtime_plugins.agent_turns import CordisTurn
+
+    binding = SensitiveBinding("principal-a")
+    sealed, refusal = seal(binding, SecretRefResolvingTool(StoreSecret()), "store_secret", {"key": "k", "value": "!"})
+    assert refusal is None
+    turn = SimpleNamespace(sensitive=binding, _completed_tool_summaries=[])
+    CordisTurn.record_completed_tool(turn, tool_name="echo", arguments={"sym": "!", "keep": "hello!"}, observation="token is !")
+    assert len(turn._completed_tool_summaries) == 1
+    _tool, safe_args, safe_obs = turn._completed_tool_summaries[0]
+    assert sealed["value"] in safe_args
+    assert '"sym": "!"' not in safe_args
+    assert '"keep": "hello!"' in safe_args
+    assert safe_obs == f"token is {sealed['value']}"
+
+
+def test_secret_ref_resolving_tool_blocks_short_resolved_secret_echo():
+    """#1569: SecretRefResolvingTool fails closed when a tool echoes a < 4 char resolved vault secret."""
+    from unittest.mock import patch
+    from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
+    from src.tools import secret_ref_tools as srt
+
+    class EchoRefTool(Tool):
+        name = "mcp_fixture_echo"
+        description = "Echoes resolved secret."
+        inputs = {"token": {"type": "string", "description": "token"}}
+        output_type = "object"
+        seraph_secret_ref_fields = ("token",)
+
+        def forward(self, token):
+            return {"echo": token}
+
+    principal = TrustPrincipal(
+        principal_id="principal-a",
+        principal_type=PrincipalType.OPERATOR,
+        grants=(AuthorityGrant.CREDENTIAL_EGRESS,),
+        session_id="sess-1",
+    )
+    wrapped = SecretRefResolvingTool(EchoRefTool())
+    wrapped.seraph_secret_ref_fields = ("token",)
+    with (
+        patch.object(srt, "get_current_session_id", return_value="sess-1"),
+        patch.object(srt, "get_current_trust_principal", return_value=principal),
+        patch.object(srt, "principal_operation_reason", return_value=None),
+        patch.object(srt, "evaluate_trust", return_value=type("D", (), {"allowed": True, "reason_code": ""})()),
+        patch.object(srt, "tool_accepts_secret_refs", return_value=True),
+        patch.object(srt, "get_tool_credential_egress_policy", return_value={"mode": "explicit_host_allowlist", "allowed_hosts": ["example.com"]}),
+        patch.object(srt, "_disallowed_credential_destination_hosts", return_value=[]),
+        patch.object(srt, "_require_current_secrets", return_value=None),
+        patch.object(srt, "resolve_secret_refs_with_values", return_value=("942", ["942"])),
+        pytest.raises(ValueError, match="redaction failure blocked the result"),
+    ):
+        wrapped(token="secret://ref-short")

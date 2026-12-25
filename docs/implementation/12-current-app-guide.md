@@ -990,10 +990,10 @@ key is unavailable. The smolagents console is off on Cordis turns. Limits: the m
 provider sees the operator's message on the step that makes the call; a live (not stored)
 delegation step frame shows the task text; the ingress `content_digest` is an unkeyed hash
 of the message; scrubbing matches exact substrings for bound secrets of 4 or more characters
-and exact leaf or token-bounded matches (non-alphanumeric boundaries for alphanumeric values,
-whitespace boundaries for symbol-only values) for bound secrets shorter than 4 characters
-across ingress, reply, episode, model memory, and structured tool results without corrupting
-ordinary English words; per-argument classification cannot stop the model from copying an
+and exact leaf or token-bounded matches (edge-aware Unicode alphanumeric boundaries for
+values containing alphanumeric characters, exact-leaf or whitespace boundaries for
+symbol-only values) for bound secrets shorter than 4 characters across ingress, reply,
+episode, model memory, and structured tool results without corrupting ordinary words; per-argument classification cannot stop the model from copying an
 operator-typed secret into a non-sensitive argument of any tool when the value was never
 sealed; a long session's pre-compaction memory flush and history read the message before the
 turn starts.

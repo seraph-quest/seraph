@@ -179,17 +179,12 @@ def _derive_key() -> bytes:
                 info=b"seraph.sensitive-argument.v1").derive(vault_key_material())
 
 
-def _short_scrub_branch(value: str) -> str:
-    escaped = re.escape(value)
-    if any(ch.isalnum() for ch in value):
-        return rf"(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])"
-    return rf"(?<!\S){escaped}(?!\S)"
-
-
 def _compile_scrub_pattern(
     pairs: list[tuple[str, str]],
 ) -> tuple[re.Pattern[str] | None, dict[str, str], dict[str, str]]:
     """Compile a single-pass scrubber for exact (>= MIN_ECHO_LENGTH) and short (< MIN_ECHO_LENGTH) secrets."""
+    from src.security.secure_host import short_secret_token_pattern
+
     ordered = sorted(
         ((value, placeholder) for value, placeholder in pairs if value),
         key=lambda item: (-len(item[0]), item[0]),
@@ -206,11 +201,31 @@ def _compile_scrub_pattern(
             long_branches.append(re.escape(value))
         else:
             short_exact[value] = placeholder
-            short_branches.append(_short_scrub_branch(value))
+            short_branches.append(short_secret_token_pattern(value))
     branches = long_branches + short_branches
     if not branches:
         return None, {}, {}
     return re.compile("|".join(branches)), lookup, short_exact
+
+
+def _scrub_container(value: Any, scrub_leaf) -> Any:
+    """Recursively scrub string leaves across containers, including dict keys, sets, and frozensets."""
+    if isinstance(value, str):
+        return scrub_leaf(value)
+    if isinstance(value, dict):
+        return {
+            _scrub_container(key, scrub_leaf): _scrub_container(item, scrub_leaf)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_scrub_container(item, scrub_leaf) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_scrub_container(item, scrub_leaf) for item in value)
+    if isinstance(value, set):
+        return {_scrub_container(item, scrub_leaf) for item in value}
+    if isinstance(value, frozenset):
+        return frozenset(_scrub_container(item, scrub_leaf) for item in value)
+    return value
 
 
 def _scrub_with_compiled(
@@ -449,7 +464,7 @@ class SensitiveBinding:
         pattern, lookup, short_exact = _compile_scrub_pattern(self.values(include_short=True))
         if pattern is None:
             return value
-        return _map_leaves(value, lambda leaf, _path: _scrub_with_compiled(leaf, pattern, lookup, short_exact))
+        return _scrub_container(value, lambda leaf: _scrub_with_compiled(leaf, pattern, lookup, short_exact))
 
     def contains(self, text: object) -> bool:
         rendered = text if isinstance(text, str) else str(text)

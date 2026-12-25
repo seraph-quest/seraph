@@ -187,6 +187,7 @@ export function SettingsDrawer({
     reasons: string[];
   } | null>(null);
   const loadSeqRef = useRef(0);
+  const drawerBodyRef = useRef<HTMLDivElement | null>(null);
 
   const loadTab = useCallback(
     async (tab: SettingsSection) => {
@@ -437,6 +438,13 @@ export function SettingsDrawer({
 
   useEffect(() => {
     if (!open) return;
+    if (drawerBodyRef.current) {
+      drawerBodyRef.current.scrollTop = 0;
+    }
+  }, [open, activeTab]);
+
+  useEffect(() => {
+    if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
@@ -619,7 +627,7 @@ export function SettingsDrawer({
           />
         </div>
 
-        <div className="px-drawer-body">
+        <div className="px-drawer-body" ref={drawerBodyRef}>
           {statusMessage ? <div className="px-muted">{statusMessage}</div> : null}
           {error ? (
             <PixelFrame variant={FrameVariant.Alert} className="px-editor-card">

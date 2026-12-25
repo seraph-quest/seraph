@@ -111,7 +111,7 @@ describe("ExtensionsTab", () => {
       expect(collidingMcpCard).not.toHaveAttribute("data-focused", "true");
       await waitFor(() => {
         expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
-        expect(scrollIntoViewMock).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
+        expect(scrollIntoViewMock).toHaveBeenCalledWith({ behavior: "auto", block: "center" });
       });
 
       // Clicking Refresh must not yank scroll position back to the already-scrolled focusTarget.
@@ -132,7 +132,7 @@ describe("ExtensionsTab", () => {
       expect(catalogSkillCard).not.toHaveAttribute("data-focused", "true");
       await waitFor(() => {
         expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
-        expect(scrollIntoViewMock).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
+        expect(scrollIntoViewMock).toHaveBeenCalledWith({ behavior: "auto", block: "center" });
       });
     } finally {
       if (originalScrollIntoView === undefined) {

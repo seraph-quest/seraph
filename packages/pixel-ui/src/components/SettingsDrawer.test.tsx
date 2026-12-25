@@ -257,4 +257,45 @@ describe("SettingsDrawer unified parity sections", () => {
     expect(onOpenProtectedReview).toHaveBeenCalledTimes(1);
     expect(onOpenProtectedReview.mock.calls[0]?.[0]?.id).toBe("ap-1");
   });
+
+  it("resets .px-drawer-body scrollTop to 0 when switching settings tabs", async () => {
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/runtime/status") {
+        return jsonResp({ effective_runtime: { inference_ready: true, model_label: "test-model" } });
+      }
+      if (path === "/api/settings/model-fabric") {
+        return jsonResp({
+          configuration_status: "ready",
+          egress_revision: 1,
+          own_server: { status: "not_configured", base_url: "" },
+          near_tee: { configured: false, key_present: false, slots: {} },
+        });
+      }
+      return jsonResp({ mode: "balanced" });
+    });
+
+    function Harness() {
+      const [section, setSection] = useState<SettingsSection>(SettingsSection.General);
+      return (
+        <SettingsDrawer
+          bridge={makeBridge({ apiFetch })}
+          open={true}
+          section={section}
+          onSectionChange={(next) => setSection(next)}
+          onClose={vi.fn()}
+        />
+      );
+    }
+
+    const { container } = render(<Harness />);
+    const drawerBody = container.querySelector(".px-drawer-body") as HTMLDivElement;
+    expect(drawerBody).toBeTruthy();
+
+    drawerBody.scrollTop = 240;
+    expect(drawerBody.scrollTop).toBe(240);
+
+    fireEvent.click(screen.getByRole("tab", { name: "Model" }));
+    await waitFor(() => expect(screen.getByTestId("settings-model-tab")).toBeTruthy());
+    expect(drawerBody.scrollTop).toBe(0);
+  });
 });

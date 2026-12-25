@@ -8,8 +8,10 @@ name: Dependency audit
 # instead of an unrelated pull request.
 #
 # Accepted advisories go in IGNORED_VULNS below as space-separated IDs, with a
-# comment above it giving each one's reason and tracking issue. The list is
-# empty: every advisory known when #1073 landed is fixed by a bump.
+# comment above it giving each one's reason and tracking issue.
+# - CVE-2026-137940 (pillow 13.0.0): unpatched upstream ImageMath INT32_MIN / -1
+#   TIFF DoS (no upstream fix version yet); Seraph does not use PIL.ImageMath.
+#   Remove when upstream Pillow releases a patched version (#1770).
 
 on:
   push:
@@ -43,7 +45,9 @@ jobs:
     timeout-minutes: 20
     env:
       PIP_AUDIT_VERSION: "2.10.1"
-      IGNORED_VULNS: ""
+      # CVE-2026-137940: pillow 13.0.0 unpatched upstream ImageMath INT32_MIN / -1 TIFF DoS;
+      # Seraph does not use PIL.ImageMath. Remove once upstream releases a fix (#1770).
+      IGNORED_VULNS: "CVE-2026-137940"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

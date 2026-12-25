@@ -277,6 +277,32 @@ class TestGetSessionContextState:
         res = await client.get("/api/sessions/s-auth/context-state")
         assert res.status_code == 401
 
+    async def test_redacts_secrets_in_context_state_projections(self, client, async_db, monkeypatch):
+        from src.api import sessions as sessions_api
+
+        secret_value = "sk-live-secret-token-999888"
+
+        async def _fake_redact(_db, text: str, *, fail_closed: bool = True, **_kwargs) -> str:
+            assert fail_closed is True
+            return text.replace(secret_value, "[redacted secret]")
+
+        monkeypatch.setattr(sessions_api, "redact_secrets_in_text_readonly", _fake_redact)
+        monkeypatch.setattr(settings, "context_window_keep_first", 1)
+        monkeypatch.setattr(settings, "context_window_keep_recent", 1)
+
+        sm = SessionManager()
+        await sm.get_or_create("s-secret", owner_principal_id=_TEST_OPERATOR_ID)
+        await sm.add_message("s-secret", "user", f"Goal: rotate {secret_value} safely")
+        for idx in range(5):
+            await sm.add_message("s-secret", "assistant", f"Turn {idx} mentions {secret_value} " + ("pad " * 40))
+        await sm.add_message("s-secret", "user", f"Confirm {secret_value} rotated")
+
+        res = await client.get("/api/sessions/s-secret/context-state", params={"token_budget": 128})
+        assert res.status_code == 200
+        raw_body = res.text
+        assert secret_value not in raw_body
+        assert "[redacted secret]" in raw_body
+
 
 @pytest.mark.parametrize("owner", [None, "operator:other"])
 async def test_ownerless_and_foreign_session_endpoints_remain_forbidden(client, async_db, owner):
@@ -285,6 +311,7 @@ async def test_ownerless_and_foreign_session_endpoints_remain_forbidden(client, 
     for method, path, body in (
         ("GET", "/api/sessions/protected/messages", None),
         ("GET", "/api/sessions/protected/todos", None),
+        ("GET", "/api/sessions/protected/context-state", None),
         ("PATCH", "/api/sessions/protected", {"title": "Forbidden edit"}),
         ("DELETE", "/api/sessions/protected", None),
     ):

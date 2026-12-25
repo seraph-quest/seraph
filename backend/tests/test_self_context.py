@@ -124,9 +124,9 @@ class TestLosslessFoldUnfold:
         assert recovered_with_spans == original_snapshot[2:11]
 
     def test_unfold_fails_closed_on_unknown_or_tampered_span_id(self):
-        messages = [_msg("user", f"turn {i}", msg_id=f"m{i}") for i in range(10)]
+        messages = [_msg("user", f"turn {i} " + ("word " * 50), msg_id=f"m{i}") for i in range(10)]
         state = build_session_context_state(
-            [_msg("user", f"turn {i} " + ("word " * 50), msg_id=f"m{i}") for i in range(10)],
+            messages,
             token_budget=100,
             keep_first=1,
             keep_recent=2,
@@ -140,10 +140,56 @@ class TestLosslessFoldUnfold:
             unfold_span(messages[:3], span_id)
 
         # Tampered message ID triggers digest mismatch
-        tampered = [dict(m) for m in messages]
-        tampered[2]["id"] = "tampered-id"
+        tampered_id = [dict(m) for m in messages]
+        tampered_id[2]["id"] = "tampered-id"
         with pytest.raises(KeyError):
-            unfold_span(tampered, span_id)
+            unfold_span(tampered_id, span_id)
+
+        # Tampered message content triggers digest mismatch
+        tampered_content = [dict(m) for m in messages]
+        tampered_content[2]["content"] = "mutated content"
+        with pytest.raises(KeyError):
+            unfold_span(tampered_content, span_id)
+
+        # Tampered message role triggers digest mismatch
+        tampered_role = [dict(m) for m in messages]
+        tampered_role[2]["role"] = "assistant"
+        with pytest.raises(KeyError):
+            unfold_span(tampered_role, span_id)
+
+    def test_unfold_returns_deep_copy_protecting_source_messages(self):
+        messages = [
+            _msg("user", f"turn {i} " + ("word " * 50), msg_id=f"m{i}", tool_calls=[{"name": "ls"}])
+            for i in range(8)
+        ]
+        state = build_session_context_state(messages, token_budget=100, keep_first=1, keep_recent=2)
+        recovered = unfold_span(messages, state.folded_spans[0].span_id)
+        recovered[0]["content"] = "caller mutation"
+        recovered[0]["tool_calls"][0]["name"] = "mutated"
+        assert messages[1]["content"] != "caller mutation"
+        assert messages[1]["tool_calls"][0]["name"] == "ls"
+
+    def test_graph_prioritizes_semantic_nodes_and_excludes_internal_roles(self):
+        messages = [
+            _msg("step", "Goal: internal step noise should be ignored", msg_id="s0"),
+            _msg("error", "Constraint: internal error noise should be ignored", msg_id="e0"),
+            _msg("system", "Decision: system prompt noise should be ignored", msg_id="sys0"),
+            *[
+                _msg("user", f"Check file backend/src/mod_{i}.py", msg_id=f"art-{i}")
+                for i in range(45)
+            ],
+            _msg("user", "Goal: preserve semantic goal over artifact flood", msg_id="g1"),
+            _msg("assistant", "Decision: keep newest artifact refs when capped", msg_id="d1"),
+        ]
+        graph = extract_context_graph(messages)
+        assert len(graph.nodes) == 40
+        summaries = [n.summary for n in graph.nodes]
+        assert "preserve semantic goal over artifact flood" in summaries
+        assert "keep newest artifact refs when capped" in summaries
+        assert not any("internal step noise" in s or "internal error noise" in s or "system prompt noise" in s for s in summaries)
+        # Newest artifact refs retained, oldest evicted
+        assert "backend/src/mod_44.py" in summaries
+        assert "backend/src/mod_0.py" not in summaries
 
 
 class TestStructuredContextWindow:
@@ -204,3 +250,28 @@ class TestStructuredContextWindow:
         assert structured.budget.folded_turn_count == 9
         assert structured.budget.active_turn_count == 3
         assert unfold_span(messages, folded_blocks[0].span_id) == messages[1:10]
+
+    def test_classifies_step_error_system_roles_distinctly_from_user(self):
+        messages = [
+            _msg("step", "Running step 1", msg_id="m0"),
+            _msg("error", "Tool timeout", msg_id="m1"),
+            _msg("system", "System notice", msg_id="m2"),
+        ]
+        structured = build_structured_context_window(messages, token_budget=5000, use_llm_summary=False)
+        kinds = [b.kind for b in structured.blocks]
+        assert kinds == [ContextBlockKind.STEP, ContextBlockKind.ERROR, ContextBlockKind.SYSTEM]
+        assert ContextBlockKind.USER not in kinds
+
+    def test_tight_budget_skips_graph_injection_when_no_headroom(self):
+        messages = [
+            _msg("user", f"Goal: goal number {i} " + ("payload " * 30), msg_id=f"m{i}")
+            for i in range(12)
+        ]
+        structured = build_structured_context_window(
+            messages,
+            token_budget=80,
+            keep_first=1,
+            keep_recent=2,
+            use_llm_summary=False,
+        )
+        assert not any(b.kind == ContextBlockKind.CONTEXT_GRAPH for b in structured.blocks)

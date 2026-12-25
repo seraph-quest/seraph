@@ -34,6 +34,9 @@ class ContextBlockKind(StrEnum):
     ASSISTANT = "assistant"
     TOOL_CALL = "tool_call"
     TOOL_RESULT = "tool_result"
+    STEP = "step"
+    ERROR = "error"
+    SYSTEM = "system"
     FOLDED_SUMMARY = "folded_summary"
     CONTEXT_GRAPH = "context_graph"
 
@@ -205,7 +208,31 @@ def _classify_block_kind(msg: dict[str, Any]) -> ContextBlockKind:
         return ContextBlockKind.TOOL_RESULT
     if role == "assistant":
         return ContextBlockKind.ASSISTANT
+    if role == "step":
+        return ContextBlockKind.STEP
+    if role == "error":
+        return ContextBlockKind.ERROR
+    if role == "system":
+        return ContextBlockKind.SYSTEM
     return ContextBlockKind.USER
+
+
+def _bound_graph_summary(graph_summary: str, max_tokens: int) -> str:
+    """Trim graph summary line-by-line to fit within `max_tokens`, or return empty."""
+    if not graph_summary or max_tokens <= 0:
+        return ""
+    lines = graph_summary.splitlines()
+    if len(lines) < 2:
+        return ""
+    kept = [lines[0]]
+    for line in lines[1:]:
+        candidate = "\n".join([*kept, line])
+        if _count_tokens(candidate) > max_tokens:
+            break
+        kept.append(line)
+    if len(kept) < 2:
+        return ""
+    return "\n".join(kept)
 
 
 def _turn_block_from_message(msg: dict[str, Any], turn_index: int) -> ContextTurnBlock:
@@ -316,18 +343,8 @@ def build_structured_context_window(
 
     for idx, msg in enumerate(first_slice):
         blocks.append(_turn_block_from_message(msg, idx))
-    if first_slice:
-        parts.append(_format_messages(first_slice))
-
-    if graph_summary:
-        blocks.append(
-            ContextTurnBlock(
-                kind=ContextBlockKind.CONTEXT_GRAPH,
-                content=graph_summary,
-                token_count=_count_tokens(graph_summary),
-            )
-        )
-        parts.append(graph_summary)
+    first_rendered = _format_messages(first_slice) if first_slice else ""
+    recent_rendered = _format_messages(recent_slice) if recent_slice else ""
 
     if use_llm_summary:
         range_key = f"{span.start_turn_index}-{span.end_turn_index}"
@@ -336,6 +353,24 @@ def build_structured_context_window(
     else:
         summary_text = span.summary
         folded_rendered = f"[Folded span {span.span_id} ({span.turn_count} turns): {summary_text}]"
+
+    base_parts = [p for p in (first_rendered, folded_rendered, recent_rendered) if p]
+    base_tokens = _count_tokens("\n".join(base_parts))
+    max_graph_tokens = min(max(0, effective_budget - base_tokens), max(0, effective_budget // 4))
+    bounded_graph_summary = _bound_graph_summary(graph_summary, max_graph_tokens)
+
+    if first_rendered:
+        parts.append(first_rendered)
+
+    if bounded_graph_summary:
+        blocks.append(
+            ContextTurnBlock(
+                kind=ContextBlockKind.CONTEXT_GRAPH,
+                content=bounded_graph_summary,
+                token_count=_count_tokens(bounded_graph_summary),
+            )
+        )
+        parts.append(bounded_graph_summary)
 
     blocks.append(
         ContextTurnBlock(
@@ -350,8 +385,8 @@ def build_structured_context_window(
 
     for offset, msg in enumerate(recent_slice):
         blocks.append(_turn_block_from_message(msg, span.end_turn_index + offset))
-    if recent_slice:
-        parts.append(_format_messages(recent_slice))
+    if recent_rendered:
+        parts.append(recent_rendered)
 
     rendered_text = "\n".join(parts)
     estimated_tokens = _count_tokens(rendered_text)

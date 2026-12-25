@@ -886,7 +886,7 @@ export function CodexView({ bridge }: CodexViewProps) {
       </div>
 
       <div className="px-sidebar-stack">
-        {isDesktopReady ? <ContextInspectorPanel bridge={bridge} /> : null}
+        {isDesktopReady ? <ContextInspectorPanel bridge={bridge} mobileLocked={!isDesktopReady} /> : null}
 
         {isDesktopReady ? (
           <PixelFrame variant={FrameVariant.Gold} className="px-card" data-testid="memory-dreaming-card">

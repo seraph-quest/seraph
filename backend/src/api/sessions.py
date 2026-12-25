@@ -1,3 +1,4 @@
+import asyncio
 import logging
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
@@ -13,6 +14,7 @@ from src.agent.session import (
 )
 from src.conversation.task_context import ContinueTaskRequest
 from src.db.engine import get_session
+from src.vault.redaction import redact_secrets_in_text_readonly
 from src.work_board.repository import BoardError
 from src.auth.service import AuthFailure
 
@@ -158,6 +160,9 @@ async def get_session_todos(session_id: str, request: Request):
     return await session_manager.get_todos(session_id)
 
 
+_CONTEXT_STATE_ALLOWED_ROLES = frozenset({"user", "assistant", "tool", "tool_call", "tool_result"})
+
+
 @router.get(
     "/sessions/{session_id}/context-state",
     response_model=SessionContextStateResponse,
@@ -184,25 +189,56 @@ async def get_session_context_state(
             detail={"code": "session_owner_forbidden", "session_id": exc.session_id},
         ) from exc
 
-    messages = await session_manager.get_messages(session_id, limit=500, offset=0)
-    structured = build_structured_context_window(
-        messages,
+    raw_messages = await session_manager.get_messages(
+        session_id,
+        limit=200,
+        offset=0,
+        newest_first=True,
+    )
+    filtered_messages = [
+        msg
+        for msg in raw_messages
+        if str(msg.get("role") or "").lower() in _CONTEXT_STATE_ALLOWED_ROLES
+        and (msg.get("owner_principal_id") is None or msg.get("owner_principal_id") == owner_principal_id)
+    ]
+    structured = await asyncio.to_thread(
+        build_structured_context_window,
+        filtered_messages,
         token_budget=token_budget,
         session_id=session_id,
         use_llm_summary=False,
     )
-    preview_blocks = [
-        block.model_copy(
-            update={
-                "content": (
-                    block.content[: _MAX_BLOCK_PREVIEW_CHARS - 3].rstrip() + "..."
-                    if len(block.content) > _MAX_BLOCK_PREVIEW_CHARS
-                    else block.content
-                )
-            }
-        )
-        for block in structured.blocks[:_MAX_CONTEXT_PREVIEW_BLOCKS]
-    ]
+
+    async with get_session() as db:
+        redacted_nodes = [
+            node.model_copy(
+                update={
+                    "summary": await redact_secrets_in_text_readonly(
+                        db, node.summary, fail_closed=True
+                    )
+                }
+            )
+            for node in structured.graph.nodes
+        ]
+        redacted_spans = [
+            span.model_copy(
+                update={
+                    "summary": await redact_secrets_in_text_readonly(
+                        db, span.summary, fail_closed=True
+                    )
+                }
+            )
+            for span in structured.folded_spans
+        ]
+        preview_blocks: list[ContextTurnBlock] = []
+        for block in structured.blocks[:_MAX_CONTEXT_PREVIEW_BLOCKS]:
+            redacted_content = await redact_secrets_in_text_readonly(
+                db, block.content, fail_closed=True
+            )
+            if len(redacted_content) > _MAX_BLOCK_PREVIEW_CHARS:
+                redacted_content = redacted_content[: _MAX_BLOCK_PREVIEW_CHARS - 3].rstrip() + "..."
+            preview_blocks.append(block.model_copy(update={"content": redacted_content}))
+
     return SessionContextStateResponse(
         session_id=session_id,
         token_budget=structured.budget.budget_tokens,
@@ -211,8 +247,8 @@ async def get_session_context_state(
         folded_turn_count=structured.budget.folded_turn_count,
         total_turn_count=structured.budget.total_turn_count,
         within_budget=structured.budget.within_budget,
-        graph=structured.graph,
-        folded_spans=structured.folded_spans,
+        graph=SessionContextGraph(nodes=redacted_nodes),
+        folded_spans=redacted_spans,
         blocks=preview_blocks,
     )
 

@@ -15,9 +15,10 @@ import {
 function makeBridge(opts: {
   sessionId?: string | null;
   status?: number;
-  payload?: SessionContextStatePayload;
+  payload?: SessionContextStatePayload | Record<string, unknown>;
+  onFetch?: (path: string, init?: RequestInit) => Promise<Response>;
 } = {}) {
-  const calls: Array<{ path: string; method: string }> = [];
+  const calls: Array<{ path: string; method: string; signal?: AbortSignal | null }> = [];
   const defaultPayload: SessionContextStatePayload = {
     session_id: opts.sessionId ?? "sess-42",
     token_budget: 16000,
@@ -72,7 +73,10 @@ function makeBridge(opts: {
   };
 
   const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
-    calls.push({ path, method: init?.method ?? "GET" });
+    calls.push({ path, method: init?.method ?? "GET", signal: init?.signal });
+    if (opts.onFetch) {
+      return opts.onFetch(path, init);
+    }
     const status = opts.status ?? 200;
     if (status >= 400) {
       return new Response(JSON.stringify({ detail: "error" }), { status });
@@ -114,9 +118,17 @@ function makeBridge(opts: {
 }
 
 describe("ContextInspectorPanel", () => {
-  it("renders token budget, graph nodes, and lossless folded spans read-only", async () => {
+  it("fails closed by default when mobileLocked is omitted and makes zero fetches", () => {
     const { bridge, calls } = makeBridge({ sessionId: "sess-42" });
     render(<ContextInspectorPanel bridge={bridge} />);
+
+    expect(screen.getByTestId("context-inspector-mobile-locked")).toBeInTheDocument();
+    expect(calls).toHaveLength(0);
+  });
+
+  it("renders token budget, graph nodes, and lossless folded spans read-only when desktop unlocked", async () => {
+    const { bridge, calls } = makeBridge({ sessionId: "sess-42" });
+    render(<ContextInspectorPanel bridge={bridge} mobileLocked={false} />);
 
     const budget = await screen.findByTestId("context-inspector-budget");
     expect(within(budget).getByText(/4,200 \/ 16,000 tokens \(26%\)/)).toBeInTheDocument();
@@ -130,29 +142,65 @@ describe("ContextInspectorPanel", () => {
     expect(within(spans).getByText(/Turns 2\.\.10 \(9 turns\)/)).toBeInTheDocument();
     expect(within(spans).getByText(/9500 -> 180 tokens · 9 msgs/)).toBeInTheDocument();
 
-    expect(calls).toEqual([{ path: "/api/sessions/sess-42/context-state", method: "GET" }]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].path).toBe("/api/sessions/sess-42/context-state");
+    expect(calls[0].method).toBe("GET");
+    expect(calls[0].signal).toBeInstanceOf(AbortSignal);
 
     // Refresh issues another read-only GET
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => {
       expect(calls).toHaveLength(2);
-      expect(calls[1]).toEqual({ path: "/api/sessions/sess-42/context-state", method: "GET" });
+      expect(calls[1].path).toBe("/api/sessions/sess-42/context-state");
+      expect(calls[1].method).toBe("GET");
     });
+  });
+
+  it("aborts in-flight fetch cleanly on unmount", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    const { bridge } = makeBridge({
+      sessionId: "sess-42",
+      onFetch: (_path, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          capturedSignal = init?.signal ?? undefined;
+          capturedSignal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        }),
+    });
+
+    const { unmount } = render(<ContextInspectorPanel bridge={bridge} mobileLocked={false} />);
+    await waitFor(() => {
+      expect(capturedSignal).toBeDefined();
+    });
+    expect(capturedSignal?.aborted).toBe(false);
+
+    unmount();
+    expect(capturedSignal?.aborted).toBe(true);
   });
 
   it("shows empty state and makes zero requests when no active session is selected", () => {
     const { bridge, calls } = makeBridge({ sessionId: null });
-    render(<ContextInspectorPanel bridge={bridge} />);
+    render(<ContextInspectorPanel bridge={bridge} mobileLocked={false} />);
 
     expect(screen.getByTestId("context-inspector-no-session")).toBeInTheDocument();
     expect(calls).toHaveLength(0);
   });
 
-  it("surfaces authorization error cleanly on 403", async () => {
-    const { bridge } = makeBridge({ sessionId: "sess-foreign", status: 403 });
-    render(<ContextInspectorPanel bridge={bridge} />);
+  it("surfaces authorization error cleanly on 403 and handles malformed JSON without crashing", async () => {
+    const { bridge: bridge403 } = makeBridge({ sessionId: "sess-foreign", status: 403 });
+    const { unmount } = render(<ContextInspectorPanel bridge={bridge403} mobileLocked={false} />);
 
     const alert = await screen.findByTestId("context-inspector-error");
     expect(alert).toHaveTextContent(/Operator authorization is required/);
+    unmount();
+
+    const { bridge: bridgeBad } = makeBridge({
+      sessionId: "sess-bad",
+      payload: { unexpected: true },
+    });
+    render(<ContextInspectorPanel bridge={bridgeBad} mobileLocked={false} />);
+    const badAlert = await screen.findByTestId("context-inspector-error");
+    expect(badAlert).toHaveTextContent(/malformed/i);
   });
 });

@@ -16,6 +16,9 @@ export enum ContextBlockKind {
   Assistant = "assistant",
   ToolCall = "tool_call",
   ToolResult = "tool_result",
+  Step = "step",
+  Error = "error",
+  System = "system",
   FoldedSummary = "folded_summary",
   ContextGraph = "context_graph",
 }
@@ -71,6 +74,68 @@ export interface SessionContextStatePayload {
 export interface ContextInspectorPanelProps {
   bridge: SeraphHostBridge;
   sessionId?: string | null;
+  mobileLocked?: boolean;
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError")
+    || (typeof err === "object" && err !== null && (err as { name?: unknown }).name === "AbortError")
+  );
+}
+
+function normalizeContextStatePayload(raw: unknown): SessionContextStatePayload | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.session_id !== "string"
+    || typeof obj.token_budget !== "number"
+    || typeof obj.estimated_tokens !== "number"
+    || typeof obj.active_turn_count !== "number"
+    || typeof obj.folded_turn_count !== "number"
+  ) {
+    return null;
+  }
+  const graphObj = obj.graph && typeof obj.graph === "object" ? (obj.graph as Record<string, unknown>) : null;
+  const rawNodes = Array.isArray(graphObj?.nodes) ? graphObj.nodes : [];
+  const rawSpans = Array.isArray(obj.folded_spans) ? obj.folded_spans : [];
+  const rawBlocks = Array.isArray(obj.blocks) ? obj.blocks : [];
+
+  const nodes = rawNodes.filter(
+    (n): n is ContextGraphNodeItem =>
+      Boolean(n && typeof n === "object" && typeof (n as ContextGraphNodeItem).node_id === "string" && typeof (n as ContextGraphNodeItem).summary === "string"),
+  );
+  const foldedSpans = rawSpans
+    .filter(
+      (s): s is FoldedSpanItem =>
+        Boolean(s && typeof s === "object" && typeof (s as FoldedSpanItem).span_id === "string"),
+    )
+    .map((s) => ({
+      ...s,
+      message_ids: Array.isArray(s.message_ids) ? s.message_ids : [],
+    }));
+  const blocks = rawBlocks.filter(
+    (b): b is ContextTurnBlockItem => Boolean(b && typeof b === "object" && typeof (b as ContextTurnBlockItem).content === "string"),
+  );
+
+  return {
+    session_id: obj.session_id,
+    token_budget: obj.token_budget,
+    estimated_tokens: obj.estimated_tokens,
+    active_turn_count: obj.active_turn_count,
+    folded_turn_count: obj.folded_turn_count,
+    total_turn_count:
+      typeof obj.total_turn_count === "number"
+        ? obj.total_turn_count
+        : obj.active_turn_count + obj.folded_turn_count,
+    within_budget:
+      typeof obj.within_budget === "boolean"
+        ? obj.within_budget
+        : obj.estimated_tokens <= obj.token_budget,
+    graph: { nodes },
+    folded_spans: foldedSpans,
+    blocks,
+  };
 }
 
 function nodeKindTone(kind: ContextNodeKind | string): BadgeTone {
@@ -106,19 +171,37 @@ function nodeKindLabel(kind: ContextNodeKind | string): string {
   }
 }
 
-export function ContextInspectorPanel({ bridge, sessionId }: ContextInspectorPanelProps) {
+export function ContextInspectorPanel({
+  bridge,
+  sessionId,
+  mobileLocked = true,
+}: ContextInspectorPanelProps) {
   const [snapshotSessionId, setSnapshotSessionId] = useState<string | null>(
     () => bridge.getSnapshot().sessionId ?? null,
   );
   const [state, setState] = useState<SessionContextStatePayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
   const loadGenRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadGenRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     setSnapshotSessionId(bridge.getSnapshot().sessionId ?? null);
     return bridge.subscribe(() => {
-      setSnapshotSessionId(bridge.getSnapshot().sessionId ?? null);
+      if (mountedRef.current) {
+        setSnapshotSessionId(bridge.getSnapshot().sessionId ?? null);
+      }
     });
   }, [bridge]);
 
@@ -126,21 +209,29 @@ export function ContextInspectorPanel({ bridge, sessionId }: ContextInspectorPan
 
   const loadContextState = useCallback(
     async (targetSessionId: string | null) => {
+      abortRef.current?.abort();
+      abortRef.current = null;
       const gen = ++loadGenRef.current;
-      if (!targetSessionId) {
-        setState(null);
-        setError(null);
-        setLoading(false);
+
+      if (mobileLocked !== false || !targetSessionId) {
+        if (mountedRef.current) {
+          setState(null);
+          setError(null);
+          setLoading(false);
+        }
         return;
       }
+
+      const controller = new AbortController();
+      abortRef.current = controller;
       setLoading(true);
       setError(null);
       try {
         const resp = await bridge.apiFetch(
           `/api/sessions/${encodeURIComponent(targetSessionId)}/context-state`,
-          { cache: "no-store" },
+          { cache: "no-store", signal: controller.signal },
         );
-        if (gen !== loadGenRef.current) return;
+        if (!mountedRef.current || gen !== loadGenRef.current) return;
         if (!resp.ok) {
           setState(null);
           if (resp.status === 401 || resp.status === 403) {
@@ -152,20 +243,26 @@ export function ContextInspectorPanel({ bridge, sessionId }: ContextInspectorPan
           }
           return;
         }
-        const payload = (await resp.json()) as SessionContextStatePayload;
-        if (gen !== loadGenRef.current) return;
-        setState(payload);
-      } catch {
-        if (gen !== loadGenRef.current) return;
+        const raw: unknown = await resp.json();
+        if (!mountedRef.current || gen !== loadGenRef.current) return;
+        const normalized = normalizeContextStatePayload(raw);
+        if (!normalized) {
+          setState(null);
+          setError("Received malformed session context state payload.");
+          return;
+        }
+        setState(normalized);
+      } catch (err) {
+        if (isAbortError(err) || !mountedRef.current || gen !== loadGenRef.current) return;
         setState(null);
         setError("Could not reach the backend to inspect session context.");
       } finally {
-        if (gen === loadGenRef.current) {
+        if (mountedRef.current && gen === loadGenRef.current) {
           setLoading(false);
         }
       }
     },
-    [bridge],
+    [bridge, mobileLocked],
   );
 
   useEffect(() => {
@@ -198,9 +295,11 @@ export function ContextInspectorPanel({ bridge, sessionId }: ContextInspectorPan
       <div className="px-row-between">
         <div className="px-row-gap">
           <h3 className="px-title">Session Context Inspector</h3>
-          {activeSessionId ? <PixelBadge tone={statusTone}>{statusLabel}</PixelBadge> : null}
+          {mobileLocked === false && activeSessionId ? (
+            <PixelBadge tone={statusTone}>{statusLabel}</PixelBadge>
+          ) : null}
         </div>
-        {activeSessionId ? (
+        {mobileLocked === false && activeSessionId ? (
           <PixelButton
             variant={ButtonVariant.Ghost}
             disabled={loading}
@@ -212,7 +311,11 @@ export function ContextInspectorPanel({ bridge, sessionId }: ContextInspectorPan
         ) : null}
       </div>
 
-      {!activeSessionId ? (
+      {mobileLocked !== false ? (
+        <div className="px-muted" data-testid="context-inspector-mobile-locked">
+          Session context inspection is available on desktop/web host sessions.
+        </div>
+      ) : !activeSessionId ? (
         <div className="px-muted" data-testid="context-inspector-no-session">
           No active session selected. Open or start a chat session to inspect its live context graph and folded history.
         </div>

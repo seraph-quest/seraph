@@ -7,7 +7,9 @@ conversation turns against the append-only session message log.
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import json
 import math
 import re
 from collections.abc import Callable, Sequence
@@ -19,7 +21,10 @@ from pydantic import BaseModel, Field
 _MAX_GRAPH_NODES = 40
 _MAX_NODE_SUMMARY_CHARS = 180
 _MAX_SPAN_PREVIEW_CHARS = 160
+_MAX_LINE_SCAN_CHARS = 512
+_MAX_CONTENT_SCAN_CHARS = 4096
 _SPAN_ID_RE = re.compile(r"^span:(\d+)-(\d+):([0-9a-f]{12})$")
+_GRAPH_EXCLUDED_ROLES = frozenset({"step", "error", "system"})
 
 
 class ContextNodeKind(StrEnum):
@@ -124,9 +129,9 @@ _EXTRACTION_RULES: tuple[tuple[ContextNodeKind, re.Pattern[str]], ...] = (
 )
 
 _ARTIFACT_REF_RE = re.compile(
-    r"(?:`([^`\n]{3,120}\.(?:py|ts|tsx|js|jsx|rs|md|json|yaml|yml|toml|sql|sh))`|"
-    r"\b((?:backend|frontend|packages|seraph-rs|docs|scripts)/[A-Za-z0-9._/\-]+\.[A-Za-z0-9]{1,8})\b|"
-    r"(?:^|\s)(#[1-9]\d{1,6})\b)"
+    r"`([A-Za-z0-9._/\-]{3,120}\.(?:py|ts|tsx|js|jsx|rs|md|json|yaml|yml|toml|sql|sh))`"
+    r"|\b((?:backend|frontend|packages|seraph-rs|docs|scripts)/[A-Za-z0-9._/\-]{1,120}\.[A-Za-z0-9]{1,8})\b"
+    r"|(?<![A-Za-z0-9_])(#[1-9]\d{1,6})\b"
 )
 
 
@@ -161,15 +166,42 @@ def _make_node_id(kind: ContextNodeKind, normalized_summary: str) -> str:
     return f"{kind.value}:{digest}"
 
 
-def _compute_span_id(start_turn_index: int, end_turn_index: int, message_ids: Sequence[str]) -> str:
-    payload = f"{start_turn_index}:{end_turn_index}:" + "|".join(message_ids)
+def _compute_span_id(
+    start_turn_index: int,
+    end_turn_index: int,
+    span_messages: Sequence[dict[str, Any]],
+) -> str:
+    """Compute a tamper-evident span ID over exact turn range and (id, role, content)."""
+    canonical_turns = [
+        {
+            "id": _message_id(msg, idx),
+            "role": str(msg.get("role") or ""),
+            "content": str(msg.get("content") or ""),
+        }
+        for idx, msg in enumerate(span_messages, start=start_turn_index)
+    ]
+    payload = json.dumps(
+        {
+            "start": start_turn_index,
+            "end": end_turn_index,
+            "turns": canonical_turns,
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    )
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
     return f"span:{start_turn_index}-{end_turn_index}:{digest}"
 
 
 def extract_context_graph(messages: Sequence[dict[str, Any]]) -> SessionContextGraph:
-    """Deterministically extract active working context nodes from session messages."""
-    nodes: list[ContextGraphNode] = []
+    """Deterministically extract active working context nodes from session messages.
+
+    Excludes non-conversational roles (`step`, `error`, `system`), prioritizes
+    semantic nodes (`GOAL`, `CONSTRAINT`, `DECISION`, `TASK`) over `ARTIFACT_REF`,
+    and retains the newest entries when capping at `_MAX_GRAPH_NODES`.
+    """
+    semantic_nodes: list[ContextGraphNode] = []
+    artifact_nodes: list[ContextGraphNode] = []
     seen: set[tuple[ContextNodeKind, str]] = set()
 
     def _add_node(
@@ -179,8 +211,6 @@ def extract_context_graph(messages: Sequence[dict[str, Any]]) -> SessionContextG
         message_id: str | None,
         role: str,
     ) -> None:
-        if len(nodes) >= _MAX_GRAPH_NODES:
-            return
         summary = _truncate(raw_summary, _MAX_NODE_SUMMARY_CHARS)
         if not summary:
             return
@@ -189,28 +219,32 @@ def extract_context_graph(messages: Sequence[dict[str, Any]]) -> SessionContextG
         if dedup_key in seen:
             return
         seen.add(dedup_key)
-        nodes.append(
-            ContextGraphNode(
-                node_id=_make_node_id(kind, norm_key),
-                kind=kind,
-                summary=summary,
-                source_turn_index=turn_index,
-                source_message_id=message_id,
-                source_role=role,
-            )
+        node = ContextGraphNode(
+            node_id=_make_node_id(kind, norm_key),
+            kind=kind,
+            summary=summary,
+            source_turn_index=turn_index,
+            source_message_id=message_id,
+            source_role=role,
         )
+        if kind == ContextNodeKind.ARTIFACT_REF:
+            artifact_nodes.append(node)
+        else:
+            semantic_nodes.append(node)
 
     for turn_index, message in enumerate(messages):
-        if len(nodes) >= _MAX_GRAPH_NODES:
-            break
+        role = str(message.get("role") or "unknown")
+        if role.lower() in _GRAPH_EXCLUDED_ROLES:
+            continue
         content = str(message.get("content") or "").strip()
         if not content:
             continue
-        role = str(message.get("role") or "unknown")
-        msg_id = str(message["id"]).strip() if message.get("id") is not None and str(message["id"]).strip() else None
+        bounded_content = content[:_MAX_CONTENT_SCAN_CHARS]
+        raw_id = message.get("id")
+        msg_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else None
 
-        for raw_line in content.splitlines():
-            line = raw_line.strip()
+        for raw_line in bounded_content.splitlines():
+            line = raw_line.strip()[:_MAX_LINE_SCAN_CHARS]
             if not line:
                 continue
             for kind, pattern in _EXTRACTION_RULES:
@@ -220,12 +254,19 @@ def extract_context_graph(messages: Sequence[dict[str, Any]]) -> SessionContextG
                     _add_node(kind, captured or line, turn_index, msg_id, role)
                     break
 
-        for ref_match in _ARTIFACT_REF_RE.finditer(content):
+        for ref_match in _ARTIFACT_REF_RE.finditer(bounded_content):
             ref = next((g for g in ref_match.groups() if g and g.strip()), None)
             if ref:
                 _add_node(ContextNodeKind.ARTIFACT_REF, ref, turn_index, msg_id, role)
 
-    return SessionContextGraph(nodes=nodes)
+    if len(semantic_nodes) >= _MAX_GRAPH_NODES:
+        selected = semantic_nodes[-_MAX_GRAPH_NODES:]
+    else:
+        remaining = _MAX_GRAPH_NODES - len(semantic_nodes)
+        selected = semantic_nodes + (artifact_nodes[-remaining:] if remaining > 0 else [])
+
+    selected.sort(key=lambda n: n.source_turn_index)
+    return SessionContextGraph(nodes=selected)
 
 
 def _summarize_folded_span_deterministic(
@@ -313,7 +354,7 @@ def build_session_context_state(
 
     middle_messages = messages[middle_start:middle_end]
     middle_ids = [_message_id(msg, idx) for idx, msg in enumerate(middle_messages, start=middle_start)]
-    span_id = _compute_span_id(middle_start, middle_end, middle_ids)
+    span_id = _compute_span_id(middle_start, middle_end, middle_messages)
     span_nodes = [
         node for node in graph.nodes if middle_start <= node.source_turn_index < middle_end
     ]
@@ -368,10 +409,11 @@ def unfold_span(
     *,
     spans: Sequence[FoldedSpan] | None = None,
 ) -> list[dict[str, Any]]:
-    """Losslessly recover the exact original turns for a given `span_id`.
+    """Losslessly recover deep copies of the exact original turns for a `span_id`.
 
-    Verifies the span range and message-ID digest against the append-only `messages`
-    log so tampering or out-of-range lookups fail closed with `KeyError`.
+    Verifies the span range and canonical `(id, role, content)` digest against the
+    append-only `messages` log so any tampering or out-of-range lookup fails closed
+    with `KeyError`.
     """
     if spans is not None:
         matched_span = next((s for s in spans if s.span_id == span_id), None)
@@ -390,9 +432,8 @@ def unfold_span(
         raise KeyError(f"Folded span_id out of bounds for message log: {span_id}")
 
     recovered = messages[start:end]
-    recomputed_ids = [_message_id(msg, idx) for idx, msg in enumerate(recovered, start=start)]
-    expected_span_id = _compute_span_id(start, end, recomputed_ids)
+    expected_span_id = _compute_span_id(start, end, recovered)
     if expected_span_id != span_id:
         raise KeyError(f"Folded span_id digest mismatch: {span_id}")
 
-    return [dict(msg) for msg in recovered]
+    return [copy.deepcopy(dict(msg)) for msg in recovered]

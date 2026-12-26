@@ -436,6 +436,7 @@ OWNERS = (*OWNERS,
         "src.api.local_model_pack:list_local_model_packs": "thread",
         "src.api.mcp:update_plugins_config": "thread",
         "src.api.proactive_research:get_proactive_research_readiness": "thread",
+        "src.api.sessions:get_session_context_state": "thread",
         f"{_LS}voice_service_client.aclose]": "lifespan_step",
         "src.voice.client:_schedule_client_close": "background_task",
         **{f"src.api.operator:{name}": "thread" for name in (

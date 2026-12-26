@@ -15,6 +15,7 @@ import {
   StandingGoalStatus,
   WorkBoardAction,
   WorkBoardStatus,
+  type SettingsSection,
   type AttentionItem,
   type AttentionProjection,
   type CheckinClaim,
@@ -152,6 +153,7 @@ export interface QuestLogViewProps {
   onOpenSanctum?: () => void;
   onDiscussInSanctum?: (prompt: string) => void;
   onOpenConnectors?: (focusTarget?: string) => void;
+  onOpenSettings?: (section: SettingsSection, focusTarget?: string) => void;
   onUnreadCountChange?: (count: number) => void;
   highlightedInboxItemId?: string | null;
   requestedSubTab?: { tab: QuestLogTab; token: number; focusTarget?: string | null } | null;
@@ -234,6 +236,7 @@ export function QuestLogView({
   onOpenSanctum,
   onDiscussInSanctum,
   onOpenConnectors,
+  onOpenSettings,
   onUnreadCountChange,
   highlightedInboxItemId = null,
   requestedSubTab = null,
@@ -854,7 +857,7 @@ export function QuestLogView({
             </div>
           </PixelFrame>
         ) : mobileLocked === false ? (
-          <RoutinesTab bridge={bridge} />
+          <RoutinesTab bridge={bridge} onOpenSettings={onOpenSettings} />
         ) : null
       ) : activeTab === QuestLogTab.WorkBoard ? (
         <PixelFrame variant={FrameVariant.Gold} className="px-card" data-testid="workboard-view">

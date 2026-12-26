@@ -768,6 +768,11 @@ export function SeraphPixelApp({
                   ? (focusTarget) => bridge.openSettings?.(SettingsSection.Connectors, focusTarget)
                   : undefined
               }
+              onOpenSettings={
+                bridge.openSettings
+                  ? (section, focusTarget) => bridge.openSettings?.(section, focusTarget)
+                  : undefined
+              }
               onStartCheckInInSanctum={async (prompt, options) => {
                 if (bridge.sendConfirmedMessage) {
                   const ok = await bridge.sendConfirmedMessage(prompt);

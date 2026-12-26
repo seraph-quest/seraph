@@ -8,6 +8,7 @@ import {
   PixelIconName,
   RoutineLifecycleState,
   SourceWatchState,
+  type SettingsSection,
   type GovernedScheduleBindingItem,
   type GuardianRoutineItem,
   type SourceWatchItem,
@@ -19,6 +20,7 @@ import { ResearchRoutinesPanel } from "./ResearchRoutinesPanel";
 
 export interface RoutinesTabProps {
   bridge: SeraphHostBridge;
+  onOpenSettings?: (section: SettingsSection, focusTarget?: string) => void;
 }
 
 function makeIdempotencyKey(prefix: string): string {
@@ -100,7 +102,7 @@ function nonSuccessOutcomeMessage(payload: unknown, fallback: string): string | 
   return null;
 }
 
-export function RoutinesTab({ bridge }: RoutinesTabProps) {
+export function RoutinesTab({ bridge, onOpenSettings }: RoutinesTabProps) {
   const [mobileLocked, setMobileLocked] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -659,7 +661,7 @@ export function RoutinesTab({ bridge }: RoutinesTabProps) {
         )}
       </PixelFrame>
       {/* Proactive Research Blueprints & Daily Dossiers */}
-      <ResearchRoutinesPanel bridge={bridge} />
+      <ResearchRoutinesPanel bridge={bridge} onOpenSettings={onOpenSettings} />
     </div>
   );
 }

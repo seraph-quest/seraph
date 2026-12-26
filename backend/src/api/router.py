@@ -33,6 +33,7 @@ from src.api.documents import router as documents_router
 from src.api.model_fabric_settings import router as model_fabric_settings_router
 from src.api.nodes import router as nodes_router
 from src.api.operator import router as operator_router
+from src.api.proactive_research import router as proactive_research_router
 from src.api.profile import router as profile_router
 from src.api.reports import router as reports_router
 from src.api.sessions import router as sessions_router
@@ -94,6 +95,7 @@ api_router.include_router(model_fabric_settings_router, prefix="/api", tags=["se
 api_router.include_router(local_model_pack_router, prefix="/api", tags=["model-fabric"])
 api_router.include_router(nodes_router, prefix="/api", tags=["nodes"])
 api_router.include_router(operator_router, prefix="/api", tags=["operator"])
+api_router.include_router(proactive_research_router, prefix="/api", tags=["proactive-research"])
 api_router.include_router(skills_router, prefix="/api", tags=["skills"])
 api_router.include_router(teams_router, prefix="/api", tags=["teams"])
 api_router.include_router(workflows_router, prefix="/api", tags=["workflows"])

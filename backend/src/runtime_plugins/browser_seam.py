@@ -87,6 +87,7 @@ EXEMPT_ROUTES = (
     ("GET", r"/api/browser/downloads/[^/]+"),
     ("DELETE", r"/api/browser/downloads/[^/]+"),
     ("GET", r"/api/browser/dedicated-profile"),
+    ("GET", r"/api/browser/edge-relay"),
     ("POST", r"/api/browser/dedicated-profile/kill-switch"),
     ("POST", r"/api/browser/dedicated-profile/revoke"),
     ("GET", r"/api/capabilities/browser-interactions/jobs/cleanup-candidates"),

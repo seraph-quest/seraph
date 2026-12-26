@@ -101,6 +101,13 @@ def _safe_approval_context(value) -> dict | None:
         "preparation_ready",
         "execution_ready",
         "operator_visible",
+        "require_exact_payload_digest",
+        "payload_digest",
+        "origin",
+        "action_kind",
+        "target",
+        "value_sha256",
+        "value_bytes",
     }
     result = {}
     typed = approval_wire_metadata(value)
@@ -115,6 +122,13 @@ def _safe_approval_context(value) -> dict | None:
             "preparation_ready",
             "execution_ready",
             "operator_visible",
+            "require_exact_payload_digest",
+            "payload_digest",
+            "origin",
+            "action_kind",
+            "target",
+            "value_sha256",
+            "value_bytes",
         }:
             if key in typed:
                 result[key] = typed[key]
@@ -528,13 +542,17 @@ async def approve_request(approval_id: str, request: Request):
     details = _require_approval_owner(request, pending, operator)
     if pending.tool_name == "browser.forgejo-forms.v1":
         raise HTTPException(status_code=409, detail={"code": "forgejo_protected_literal_form_review_required"})
+    require_exact_payload = (
+        pending.tool_name in EXACT_PAYLOAD_APPROVAL_TOOLS
+        or details.get("require_exact_payload_digest") is True
+    )
     approve_body = await _parse_approve_request(
         request,
-        exact_payload_tool=pending.tool_name in EXACT_PAYLOAD_APPROVAL_TOOLS,
+        exact_payload_tool=require_exact_payload,
     )
     expected_payload_digest = (
         approve_body.payload_digest
-        if pending.tool_name in EXACT_PAYLOAD_APPROVAL_TOOLS
+        if require_exact_payload
         else None
     )
 

@@ -79,6 +79,63 @@ def requires_exact_approval(action_kind: str) -> bool:
     return str(action_kind or "").strip().lower() in EXACT_APPROVAL_REQUIRED_ACTIONS
 
 
+def _normalize_origin_for_digest(origin_or_url: str) -> str:
+    raw = str(origin_or_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        return raw.lower()
+    scheme = parts.scheme.lower()
+    if not scheme or not parts.hostname:
+        return raw.lower()
+    host = parts.hostname.lower()
+    formatted_host = f"[{host}]" if ":" in host else host
+    default_port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    port_suffix = f":{port}" if port is not None and port != default_port else ""
+    return f"{scheme}://{formatted_host}{port_suffix}"
+
+
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def compute_browser_action_payload_digest(
+    *,
+    origin: str,
+    action_kind: str,
+    target: str,
+    value: str | None = None,
+    value_sha256: str | None = None,
+    session_id: str = "",
+    profile_id: str = "",
+) -> str:
+    """Compute a deterministic SHA-256 hex digest for a sensitive browser action.
+
+    Hashes ``value`` directly when ``value_sha256`` is not provided (or empty)
+    so raw form/secret values are never included in the canonical digest payload.
+    """
+    if value_sha256 is not None and str(value_sha256).strip() != "":
+        candidate_sha = str(value_sha256).strip().lower()
+        if not _HEX64_RE.fullmatch(candidate_sha):
+            raise ValueError("invalid_value_sha256")
+        redacted_value_sha256 = candidate_sha
+    else:
+        raw_value = "" if value is None else str(value)
+        redacted_value_sha256 = hashlib.sha256(raw_value.encode("utf-8")).hexdigest()
+    payload = {
+        "origin": _normalize_origin_for_digest(origin),
+        "action_kind": str(action_kind or "").strip().lower(),
+        "target": str(target or "").strip(),
+        "value_sha256": redacted_value_sha256,
+        "session_id": str(session_id or "").strip(),
+        "profile_id": str(profile_id or "").strip(),
+    }
+    encoded = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 class DedicatedProfileError(RuntimeError):
     """Typed domain error with HTTP status code."""
 
@@ -325,12 +382,16 @@ SessionLauncher = Callable[[str, Path, tuple[str, ...]], str]
 SessionCloser = Callable[[str], None]
 
 
-def _default_launcher(_owner_tag: str, _profile_dir: Path, _origins: tuple[str, ...]) -> str:
-    return f"ded-sess-{uuid.uuid4().hex[:16]}"
+def _default_launcher(owner_tag: str, profile_dir: Path, origins: tuple[str, ...]) -> str:
+    from src.browser.live_runtime import live_browser_runtime
+
+    return live_browser_runtime.open_dedicated_session(owner_tag, profile_dir, origins)
 
 
-def _default_closer(_session_id: str) -> None:
-    return None
+def _default_closer(session_id: str) -> None:
+    from src.browser.live_runtime import live_browser_runtime
+
+    live_browser_runtime.close_dedicated_session(session_id)
 
 
 class DedicatedBrowserProfileService:

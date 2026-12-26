@@ -360,8 +360,8 @@ def cmd_deploy_local(tag: str) -> int:
     systemctl = _detect_systemctl()
     hangar_before = _hangar_info()
     print(f"hangar.service BEFORE: {json.dumps(hangar_before, sort_keys=True)}", flush=True)
-    if hangar_before.get("ActiveState") != "active":
-        raise RuntimeError(f"Expected hangar.service active before deploy, got: {hangar_before}")
+    if hangar_before.get("ActiveState") not in {"active", "inactive"}:
+        raise RuntimeError(f"Expected hangar.service active or inactive before deploy, got: {hangar_before}")
 
     env = os.environ.copy()
     env["PATH"] = f"{JUPYTER_NODE_BIN}:/home/pawel/.local/bin:/home/pawel/.cargo/bin:{env.get('PATH', '')}"
@@ -418,7 +418,7 @@ def cmd_deploy_local(tag: str) -> int:
     failed = (
         any(code != 200 for code, _ in results.values())
         or any(_service_info(systemctl, u).get("ActiveState") != "active" for u in SERAPH_SERVICES)
-        or hangar_after.get("ActiveState") != "active"
+        or hangar_after.get("ActiveState") != hangar_before.get("ActiveState")
         or hangar_after.get("MainPID") != hangar_before.get("MainPID")
         or hangar_after.get("ActiveEnterTimestamp") != hangar_before.get("ActiveEnterTimestamp")
     )

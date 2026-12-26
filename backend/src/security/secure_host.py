@@ -9,6 +9,7 @@ keeps their least-privilege decision shape consistent and auditable.
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any
 
 from src.security.context_scan import scan_text_for_suspicious_context
@@ -254,26 +255,60 @@ def build_provider_replay_receipt(
     return receipt
 
 
+def short_secret_token_pattern(secret_value: str) -> str:
+    """Build a regex branch for a short secret (< min_length) with edge-aware Unicode boundaries.
+
+    If ``secret_value`` contains any alphanumeric character, each edge is guarded
+    independently with Unicode alphanumeric ``[^\\W_]`` only when that edge
+    character is alphanumeric. Symbol-only values require whitespace or string
+    boundaries so ordinary punctuation attached to words is never corrupted.
+    """
+    escaped = re.escape(secret_value)
+    if any(ch.isalnum() for ch in secret_value):
+        left = r"(?<![^\W_])" if secret_value[0].isalnum() else ""
+        right = r"(?![^\W_])" if secret_value[-1].isalnum() else ""
+        return f"{left}{escaped}{right}"
+    return rf"(?<!\S){escaped}(?!\S)"
+
+
 def redact_secret_values_from_payload(
     value: Any,
     secret_values: list[str] | tuple[str, ...],
     *,
     min_length: int = 6,
+    redact_short_tokens: bool = False,
 ) -> tuple[Any, bool]:
-    """Recursively redact known secret values from tool output payloads in a single pass."""
-    import re
+    """Recursively redact known secret values from tool output payloads in a single pass.
 
+    Values with ``len(v) >= min_length`` match as exact substrings. When
+    ``redact_short_tokens=True``, non-empty values shorter than ``min_length`` are
+    also redacted on exact leaf match or token-bounded match without corrupting
+    ordinary words.
+    """
     effective_min = max(1, min_length)
-    filtered_values = sorted(
+    long_values = sorted(
         {str(item) for item in secret_values if isinstance(item, str) and item and len(item) >= effective_min},
         key=lambda s: (-len(s), s),
     )
-    if not filtered_values:
+    short_values = (
+        sorted(
+            {str(item) for item in secret_values if isinstance(item, str) and item and len(item) < effective_min},
+            key=lambda s: (-len(s), s),
+        )
+        if redact_short_tokens
+        else []
+    )
+    short_exact = frozenset(short_values)
+    if not long_values and not short_values:
         return value, False
-    pattern = re.compile("|".join(re.escape(secret_value) for secret_value in filtered_values))
+    branches = [re.escape(secret_value) for secret_value in long_values]
+    branches.extend(short_secret_token_pattern(secret_value) for secret_value in short_values)
+    pattern = re.compile("|".join(branches))
 
     def _walk(node: Any) -> tuple[Any, bool]:
         if isinstance(node, str):
+            if short_exact and node in short_exact:
+                return "[redacted secret]", True
             redacted = pattern.sub(lambda _m: "[redacted secret]", node)
             return redacted, redacted != node
         if isinstance(node, list):

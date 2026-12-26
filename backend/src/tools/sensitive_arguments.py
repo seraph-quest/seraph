@@ -32,8 +32,9 @@ import threading
 from typing import Any, Iterator
 
 PLACEHOLDER_PATTERN = re.compile(r"\[sensitive:[0-9a-f]{24}\]")
-# Echoes shorter than this are not scrubbed from free text (too many false matches);
-# the sealed leaf itself is always replaced, whatever its length.
+# Bound secrets of at least this length are scrubbed by exact substring match.
+# Shorter non-empty bound secrets (< MIN_ECHO_LENGTH) are scrubbed by exact leaf
+# match and token-bounded match so ordinary English words are not corrupted.
 MIN_ECHO_LENGTH = 4
 _REF_PREFIX = "secret://"
 _SECRET_NAME_PARTS = ("password", "passwd", "passphrase", "secret", "credential", "apikey", "privatekey",
@@ -176,6 +177,68 @@ def _derive_key() -> bytes:
     from src.vault.crypto import vault_key_material
     return HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
                 info=b"seraph.sensitive-argument.v1").derive(vault_key_material())
+
+
+def _compile_scrub_pattern(
+    pairs: list[tuple[str, str]],
+) -> tuple[re.Pattern[str] | None, dict[str, str], dict[str, str]]:
+    """Compile a single-pass scrubber for exact (>= MIN_ECHO_LENGTH) and short (< MIN_ECHO_LENGTH) secrets."""
+    from src.security.secure_host import short_secret_token_pattern
+
+    ordered = sorted(
+        ((value, placeholder) for value, placeholder in pairs if value),
+        key=lambda item: (-len(item[0]), item[0]),
+    )
+    lookup: dict[str, str] = {}
+    short_exact: dict[str, str] = {}
+    long_branches: list[str] = []
+    short_branches: list[str] = []
+    for value, placeholder in ordered:
+        if value in lookup:
+            continue
+        lookup[value] = placeholder
+        if len(value) >= MIN_ECHO_LENGTH:
+            long_branches.append(re.escape(value))
+        else:
+            short_exact[value] = placeholder
+            short_branches.append(short_secret_token_pattern(value))
+    branches = long_branches + short_branches
+    if not branches:
+        return None, {}, {}
+    return re.compile("|".join(branches)), lookup, short_exact
+
+
+def _scrub_container(value: Any, scrub_leaf) -> Any:
+    """Recursively scrub string leaves across containers, including dict keys, sets, and frozensets."""
+    if isinstance(value, str):
+        return scrub_leaf(value)
+    if isinstance(value, dict):
+        return {
+            _scrub_container(key, scrub_leaf): _scrub_container(item, scrub_leaf)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_scrub_container(item, scrub_leaf) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_scrub_container(item, scrub_leaf) for item in value)
+    if isinstance(value, set):
+        return {_scrub_container(item, scrub_leaf) for item in value}
+    if isinstance(value, frozenset):
+        return frozenset(_scrub_container(item, scrub_leaf) for item in value)
+    return value
+
+
+def _scrub_with_compiled(
+    text: str,
+    pattern: re.Pattern[str] | None,
+    lookup: dict[str, str],
+    short_exact: dict[str, str],
+) -> str:
+    if pattern is None:
+        return text
+    if text in short_exact:
+        return short_exact[text]
+    return pattern.sub(lambda match: lookup[match.group(0)], text)
 
 
 def _call_digest(arguments: Any) -> str:
@@ -327,18 +390,14 @@ class SensitiveBinding:
             if tool_obj is None:
                 pending.refuse("unknown_tool")
             pendings.append(pending)
-        echoes = dict(self.values())
+        echoes = dict(self.values(include_short=True))
         for pending in pendings:
             if pending.refusal is None:
-                echoes.update((value, placeholder) for placeholder, _path, value in pending.new
-                              if len(value) >= MIN_ECHO_LENGTH)
-        ordered = sorted(echoes.items(), key=lambda item: -len(item[0]))
+                echoes.update((value, placeholder) for placeholder, _path, value in pending.new if value)
+        pattern, lookup, short_exact = _compile_scrub_pattern(list(echoes.items()))
 
         def scrub(text: str, _path: Path) -> str:
-            for value, placeholder in ordered:
-                if value in text:
-                    text = text.replace(value, placeholder)
-            return text
+            return _scrub_with_compiled(text, pattern, lookup, short_exact)
         results = []
         for pending in pendings:
             pending.arguments = _map_leaves(pending.arguments, scrub)
@@ -389,25 +448,30 @@ class SensitiveBinding:
 
     # ----------------------------------------------------------- scrubbing
 
-    def values(self) -> list[tuple[str, str]]:
+    def values(self, *, include_short: bool = False) -> list[tuple[str, str]]:
+        min_len = 1 if include_short else MIN_ECHO_LENGTH
         with self._lock:
             return sorted(((value, placeholder) for placeholder, value in self._bound.items()
-                           if len(value) >= MIN_ECHO_LENGTH), key=lambda item: -len(item[0]))
+                           if len(value) >= min_len), key=lambda item: (-len(item[0]), item[0]))
 
     def scrub_text(self, text: str) -> str:
-        for value, placeholder in self.values():
-            if value in text:
-                text = text.replace(value, placeholder)
-        return text
+        pattern, lookup, short_exact = _compile_scrub_pattern(self.values(include_short=True))
+        return _scrub_with_compiled(text, pattern, lookup, short_exact)
 
     def scrub(self, value: Any) -> Any:
         if not self._bound:
             return value
-        return _map_leaves(value, lambda leaf, _path: self.scrub_text(leaf))
+        pattern, lookup, short_exact = _compile_scrub_pattern(self.values(include_short=True))
+        if pattern is None:
+            return value
+        return _scrub_container(value, lambda leaf: _scrub_with_compiled(leaf, pattern, lookup, short_exact))
 
     def contains(self, text: object) -> bool:
         rendered = text if isinstance(text, str) else str(text)
-        return any(value in rendered for value, _placeholder in self.values())
+        pattern, _lookup, short_exact = _compile_scrub_pattern(self.values(include_short=True))
+        if pattern is None:
+            return False
+        return rendered in short_exact or pattern.search(rendered) is not None
 
     def scrub_agent(self, agent, task: str | None = None) -> str | None:
         """Replace bound values everywhere the agent's next model call is built from."""
@@ -487,7 +551,12 @@ def guard_result(tool_name: str, live_values: list[str], result: Any) -> Any:
     if not live_values:
         return result
     from src.security.secure_host import redact_secret_values_from_payload
-    redacted, _leaked = redact_secret_values_from_payload(result, live_values, min_length=MIN_ECHO_LENGTH)
+    redacted, _leaked = redact_secret_values_from_payload(
+        result,
+        live_values,
+        min_length=MIN_ECHO_LENGTH,
+        redact_short_tokens=True,
+    )
     return redacted
 
 

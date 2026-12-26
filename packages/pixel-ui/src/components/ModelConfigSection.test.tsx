@@ -346,7 +346,7 @@ describe("ModelConfigSection", () => {
     expect(nearSave.near_tee.slots.text.allow_outdated_tcb).toBe(true);
   });
 
-  it("exposes accessible tablist/tab semantics and switches Own Server -> NEAR AI -> Own Server", async () => {
+  it("exposes WAI-ARIA tablist/tabpanel semantics and switches via pointer click and ArrowLeft/ArrowRight", async () => {
     const apiFetch = vi.fn(async () =>
       jsonResp({
         configuration_status: "ready",
@@ -357,7 +357,7 @@ describe("ModelConfigSection", () => {
     );
 
     render(<ModelConfigSection bridge={makeBridge(apiFetch)} />);
-    await waitFor(() => expect(screen.getByTestId("own-server-config-panel")).toBeTruthy());
+    const ownPanel = await screen.findByTestId("own-server-config-panel");
 
     const tablist = screen.getByRole("tablist", { name: "Model providers" });
     expect(tablist).toBeTruthy();
@@ -369,15 +369,49 @@ describe("ModelConfigSection", () => {
     expect(nearTab.getAttribute("type")).toBe("button");
     expect(ownTab.getAttribute("aria-selected")).toBe("true");
     expect(nearTab.getAttribute("aria-selected")).toBe("false");
+    expect(ownTab.getAttribute("tabindex")).toBe("0");
+    expect(nearTab.getAttribute("tabindex")).toBe("-1");
+    expect(ownPanel.getAttribute("role")).toBe("tabpanel");
+    expect(ownTab.getAttribute("aria-controls")).toBe(ownPanel.id);
+    expect(ownPanel.getAttribute("aria-labelledby")).toBe(ownTab.id);
 
-    fireEvent.click(nearTab);
-    await waitFor(() => expect(screen.getByTestId("near-tee-config-panel")).toBeTruthy());
+    // Full pointer click sequence on the child <span> inside the NEAR AI tab button
+    const nearLabelSpan = nearTab.querySelector("span");
+    expect(nearLabelSpan).toBeTruthy();
+    fireEvent.mouseDown(nearLabelSpan!);
+    fireEvent.mouseUp(nearLabelSpan!);
+    fireEvent.click(nearLabelSpan!);
+
+    const nearPanel = await screen.findByTestId("near-tee-config-panel");
     expect(ownTab.getAttribute("aria-selected")).toBe("false");
     expect(nearTab.getAttribute("aria-selected")).toBe("true");
+    expect(ownTab.getAttribute("tabindex")).toBe("-1");
+    expect(nearTab.getAttribute("tabindex")).toBe("0");
+    expect(nearPanel.getAttribute("role")).toBe("tabpanel");
+    expect(nearTab.getAttribute("aria-controls")).toBe(nearPanel.id);
+    expect(nearPanel.getAttribute("aria-labelledby")).toBe(nearTab.id);
 
+    // Full pointer click sequence on the Own Server tab button itself
+    fireEvent.mouseDown(ownTab);
+    fireEvent.mouseUp(ownTab);
     fireEvent.click(ownTab);
     await waitFor(() => expect(screen.getByTestId("own-server-config-panel")).toBeTruthy());
     expect(ownTab.getAttribute("aria-selected")).toBe("true");
     expect(nearTab.getAttribute("aria-selected")).toBe("false");
+
+    // Keyboard ArrowRight switches to NEAR AI and moves focus
+    ownTab.focus();
+    fireEvent.keyDown(ownTab, { key: "ArrowRight" });
+    await waitFor(() => expect(screen.getByTestId("near-tee-config-panel")).toBeTruthy());
+    expect(document.activeElement).toBe(nearTab);
+    expect(nearTab.getAttribute("aria-selected")).toBe("true");
+    expect(nearTab.getAttribute("tabindex")).toBe("0");
+
+    // Keyboard ArrowLeft switches back to Your Own Server and moves focus
+    fireEvent.keyDown(nearTab, { key: "ArrowLeft" });
+    await waitFor(() => expect(screen.getByTestId("own-server-config-panel")).toBeTruthy());
+    expect(document.activeElement).toBe(ownTab);
+    expect(ownTab.getAttribute("aria-selected")).toBe("true");
+    expect(ownTab.getAttribute("tabindex")).toBe("0");
   });
 });

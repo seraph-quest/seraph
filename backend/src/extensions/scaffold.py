@@ -165,7 +165,7 @@ _PLACEHOLDER_BUILDERS: dict[str, tuple[str, Callable[[str, str], str]]] = {
             {
                 "name": slug,
                 "label": display_name,
-                "default_model": "openrouter/x-ai/grok-4.1-fast",
+                "default_model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
             }
         ),
     ),

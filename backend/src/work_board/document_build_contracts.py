@@ -9,8 +9,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 MAX_SPEC_BYTES = 65536
 MAX_FILE_BYTES = 4 * 1024 * 1024
+MAX_SLIDES = 40
 DOCX_MEDIA = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 XLSX_MEDIA = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+PPTX_MEDIA = 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
 PDF_MEDIA = 'application/pdf'
 CellValue = str | int | float | bool | None
 
@@ -127,7 +129,7 @@ class SpreadsheetSpec(Closed):
 
 
 class DocumentBuildSpec(Closed):
-    kind: Literal['report', 'brief', 'table_workbook']
+    kind: Literal['report', 'brief', 'table_workbook', 'slides']
     title: str = Field(min_length=1, max_length=200)
     sections: list[Section] = Field(max_length=32)
     tables: list[ReportTable | SpreadsheetSpec] = Field(max_length=16)
@@ -141,6 +143,8 @@ class DocumentBuildSpec(Closed):
                 raise ValueError('document_workbook_requires_one_spreadsheet')
         elif any(not isinstance(table, ReportTable) for table in self.tables):
             raise ValueError('document_report_table_required')
+        if self.kind == 'slides' and 2 + len(self.sections) + len(self.tables) > MAX_SLIDES:
+            raise ValueError('document_pptx_slide_bound')
         if sum(len(section.paragraphs) for section in self.sections) > 128:
             raise ValueError('document_paragraph_count_bound')
         refs = [citation.source_ref for citation in self.citations]
@@ -180,7 +184,7 @@ class DocumentBuildArtifact(Closed):
     artifact_ref: str = Field(pattern=r'^document-build:[0-9a-f-]{36}:(editable|pdf)$')
     sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
     size_bytes: int = Field(ge=1, le=MAX_FILE_BYTES)
-    media_type: Literal[DOCX_MEDIA, XLSX_MEDIA, PDF_MEDIA]
+    media_type: Literal[DOCX_MEDIA, XLSX_MEDIA, PPTX_MEDIA, PDF_MEDIA]
 
 
 class DocumentOutput(Closed):
@@ -191,7 +195,7 @@ class DocumentOutput(Closed):
 
     @model_validator(mode='after')
     def bounded(self):
-        if self.editable_artifact.media_type not in (DOCX_MEDIA, XLSX_MEDIA) or not self.editable_artifact.artifact_ref.endswith(':editable'):
+        if self.editable_artifact.media_type not in (DOCX_MEDIA, XLSX_MEDIA, PPTX_MEDIA) or not self.editable_artifact.artifact_ref.endswith(':editable'):
             raise ValueError('document_editable_artifact_invalid')
         if self.pdf_artifact and (self.pdf_artifact.media_type != PDF_MEDIA or not self.pdf_artifact.artifact_ref.endswith(':pdf') or self.pdf_artifact.artifact_ref.rsplit(':', 1)[0] != self.editable_artifact.artifact_ref.rsplit(':', 1)[0]):
             raise ValueError('document_pdf_artifact_invalid')

@@ -1,5 +1,6 @@
 """Skills API — list, toggle, reload, validate, and save SKILL.md skills."""
 
+import contextlib
 import errno
 import hashlib
 import hmac
@@ -10,7 +11,7 @@ import re
 import stat
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from config.settings import settings
 from src.approval.runtime import reset_runtime_context, set_runtime_context
@@ -37,6 +38,16 @@ from src.extensions.layout import expected_layout_prefixes
 from src.extensions.pack_scanner import TrustDiffReport, scan_pack_trust_diff
 from src.extensions.permissions import LIFECYCLE_APPROVAL_BOUNDARIES, evaluate_tool_permissions
 from src.extensions.registry import default_manifest_roots_for_workspace
+from src.extensions.skill_package_installer import (
+    MAX_PACKAGE_JSON_BYTES,
+    SkillPackageInspectRequest,
+    SkillPackageInspectionReport,
+    SkillPackageInstallError,
+    SkillPackageInstallRequest,
+    SkillPackageInstallResult,
+    inspect_skill_package,
+    install_skill_package,
+)
 from src.extensions.workspace_package import (
     EVOLUTION_CANDIDATE_FILE_NAME_ERROR,
     _atomic_write_text_0600,
@@ -715,6 +726,152 @@ async def scan_skill_trust_diff(
             },
         )
     return report
+
+
+async def _read_bounded_package_body(request: Request, model: type[BaseModel]):
+    """Stream-read bounded package JSON before parsing; return Cache-Control: no-store on errors."""
+    no_store = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        raise HTTPException(
+            status_code=415,
+            detail={"code": "skill_package_json_required", "message": "Content-Type must be application/json."},
+            headers=no_store,
+        )
+    raw = bytearray()
+    async with contextlib.aclosing(request.stream()) as body_chunks:
+        async for chunk in body_chunks:
+            if len(raw) + len(chunk) > MAX_PACKAGE_JSON_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail={
+                        "code": "skill_package_request_too_large",
+                        "message": f"Request body exceeds {MAX_PACKAGE_JSON_BYTES} bytes.",
+                    },
+                    headers=no_store,
+                )
+            raw.extend(chunk)
+    try:
+        return model.model_validate_json(bytes(raw))
+    except ValidationError as exc:
+        errors = [
+            {"field": [str(part) for part in err["loc"]], "code": err["type"]}
+            for err in exc.errors()[:32]
+        ]
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "skill_package_fields_invalid", "errors": errors},
+            headers=no_store,
+        ) from None
+
+
+@router.post("/skills/packages/inspect", response_model=SkillPackageInspectionReport)
+async def inspect_skill_package_route(
+    request: Request,
+    response: Response,
+) -> SkillPackageInspectionReport:
+    """Inspect a local SHA-256/version-pinned skill package with zero disk writes."""
+    no_store = {"Cache-Control": "no-store"}
+    operator = _require_authenticated_capability_operator(request)
+    active_session_id = operator.session_id
+    tokens = set_runtime_context(
+        active_session_id,
+        context_manager.get_context().approval_mode,
+        trust_principal=bind_operator_principal(operator, active_session_id),
+    )
+    try:
+        assert_runtime_not_revoked()
+        req = await _read_bounded_package_body(request, SkillPackageInspectRequest)
+        assert isinstance(req, SkillPackageInspectRequest)
+        _ensure_skill_manager_workspace_extensions_loaded()
+        report = inspect_skill_package(
+            req.bundle,
+            previous_content_sha256=req.previous_content_sha256,
+            allowed_hosts=req.allowed_hosts,
+            workspace_dir=settings.workspace_dir,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return report
+    except RuntimeRevokedError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "session_revoked", "message": "Operator session was revoked."},
+            headers=no_store,
+        ) from exc
+    except SkillPackageInstallError as exc:
+        detail: dict[str, object] = {"code": exc.code, "message": exc.detail}
+        if exc.report is not None:
+            detail["report"] = exc.report
+        raise HTTPException(status_code=exc.status_code, detail=detail, headers=no_store) from exc
+    finally:
+        reset_runtime_context(tokens)
+
+
+@router.post("/skills/packages/install", response_model=SkillPackageInstallResult, status_code=201)
+async def install_skill_package_route(
+    request: Request,
+    response: Response,
+) -> SkillPackageInstallResult:
+    """Install a reviewed SHA-256/version-pinned local skill package with zero ambient authority."""
+    no_store = {"Cache-Control": "no-store"}
+    operator = _require_authenticated_capability_operator(request)
+    active_session_id = operator.session_id
+    owner_principal_id = str(operator.principal.principal_id)
+    tokens = set_runtime_context(
+        active_session_id,
+        context_manager.get_context().approval_mode,
+        trust_principal=bind_operator_principal(operator, active_session_id),
+    )
+    try:
+        assert_runtime_not_revoked()
+        req = await _read_bounded_package_body(request, SkillPackageInstallRequest)
+        assert isinstance(req, SkillPackageInstallRequest)
+        _ensure_skill_manager_workspace_extensions_loaded()
+        result = install_skill_package(req, workspace_dir=settings.workspace_dir)
+        response.headers["Cache-Control"] = "no-store"
+        audit_ok = await log_integration_event(
+            integration_type="skill_package",
+            name=f"{result.package_id}@{result.version}",
+            outcome="succeeded",
+            session_id=active_session_id,
+            actor=owner_principal_id,
+            principal_id=owner_principal_id,
+            details={
+                "action": "install_pinned",
+                "package_id": result.package_id,
+                "version": result.version,
+                "package_sha256": result.package_sha256,
+                "review_digest": result.review_digest,
+                "pinned_skills": result.pinned_skills,
+                "highest_severity": result.highest_severity.value,
+                "has_critical_findings": result.has_critical_findings,
+                "finding_count": result.finding_count,
+                "allowed_hosts": list(req.allowed_hosts),
+                "auto_update": False,
+                "grants_authority": False,
+            },
+        )
+        if not audit_ok:
+            logger.warning(
+                "Skill package install audit receipt was not persisted immediately for %s@%s",
+                result.package_id,
+                result.version,
+            )
+            return result.model_copy(update={"audit_logged": False})
+        return result
+    except RuntimeRevokedError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "session_revoked", "message": "Operator session was revoked."},
+            headers=no_store,
+        ) from exc
+    except SkillPackageInstallError as exc:
+        error_detail: dict[str, object] = {"code": exc.code, "message": exc.detail}
+        if exc.report is not None:
+            error_detail["report"] = exc.report
+        raise HTTPException(status_code=exc.status_code, detail=error_detail, headers=no_store) from exc
+    finally:
+        reset_runtime_context(tokens)
 
 
 def _assert_skill_save_allowed(skill_name: str) -> None:

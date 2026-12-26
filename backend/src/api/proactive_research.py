@@ -313,6 +313,7 @@ def _combine_connector_status(
     legacy_summary: ConnectionSummary | None,
     extra_active: bool = False,
     extra_offline: bool = False,
+    extra_unavailable: bool = False,
 ) -> tuple[ReadinessState, str]:
     sdk_ready = any(entry.get("state") == "ready" for entry in sdk_entries)
     sdk_offline = any(entry.get("state") == "needs_reconnect" for entry in sdk_entries)
@@ -328,12 +329,14 @@ def _combine_connector_status(
 
     if sdk_ready or legacy_ready or extra_active:
         return ReadinessState.READY, "Connected and ready."
-    if sdk_offline or legacy_offline or extra_offline:
+    if sdk_offline or legacy_offline or extra_offline or extra_unavailable:
         if legacy_state is ConnectionState.AUTH_REQUIRED:
             return ReadinessState.OFFLINE, "Connection requires authorization or consent."
         if legacy_state is ConnectionState.DISABLED:
             return ReadinessState.OFFLINE, "Connection is disabled."
         if legacy_state is ConnectionState.UNAVAILABLE:
+            return ReadinessState.OFFLINE, "Connection status is currently unavailable."
+        if extra_unavailable and not sdk_offline and not legacy_offline and not extra_offline:
             return ReadinessState.OFFLINE, "Connection status is currently unavailable."
         return ReadinessState.OFFLINE, "Connection needs reconnect."
     if legacy_state is ConnectionState.PREPARING:
@@ -341,11 +344,14 @@ def _combine_connector_status(
     return ReadinessState.NEEDS_SETUP, "Not connected yet."
 
 
-async def _assess_github_activity_source(operator: AuthenticatedOperator) -> tuple[bool, bool]:
-    """Check owner's GitHubActivitySource (local gh CLI opt-in) without external calls."""
+async def _assess_github_activity_source(operator: AuthenticatedOperator) -> tuple[bool, bool, bool]:
+    """Check owner's GitHubActivitySource (local gh CLI opt-in) without external calls.
+
+    Returns ``(active, stopped, unavailable)``.
+    """
     identity_id = getattr(operator, "operator_identity_id", None)
     if not isinstance(identity_id, str) or not identity_id.strip():
-        return False, False
+        return False, False, False
     try:
         async with get_session() as db:
             rows = (
@@ -356,12 +362,12 @@ async def _assess_github_activity_source(operator: AuthenticatedOperator) -> tup
                 )
             ).scalars().all()
     except (SQLAlchemyError, OSError, ValueError, RuntimeError):
-        return False, True
+        return False, False, True
     if any(row.state == "active" for row in rows):
-        return True, False
+        return True, False, False
     if any(row.state == "stopped" for row in rows):
-        return False, True
-    return False, False
+        return False, True, False
+    return False, False, False
 
 
 def _parse_iso_utc(raw: Any) -> datetime | None:
@@ -386,15 +392,21 @@ def _assess_telegram_payload(payload: dict[str, Any]) -> tuple[ReadinessState, s
     if payload.get("revoked_at") is not None:
         return ReadinessState.OFFLINE, "Telegram pairing has been revoked."
 
-    if payload.get("chat_id") is None:
+    if not payload.get("chat_id"):
         return ReadinessState.NEEDS_SETUP, "Bot configured, but no operator chat is paired yet."
 
-    expires_at = _parse_iso_utc(payload.get("pairing_expires_at"))
-    if expires_at is not None:
-        now_utc = get_clock().now()
-        if now_utc.tzinfo is None:
-            now_utc = now_utc.replace(tzinfo=timezone.utc)
-        if expires_at <= now_utc:
+    raw_expires = payload.get("pairing_expires_at")
+    if raw_expires is not None and (not isinstance(raw_expires, str) or raw_expires.strip()):
+        expires_at = _parse_iso_utc(raw_expires)
+        if expires_at is None:
+            return ReadinessState.OFFLINE, "Telegram pairing expiry metadata is invalid."
+        now_raw = get_clock().now(timezone.utc)
+        now_utc = (
+            now_raw.astimezone(timezone.utc)
+            if now_raw.tzinfo is not None
+            else now_raw.replace(tzinfo=timezone.utc)
+        )
+        if expires_at.astimezone(timezone.utc) <= now_utc:
             return ReadinessState.OFFLINE, "Telegram pairing has expired; re-pair to resume delivery."
 
     consent_map = payload.get("consent")
@@ -428,12 +440,15 @@ async def _assess_personal_connectors(operator: AuthenticatedOperator) -> list[C
     # 1. GitHub (legacy GitHubFollowthroughConnection + GitHubActivitySource + SDK)
     try:
         legacy_github = await _project_legacy_github(owner)
-        gh_activity_active, gh_activity_offline = await _assess_github_activity_source(operator)
+        gh_activity_active, gh_activity_stopped, gh_activity_unavailable = (
+            await _assess_github_activity_source(operator)
+        )
         gh_status, gh_detail = _combine_connector_status(
             sdk_entries=sdk_by_connector.get("github", []),
             legacy_summary=legacy_github,
             extra_active=gh_activity_active,
-            extra_offline=gh_activity_offline or sdk_failed,
+            extra_offline=gh_activity_stopped,
+            extra_unavailable=gh_activity_unavailable or sdk_failed,
         )
     except (SQLAlchemyError, OSError, ValueError, TypeError, RuntimeError):
         gh_status, gh_detail = ReadinessState.OFFLINE, "GitHub status is currently unavailable."
@@ -462,7 +477,7 @@ async def _assess_personal_connectors(operator: AuthenticatedOperator) -> list[C
             status, detail = _combine_connector_status(
                 sdk_entries=sdk_by_connector.get(connector_id, []),
                 legacy_summary=legacy_google,
-                extra_offline=sdk_failed,
+                extra_unavailable=sdk_failed,
             )
         except (SQLAlchemyError, OSError, ValueError, TypeError, RuntimeError):
             status, detail = ReadinessState.OFFLINE, f"{label} status is currently unavailable."

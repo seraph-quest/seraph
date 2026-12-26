@@ -506,3 +506,56 @@ async def test_per_pillar_failure_degrades_fail_closed_without_http_500_or_path_
     assert parsed.paired_edge_nodes.status is ReadinessState.OFFLINE
     assert "/Users/secret" not in parsed.paired_edge_nodes.detail
     assert len(parsed.connectors) == 4
+
+
+def test_telegram_expiry_utc_offset_boundary_malformed_and_zero_chat_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixed_utc = datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)
+
+    class _OffsetClock:
+        def now(self, tz: Any = None) -> datetime:
+            # Verify get_clock().now(timezone.utc) is called with UTC tzinfo.
+            assert tz is UTC
+            return fixed_utc.astimezone(tz)
+
+    monkeypatch.setattr(readiness_api, "get_clock", lambda: _OffsetClock())
+
+    base_payload: dict[str, Any] = {
+        "configured": True,
+        "pairing_state": "active",
+        "chat_id": 12345,
+        "revoked_at": None,
+        "consent": {"telegram_transit": {"configured": True, "state": "active"}},
+    }
+
+    # 13:59+02:00 == 11:59Z -> already expired relative to 12:00Z!
+    expired_status, _ = readiness_api._assess_telegram_payload(
+        {**base_payload, "pairing_expires_at": "2026-12-26T13:59:00+02:00"}
+    )
+    assert expired_status is ReadinessState.OFFLINE
+
+    # 07:01-05:00 == 12:01Z -> still valid relative to 12:00Z!
+    valid_status, _ = readiness_api._assess_telegram_payload(
+        {**base_payload, "pairing_expires_at": "2026-12-26T07:01:00-05:00"}
+    )
+    assert valid_status is ReadinessState.READY
+
+    # Malformed non-empty pairing_expires_at fails closed to OFFLINE
+    malformed_status, _ = readiness_api._assess_telegram_payload(
+        {**base_payload, "pairing_expires_at": "not-a-timestamp"}
+    )
+    assert malformed_status is ReadinessState.OFFLINE
+
+    # chat_id == 0 is rejected (NEEDS_SETUP, never READY)
+    zero_chat_status, _ = readiness_api._assess_telegram_payload({**base_payload, "chat_id": 0})
+    assert zero_chat_status is ReadinessState.NEEDS_SETUP
+
+    # SDK failure with disconnected legacy state reports unavailable (not needs reconnect)
+    unavailable_status, unavailable_detail = readiness_api._combine_connector_status(
+        sdk_entries=[],
+        legacy_summary=None,
+        extra_unavailable=True,
+    )
+    assert unavailable_status is ReadinessState.OFFLINE
+    assert "unavailable" in unavailable_detail.lower()

@@ -19,6 +19,7 @@ CORE_TOOL_NAMES: frozenset[str] = frozenset(
         "write_file",
         "web_search",
         "session_search",
+        "unfold_context_span",
         "get_goals",
         "coach_search_records",
         "view_soul",

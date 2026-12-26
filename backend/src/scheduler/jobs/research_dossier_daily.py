@@ -26,7 +26,7 @@ from src.runtime_plugins.lifecycle import (
 from src.utils.clock import get_clock
 from src.workflows.proactive_research import (
     ProactiveResearchError,
-    run_enabled_research_blueprints_and_build_dossier,
+    run_enabled_research_blueprints_and_build_dossier_async,
     send_dossier_telegram_summary,
 )
 
@@ -54,7 +54,7 @@ async def run_research_dossier_daily(
                 await assert_tick_fence(fence_db)
 
         with fenced_step():
-            run_result = run_enabled_research_blueprints_and_build_dossier(
+            run_result = await run_enabled_research_blueprints_and_build_dossier_async(
                 workspace_dir=effective_workspace,
                 dossier_date=effective_date,
                 include_inbox_captures=True,

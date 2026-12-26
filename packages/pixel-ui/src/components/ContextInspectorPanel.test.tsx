@@ -203,4 +203,107 @@ describe("ContextInspectorPanel", () => {
     const badAlert = await screen.findByTestId("context-inspector-error");
     expect(badAlert).toHaveTextContent(/malformed/i);
   });
+
+  it("unfolds and hides a folded span via GET /context-spans/{span_id} and surfaces 404 errors", async () => {
+    const spanId = "span:2-11:abcdef123456";
+    const { bridge, calls } = makeBridge({
+      sessionId: "sess-42",
+      onFetch: async (path) => {
+        if (path === `/api/sessions/sess-42/context-spans/${encodeURIComponent(spanId)}`) {
+          return new Response(
+            JSON.stringify({
+              session_id: "sess-42",
+              span_id: spanId,
+              turn_count: 2,
+              turns: [
+                { turn_index: 2, message_id: "m2", role: "user", content: "Original turn 2 [redacted secret]" },
+                { turn_index: 3, message_id: "m3", role: "assistant", content: "Original reply 3" },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            session_id: "sess-42",
+            token_budget: 16000,
+            estimated_tokens: 4200,
+            active_turn_count: 6,
+            folded_turn_count: 9,
+            total_turn_count: 15,
+            within_budget: true,
+            graph: { nodes: [] },
+            folded_spans: [
+              {
+                span_id: spanId,
+                start_turn_index: 2,
+                end_turn_index: 11,
+                message_ids: ["m2", "m3"],
+                turn_count: 9,
+                original_tokens: 9500,
+                folded_tokens: 180,
+                summary: "Folded turns 2..10",
+              },
+            ],
+            blocks: [],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const { unmount } = render(<ContextInspectorPanel bridge={bridge} mobileLocked={false} />);
+    const unfoldBtn = await screen.findByTestId(`unfold-span-btn-${spanId}`);
+    fireEvent.click(unfoldBtn);
+
+    const preview = await screen.findByTestId(`unfolded-span-${spanId}`);
+    expect(within(preview).getByText("Original turn 2 [redacted secret]")).toBeInTheDocument();
+    expect(within(preview).getByText("Original reply 3")).toBeInTheDocument();
+    expect(calls.some((c) => c.path === `/api/sessions/sess-42/context-spans/${encodeURIComponent(spanId)}`)).toBe(true);
+
+    // Toggle closed
+    fireEvent.click(screen.getByTestId(`unfold-span-btn-${spanId}`));
+    expect(screen.queryByTestId(`unfolded-span-${spanId}`)).not.toBeInTheDocument();
+    unmount();
+
+    // 404 integrity failure surfaces cleanly
+    const { bridge: bridge404 } = makeBridge({
+      sessionId: "sess-42",
+      onFetch: async (path) => {
+        if (path.includes("/context-spans/")) {
+          return new Response(JSON.stringify({ detail: { code: "context_span_not_found" } }), { status: 404 });
+        }
+        return new Response(
+          JSON.stringify({
+            session_id: "sess-42",
+            token_budget: 16000,
+            estimated_tokens: 4200,
+            active_turn_count: 6,
+            folded_turn_count: 9,
+            total_turn_count: 15,
+            within_budget: true,
+            graph: { nodes: [] },
+            folded_spans: [
+              {
+                span_id: spanId,
+                start_turn_index: 2,
+                end_turn_index: 11,
+                message_ids: ["m2"],
+                turn_count: 9,
+                original_tokens: 9500,
+                folded_tokens: 180,
+                summary: "Folded turns 2..10",
+              },
+            ],
+            blocks: [],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    render(<ContextInspectorPanel bridge={bridge404} mobileLocked={false} />);
+    fireEvent.click(await screen.findByTestId(`unfold-span-btn-${spanId}`));
+    const errEl = await screen.findByTestId(`unfold-span-error-${spanId}`);
+    expect(errEl).toHaveTextContent(/not found|integrity/i);
+  });
 });

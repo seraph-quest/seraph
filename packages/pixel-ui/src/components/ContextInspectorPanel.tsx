@@ -71,6 +71,22 @@ export interface SessionContextStatePayload {
   blocks: ContextTurnBlockItem[];
 }
 
+export interface UnfoldedSpanTurnItem {
+  turn_index: number;
+  message_id?: string | null;
+  role: string;
+  content: string;
+  created_at?: string | null;
+  tool_used?: string | null;
+}
+
+export interface UnfoldedContextSpanPayload {
+  session_id: string;
+  span_id: string;
+  turn_count: number;
+  turns: UnfoldedSpanTurnItem[];
+}
+
 export interface ContextInspectorPanelProps {
   bridge: SeraphHostBridge;
   sessionId?: string | null;
@@ -182,9 +198,25 @@ export function ContextInspectorPanel({
   const [state, setState] = useState<SessionContextStatePayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [expandedSpanIds, setExpandedSpanIds] = useState<Record<string, boolean>>({});
+  const [unfoldedBySpanId, setUnfoldedBySpanId] = useState<Record<string, UnfoldedContextSpanPayload>>({});
+  const [unfoldLoadingBySpanId, setUnfoldLoadingBySpanId] = useState<Record<string, boolean>>({});
+  const [unfoldErrorBySpanId, setUnfoldErrorBySpanId] = useState<Record<string, string | null>>({});
   const mountedRef = useRef(true);
   const loadGenRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const unfoldAbortRefs = useRef<Map<string, AbortController>>(new Map());
+
+  const clearUnfoldedState = useCallback(() => {
+    for (const controller of unfoldAbortRefs.current.values()) {
+      controller.abort();
+    }
+    unfoldAbortRefs.current.clear();
+    setExpandedSpanIds({});
+    setUnfoldedBySpanId({});
+    setUnfoldLoadingBySpanId({});
+    setUnfoldErrorBySpanId({});
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -193,6 +225,10 @@ export function ContextInspectorPanel({
       loadGenRef.current += 1;
       abortRef.current?.abort();
       abortRef.current = null;
+      for (const controller of unfoldAbortRefs.current.values()) {
+        controller.abort();
+      }
+      unfoldAbortRefs.current.clear();
     };
   }, []);
 
@@ -211,6 +247,7 @@ export function ContextInspectorPanel({
     async (targetSessionId: string | null) => {
       abortRef.current?.abort();
       abortRef.current = null;
+      clearUnfoldedState();
       const gen = ++loadGenRef.current;
 
       if (mobileLocked !== false || !targetSessionId) {
@@ -262,12 +299,105 @@ export function ContextInspectorPanel({
         }
       }
     },
-    [bridge, mobileLocked],
+    [bridge, clearUnfoldedState, mobileLocked],
   );
 
   useEffect(() => {
     void loadContextState(activeSessionId);
   }, [activeSessionId, loadContextState]);
+
+  const handleToggleSpan = useCallback(
+    async (spanId: string) => {
+      if (!activeSessionId || mobileLocked !== false) return;
+      const currentlyExpanded = Boolean(expandedSpanIds[spanId]);
+      if (currentlyExpanded) {
+        setExpandedSpanIds((prev) => ({ ...prev, [spanId]: false }));
+        return;
+      }
+
+      setExpandedSpanIds((prev) => ({ ...prev, [spanId]: true }));
+      if (unfoldedBySpanId[spanId]) {
+        return;
+      }
+
+      unfoldAbortRefs.current.get(spanId)?.abort();
+      const controller = new AbortController();
+      unfoldAbortRefs.current.set(spanId, controller);
+      const gen = loadGenRef.current;
+
+      setUnfoldLoadingBySpanId((prev) => ({ ...prev, [spanId]: true }));
+      setUnfoldErrorBySpanId((prev) => ({ ...prev, [spanId]: null }));
+      try {
+        const resp = await bridge.apiFetch(
+          `/api/sessions/${encodeURIComponent(activeSessionId)}/context-spans/${encodeURIComponent(spanId)}`,
+          { cache: "no-store", signal: controller.signal },
+        );
+        if (!mountedRef.current || gen !== loadGenRef.current || controller.signal.aborted) return;
+        if (!resp.ok) {
+          const msg =
+            resp.status === 404
+              ? "Folded span was not found or failed integrity check."
+              : resp.status === 401 || resp.status === 403
+                ? "Operator authorization is required to unfold this span."
+                : `Could not unfold context span (HTTP ${resp.status}).`;
+          setUnfoldErrorBySpanId((prev) => ({ ...prev, [spanId]: msg }));
+          return;
+        }
+        const raw: unknown = await resp.json();
+        if (!mountedRef.current || gen !== loadGenRef.current || controller.signal.aborted) return;
+        const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+        if (
+          !obj
+          || obj.span_id !== spanId
+          || obj.session_id !== activeSessionId
+          || !Array.isArray(obj.turns)
+        ) {
+          setUnfoldErrorBySpanId((prev) => ({ ...prev, [spanId]: "Received malformed unfolded span payload." }));
+          return;
+        }
+        const resolvedSpanId = obj.span_id;
+        const resolvedSessionId = obj.session_id;
+        const turns: UnfoldedSpanTurnItem[] = [];
+        for (const t of obj.turns) {
+          if (
+            !t
+            || typeof t !== "object"
+            || typeof (t as UnfoldedSpanTurnItem).turn_index !== "number"
+            || typeof (t as UnfoldedSpanTurnItem).role !== "string"
+            || typeof (t as UnfoldedSpanTurnItem).content !== "string"
+          ) {
+            setUnfoldErrorBySpanId((prev) => ({ ...prev, [spanId]: "Received malformed unfolded span payload." }));
+            return;
+          }
+          turns.push(t as UnfoldedSpanTurnItem);
+        }
+        const resolvedTurnCount = typeof obj.turn_count === "number" ? obj.turn_count : turns.length;
+        setUnfoldedBySpanId((prev) => ({
+          ...prev,
+          [spanId]: {
+            session_id: resolvedSessionId,
+            span_id: resolvedSpanId,
+            turn_count: resolvedTurnCount,
+            turns,
+          },
+        }));
+      } catch (err) {
+        if (controller.signal.aborted || isAbortError(err) || !mountedRef.current || gen !== loadGenRef.current) return;
+        setUnfoldErrorBySpanId((prev) => ({
+          ...prev,
+          [spanId]: "Could not reach the backend to unfold this span.",
+        }));
+      } finally {
+        if (unfoldAbortRefs.current.get(spanId) === controller) {
+          unfoldAbortRefs.current.delete(spanId);
+        }
+        if (mountedRef.current && gen === loadGenRef.current) {
+          setUnfoldLoadingBySpanId((prev) => ({ ...prev, [spanId]: false }));
+        }
+      }
+    },
+    [activeSessionId, bridge, expandedSpanIds, mobileLocked, unfoldedBySpanId],
+  );
 
   const usagePercent =
     state && state.token_budget > 0
@@ -395,19 +525,76 @@ export function ContextInspectorPanel({
               <div className="px-muted">All turns are currently active; no history spans folded.</div>
             ) : (
               <ul className="px-list">
-                {state.folded_spans.map((span) => (
-                  <li key={span.span_id} className="px-list-item" data-testid={`context-folded-span-${span.span_id}`}>
-                    <div className="px-row-between">
-                      <strong>
-                        Turns {span.start_turn_index}..{span.end_turn_index - 1} ({span.turn_count} turns)
-                      </strong>
-                      <span className="px-muted">
-                        {span.original_tokens} -&gt; {span.folded_tokens} tokens · {span.message_ids.length} msgs
-                      </span>
-                    </div>
-                    <div className="px-muted">{span.summary}</div>
-                  </li>
-                ))}
+                {state.folded_spans.map((span) => {
+                  const isExpanded = Boolean(expandedSpanIds[span.span_id]);
+                  const isUnfolding = Boolean(unfoldLoadingBySpanId[span.span_id]);
+                  const unfoldError = unfoldErrorBySpanId[span.span_id] ?? null;
+                  const unfolded = unfoldedBySpanId[span.span_id] ?? null;
+                  return (
+                    <li key={span.span_id} className="px-list-item" data-testid={`context-folded-span-${span.span_id}`}>
+                      <div className="px-row-between">
+                        <strong>
+                          Turns {span.start_turn_index}..{span.end_turn_index - 1} ({span.turn_count} turns)
+                        </strong>
+                        <div className="px-row-gap">
+                          <span className="px-muted">
+                            {span.original_tokens} -&gt; {span.folded_tokens} tokens · {span.message_ids.length} msgs
+                          </span>
+                          <PixelButton
+                            variant={ButtonVariant.Ghost}
+                            disabled={isUnfolding}
+                            data-testid={`unfold-span-btn-${span.span_id}`}
+                            onClick={() => void handleToggleSpan(span.span_id)}
+                          >
+                            <span>{isUnfolding ? "Loading..." : isExpanded ? "Hide turns" : "Unfold turns"}</span>
+                          </PixelButton>
+                        </div>
+                      </div>
+                      <div className="px-muted">{span.summary}</div>
+                      {isExpanded ? (
+                        <div className="px-sidebar-stack" data-testid={`unfolded-span-${span.span_id}`} style={{ marginTop: "6px" }}>
+                          {isUnfolding ? (
+                            <div className="px-muted">Loading redacted turns...</div>
+                          ) : unfoldError ? (
+                            <div className="px-muted" role="alert" data-testid={`unfold-span-error-${span.span_id}`}>
+                              {unfoldError}
+                            </div>
+                          ) : unfolded ? (
+                            unfolded.turns.length === 0 ? (
+                              <div className="px-muted">No turns returned for this span.</div>
+                            ) : (
+                              <ul className="px-list">
+                                {unfolded.turns.map((turn) => (
+                                  <li
+                                    key={`${span.span_id}:${turn.turn_index}`}
+                                    className="px-list-item"
+                                    data-testid={`unfolded-turn-${turn.turn_index}`}
+                                  >
+                                    <div className="px-row-between">
+                                      <PixelBadge
+                                        tone={
+                                          turn.role === "user"
+                                            ? BadgeTone.Ready
+                                            : turn.role === "tool" || turn.role === "tool_call" || turn.role === "tool_result"
+                                              ? BadgeTone.NeedsYou
+                                              : BadgeTone.Working
+                                        }
+                                      >
+                                        {turn.role}
+                                      </PixelBadge>
+                                      <span className="px-muted">turn {turn.turn_index}</span>
+                                    </div>
+                                    <div>{turn.content}</div>
+                                  </li>
+                                ))}
+                              </ul>
+                            )
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>

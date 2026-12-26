@@ -106,6 +106,76 @@ export interface TelegramDossierReceipt {
   external_message_id?: string | null;
 }
 
+export enum ResearchSourceStatus {
+  Collected = "collected",
+  Empty = "empty",
+  Unconfigured = "unconfigured",
+  Degraded = "degraded",
+  Blocked = "blocked",
+}
+
+export interface SourceCollectionReceiptItem {
+  instance_id: string;
+  template_id: string;
+  adapter_kind: string;
+  source_id: string;
+  status: ResearchSourceStatus;
+  item_count: number;
+  detail: string;
+  collected_at: string;
+}
+
+const VALID_RESEARCH_SOURCE_STATUSES = new Set<string>(Object.values(ResearchSourceStatus));
+
+function parseSourceCollectionReceipts(raw: unknown): SourceCollectionReceiptItem[] {
+  if (!Array.isArray(raw)) return [];
+  const receipts: SourceCollectionReceiptItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    if (
+      typeof obj.instance_id !== "string"
+      || typeof obj.template_id !== "string"
+      || typeof obj.adapter_kind !== "string"
+      || typeof obj.source_id !== "string"
+      || typeof obj.status !== "string"
+      || !VALID_RESEARCH_SOURCE_STATUSES.has(obj.status)
+      || typeof obj.item_count !== "number"
+      || !Number.isFinite(obj.item_count)
+      || typeof obj.detail !== "string"
+      || typeof obj.collected_at !== "string"
+    ) {
+      continue;
+    }
+    receipts.push({
+      instance_id: obj.instance_id,
+      template_id: obj.template_id,
+      adapter_kind: obj.adapter_kind,
+      source_id: obj.source_id,
+      status: obj.status as ResearchSourceStatus,
+      item_count: Math.max(0, Math.floor(obj.item_count)),
+      detail: obj.detail,
+      collected_at: obj.collected_at,
+    });
+  }
+  return receipts;
+}
+
+function sourceStatusBadgeTone(status: ResearchSourceStatus | string): BadgeTone {
+  switch (status) {
+    case ResearchSourceStatus.Collected:
+      return BadgeTone.Ready;
+    case ResearchSourceStatus.Blocked:
+      return BadgeTone.Blocked;
+    case ResearchSourceStatus.Degraded:
+      return BadgeTone.NeedsYou;
+    case ResearchSourceStatus.Empty:
+    case ResearchSourceStatus.Unconfigured:
+    default:
+      return BadgeTone.Off;
+  }
+}
+
 export interface ResearchRoutinesPanelProps {
   bridge: SeraphHostBridge;
   onOpenSettings?: (section: SettingsSection, focusTarget?: string) => void;
@@ -261,6 +331,7 @@ export function ResearchRoutinesPanel({ bridge, onOpenSettings }: ResearchRoutin
   const [markdownByDossierId, setMarkdownByDossierId] = useState<Record<string, string>>({});
   const [markdownErrorByDossierId, setMarkdownErrorByDossierId] = useState<Record<string, string | null>>({});
   const [savedDraftByCardId, setSavedDraftByCardId] = useState<Record<string, string>>({});
+  const [sourceReceipts, setSourceReceipts] = useState<SourceCollectionReceiptItem[]>([]);
 
   // Create-instance form state
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>("");
@@ -270,6 +341,7 @@ export function ResearchRoutinesPanel({ bridge, onOpenSettings }: ResearchRoutin
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const runDossierAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -277,6 +349,7 @@ export function ResearchRoutinesPanel({ bridge, onOpenSettings }: ResearchRoutin
       mountedRef.current = false;
       loadSeqRef.current += 1;
       loadAbortRef.current?.abort();
+      runDossierAbortRef.current?.abort();
     };
   }, []);
 
@@ -513,6 +586,9 @@ export function ResearchRoutinesPanel({ bridge, onOpenSettings }: ResearchRoutin
   );
 
   const handleBuildDailyDossier = useCallback(async () => {
+    runDossierAbortRef.current?.abort();
+    const controller = new AbortController();
+    runDossierAbortRef.current = controller;
     setBusyKey("run-daily-dossier");
     setError(null);
     setNotice(null);
@@ -521,9 +597,11 @@ export function ResearchRoutinesPanel({ bridge, onOpenSettings }: ResearchRoutin
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ include_inbox_captures: true, notify_telegram: true }),
+        signal: controller.signal,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || controller.signal.aborted) return;
       if (!resp.ok) {
+        setSourceReceipts([]);
         setError(await readApiError(resp, "Failed to build daily dossier"));
         return;
       }
@@ -531,8 +609,10 @@ export function ResearchRoutinesPanel({ bridge, onOpenSettings }: ResearchRoutin
         dossier?: DailyResearchDossierItem;
         markdown?: string;
         telegram?: TelegramDossierReceipt;
+        source_receipts?: unknown;
       };
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || controller.signal.aborted) return;
+      setSourceReceipts(parseSourceCollectionReceipts(data?.source_receipts));
       if (data?.dossier) {
         const built = data.dossier;
         if (typeof data.markdown === "string") {
@@ -546,10 +626,15 @@ export function ResearchRoutinesPanel({ bridge, onOpenSettings }: ResearchRoutin
       setReadinessRefreshToken((prev) => prev + 1);
       await loadAll();
     } catch (err) {
+      if (controller.signal.aborted) return;
       if (mountedRef.current) {
+        setSourceReceipts([]);
         setError(humanizeError(err instanceof Error ? err.message : String(err)).summary);
       }
     } finally {
+      if (runDossierAbortRef.current === controller) {
+        runDossierAbortRef.current = null;
+      }
       if (mountedRef.current) setBusyKey(null);
     }
   }, [bridge, loadAll]);
@@ -630,6 +715,42 @@ export function ResearchRoutinesPanel({ bridge, onOpenSettings }: ResearchRoutin
       ) : null}
       {error ? (
         <div className="px-muted" data-testid="research-routines-error">{error}</div>
+      ) : null}
+
+      {sourceReceipts.length > 0 ? (
+        <div className="px-sidebar-stack" data-testid="research-source-receipts">
+          <div className="px-row-between">
+            <strong>Latest Source Collection Receipts</strong>
+            <PixelBadge tone={BadgeTone.Off}>
+              {sourceReceipts.length} source{sourceReceipts.length === 1 ? "" : "s"}
+            </PixelBadge>
+          </div>
+          <ul className="px-list">
+            {sourceReceipts.map((receipt) => (
+              <li
+                key={`${receipt.instance_id}:${receipt.source_id}`}
+                className="px-list-item"
+                data-testid={`source-receipt-${receipt.instance_id}`}
+              >
+                <div className="px-row-between">
+                  <strong>{receipt.source_id}</strong>
+                  <div className="px-row-gap">
+                    <PixelBadge tone={sourceStatusBadgeTone(receipt.status)}>
+                      {receipt.status}
+                    </PixelBadge>
+                    <PixelBadge tone={BadgeTone.Off}>
+                      {receipt.item_count} item{receipt.item_count === 1 ? "" : "s"}
+                    </PixelBadge>
+                  </div>
+                </div>
+                <div className="px-muted">
+                  {receipt.instance_id} · {receipt.adapter_kind}
+                  {receipt.detail ? ` — ${receipt.detail}` : ""}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
       ) : null}
 
       <ProactiveReadinessCard

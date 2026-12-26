@@ -34,7 +34,7 @@
     "src/api/settings.py": 3,
     "src/api/telegram.py": 7,
     "src/api/work_board.py": 61,
-    "src/api/workflows.py": 215,
+    "src/api/workflows.py": 41,
     "src/api/ws.py": 29,
     "src/app.py": 10,
     "src/approval/repository.py": 60,

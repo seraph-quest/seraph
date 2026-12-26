@@ -450,7 +450,9 @@ providers, with per-domain `RuntimeCompositionState` ownership epochs fencing
 Cordis-bound jobs. Nineteen methods have native Python owners: authority, goal
 read, task admission/inspection/checkpoint/cancel, the four metadata reads, the
 read-artifact-audit journey with explicit `no_learning`, the three #1018
-governed methods (bound adapters fail closed), and, since
+governed methods (including composed Gmail/Calendar bound adapters gated by
+capability seams; only `gmail.send_reviewed_reply` has a production caller, and
+`_execute_governed` targets `cordis_legacy` only), and, since
 [#1064](https://github.com/seraph-quest/seraph/issues/1064) S1 and S3,
 `memory.forget` and `memory.applyReviewed`. That forget is an
 operator-admitted, irreversible canonical tombstone sealed with its receipt and
@@ -468,8 +470,29 @@ accounting is not shipped. See the
 `CapabilityExecutionHost`) and `inference.request` (two canonical Cordis routes
 through the shared broker and ledger) have Python owners with sealed results,
 bounded Vault-redacted output and job-bound accounting;
-`connections.invokeBoundAdapter` validates the current connection reference and
-a closed operation table, then fails closed (no adapter is composed yet). See the
+`connections.invokeBoundAdapter`
+([#1092](https://github.com/seraph-quest/seraph/issues/1092)) composes three
+closed Gmail/Calendar operations in `runtime_plugins/bound_adapters.py`
+(`gmail.read_message`, `calendar.read_events`, `gmail.send_reviewed_reply`),
+gated by `require_operation_seam` as a write-free entry fast-fail
+(`governed_services.py`) and authoritatively inside the governed job's
+admission insert by `operation_admission_check(operation)`
+(`bound_adapters.py`, `mail_seam` / `calendar_seam`, failing closed on
+unregistered or ambiguous wiring), then dispatched via
+`runtime_plugins/governed_services.py` (`dispatch_governed` -> `dispatch_adapter`,
+entered via `execute_native_connection_operation`). Only `gmail.send_reviewed_reply`
+has a production caller (`api/mail.py`); `gmail.read_message` and
+`calendar.read_events` have no production callers in `backend/src/`.
+`_execute_governed` defaults to `host = host or cordis_host` (`cordis_legacy`
+opt-in) and fails closed with `native_governed_host_unavailable` when
+`cordis_host` is not admitting (`NativeCompositionHost` has no `request_service`
+method); note the pre-existing `api/mail.py` defect where
+`execute_native_connection_operation` is called without `host=active_host` after
+checking `select_composition_host(override=cordis_host)`. Digests and
+non-content metadata (never mail or event text) are sealed in the governed job;
+labelled external-untrusted plaintext is handed off once in memory (and Cordis
+Gmail control artifacts purge on consent revocation or ended login, never on a
+clock). See the
 [guide section](./12-current-app-guide.md#cordis-governed-capabilities-and-inference-1018).
 
 **Python-hosted mandatory providers** from
@@ -507,9 +530,24 @@ including when its reports predate a window, and is restarted once through
 the normal start path when the window ends with the gate open, with fresh
 reports and facade receipts for the new boot nonce (verified with the real
 reviewed child; no timer or retry loop; not reachable on `develop` until the
-child can restart in process). Partial because no production path yet moves
-`goals`, `memory` or `artifacts` to Cordis (their cutover is its own ADR-036
-§5 slice), and restore and rollback stay with the host CLI against a stopped
+child can restart in process). In `cutover.py`, `FACADE_CUTOVER_DOMAINS`
+(`seraph.goals.v1`, `seraph.memory.v1`, `seraph.artifacts.v1`) are registered
+unconditionally at import time in `R1_DOMAINS` and `PROOF_GATED_DOMAINS`
+(`#1211` decision R1) for the `cordis_legacy` branch of `run_boot_cutover`, and
+`application.py` invokes `ProviderWorker.activate_facades` again after
+`run_boot_cutover` whenever a facade domain receipt contains `"epoch"`. On the
+default ADR-026 D3 native boot path (`RuntimeCompositionMode.NATIVE`),
+`run_boot_cutover` dispatches to `migrate_cordis_rows_for_native_host`, which
+keeps Python-owned domains ready and migrates non-retired, non-pinned
+`owner_kind == 'cordis'` rows back to Python-owned rows at a strictly higher
+epoch (deferring `native_host_not_admitting`, missing production owner lease,
+`LEGACY_RETIRED_SCHEMA` workspaces — emitting a
+`runtime_composition_native_migration` audit event per existing
+`owner_kind == 'cordis'` row encountered — and `seraph.coach.v1` with
+`coach_requires_cordis`). Partial because default `native` mode keeps these
+domains Python-owned on non-retired workspaces (R1 cutover applies only under
+explicit `cordis_legacy` opt-in), the pinned trust facades still only report
+readiness, and restore and rollback stay with the host CLI against a stopped
 backend. See the
 [guide section](./12-current-app-guide.md#python-hosted-mandatory-providers-1024).
 
@@ -1001,9 +1039,10 @@ consent and audit are unchanged. The boot cutover moves the domain only on its o
 readiness-only Cordis plugin is `required: false`. Partial because:
 - the providers still run in Python under either owner; the Cordis plugin only
   decides readiness;
-- the seam has no provider hook: the `DocumentService` lifecycle is still
-  started by the `/documents` router lifespan (so stopping the seam never reaps
-  a running child), and the upload-profile probe runs whatever the seam says;
+- the seam has no provider hook: `document_service_lifecycle` is entered by
+  `runtime_plugins.application.compose_application` (rather than the `/documents`
+  router lifespan, so stopping the seam never reaps a running child), and the
+  upload-profile probe runs whatever the seam says;
 - a live owner transition does not drain a child that is already running (only
   new launches switch);
 - admitted work is not interrupted by a later seam loss: a build or compare
@@ -1508,21 +1547,28 @@ tests are Linux-only and macOS tests assert this refusal
 ([#1350](https://github.com/seraph-quest/seraph/issues/1350),
 [#1391](https://github.com/seraph-quest/seraph/issues/1391)).
 
-**Document generation #1011: Planned target, feature-branch implementation.**
+**Document generation #1011: Partial.**
+The explicit operator-authored generation implementation from
 [ADR-031](./decisions/031-bounded-general-documents.md#explicit-operator-authored-generation)
-also accepts explicit report/brief/workbook authoring, signed private review and
-the same original C1 native ToolStep producing editable DOCX/XLSX and direct PDF.
-The generation family reserves its own 24 MiB, preserves source32/pair16 MiB
-charges, shares durable process exclusion/queued priority with comparison, and
-retains output quota until explicit positively verified retirement. The target
-separates successful/degraded output retirement from protected fully-cancelled
-outputless retirement: blocked Task, ended cancelled Attempt, cancelled parent
-and complete settled original child/effect/cost set. Zero launch still requires
-the same full stop before Goal deletion/cutoff; later current authenticated
-cleanup only reduces capacity. Actual original stdin/EOF/supervisor wait issues
-the private persisted supervision proof; a parser witness alone or missing outer
-receipt after restart holds Unknown and charge. Capacity release never settles
-Task, effect or cost state.
+is present in `backend/src/work_board/document_build_*.py` and exposed by
+`backend/src/api/documents.py` (`/api/documents/builds*`, source citations and
+selection routes): `DocumentBuildSpec` accepts finite `report`, `brief`, and
+`table_workbook` specifications, runs signed private review and the original
+C1 native `document_build` ToolStep, and emits editable DOCX/XLSX and direct
+PDF outputs with a `document-build-output.v1` provenance manifest (`spec_digest`,
+`selection_digest`, `task_id`, `attempt_id`, `job_id`, `fence`,
+`profile_digest`, and output metadata). The generation family reserves its own
+24 MiB, preserves source32/pair16 MiB charges, shares durable process
+exclusion/queued priority with comparison, and retains output quota until
+explicit positively verified retirement. It separates successful/degraded output
+retirement from protected fully-cancelled outputless retirement: blocked Task,
+ended cancelled Attempt, cancelled parent and complete settled original
+child/effect/cost set. Zero launch still requires the same full stop before
+Goal deletion/cutoff; later current authenticated cleanup only reduces
+capacity. Actual original stdin/EOF/supervisor wait issues the private
+persisted supervision proof; a parser witness alone or missing outer receipt
+after restart holds Unknown and charge. Capacity release never settles Task,
+effect or cost state.
 
 Source-private pending reservation and physical output readback precede final
 native writer adoption; its exact identity-sealed proof and current CAS are
@@ -1534,10 +1580,13 @@ headroom preserves the 24 MiB reservation within 8,192 bytes (1,781-byte fixed
 private supervision codec). A fresh bounded 4 KiB cleanup-witness read inside
 its writer still has filesystem-stall risk. The shared 4,096-row historical
 inventory ceiling fails closed; the sequential journey reaching a 4,097th
-historical row remains unexecuted and no eviction/recovery bypass is claimed. Actual CPU/Linux receipts
-do not claim shipped generation, native macOS proof, model composition or
-automatic iterative repair. Availability still requires independent full-journey
-review and the reviewed implementation merge; the owning issue/PR carries proof.
+historical row remains unexecuted and no eviction/recovery bypass is claimed.
+Partial because execution is Linux-only (`RLIMIT_AS` enforced; macOS refuses
+with `document_memory_limit_unsupported`), `.pptx`/slide generation is not part
+of `DocumentBuildSpec` (tracked separately in
+[#1320](https://github.com/seraph-quest/seraph/issues/1320)), and model
+composition and automatic iterative repair remain outside this local-only
+profile.
 
 ## Task conversation continuity
 

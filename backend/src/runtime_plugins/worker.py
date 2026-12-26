@@ -538,9 +538,16 @@ class ProviderWorker:
         """Ask the running child's facades to activate each Cordis-owned facade domain.
 
         Called by the host after the provider reports and before it admits
-        anything, on every child (re)start. (No production path changes a
-        facade domain's owner yet; a future cutover slice must call this after
-        its transition.) The facade's answer is the decision: the provider activates
+        anything, on every child (re)start. ``cutover.py`` registers
+        ``FACADE_CUTOVER_DOMAINS`` in ``R1_DOMAINS`` and ``PROOF_GATED_DOMAINS``
+        unconditionally at import time (only the Cordis branch of
+        ``run_boot_cutover`` is mode-conditional); ``application.py`` calls this
+        again after ``run_boot_cutover`` when a facade domain receipt carries an
+        ``epoch``. Under the default ADR-026 D3 native host, ``run_boot_cutover``
+        dispatches to ``migrate_cordis_rows_for_native_host``, which migrates
+        non-retired ``cordis`` rows back to Python while deferring non-admitting
+        host, missing production owner lease, and ``LEGACY_RETIRED_SCHEMA``
+        workspaces (plus ``COACH_DOMAIN``). The facade's answer is the decision: the provider activates
         only on ``activated`` with the plugin digest the Cordis owner row and
         the reviewed build both name. A legacy-owned facade domain is never
         asked (Python decides). Never touches a mandatory provider.

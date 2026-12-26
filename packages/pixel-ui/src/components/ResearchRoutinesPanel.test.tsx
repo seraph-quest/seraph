@@ -615,4 +615,105 @@ describe("ResearchRoutinesPanel", () => {
     pendingRender.unmount();
     expect(readinessSignal?.aborted).toBe(true);
   });
+
+  it("preserves this binding on class bridge.openSettings, resets on unlocked->locked bridge swap, and surfaces 404 notice", async () => {
+    // 1. Class-based bridge whose openSettings depends on `this`
+    class ClassBridge {
+      readonly opened: Array<{ section?: SettingsSection; focusTarget?: string }> = [];
+      readonly base: SeraphHostBridge;
+
+      constructor(apiFetch: SeraphHostBridge["apiFetch"]) {
+        this.base = makeBridge({ apiFetch });
+      }
+
+      openSettings(section?: SettingsSection, focusTarget?: string): void {
+        this.opened.push({ section, focusTarget });
+      }
+
+      asHostBridge(): SeraphHostBridge {
+        const self = this;
+        return {
+          ...this.base,
+          openSettings: self.openSettings,
+          // Attach the receiver property directly on the object so calling as `bridge.openSettings(...)`
+          // requires preserved receiver binding (`this === bridge`).
+          opened: this.opened,
+        } as SeraphHostBridge & { opened: typeof self.opened };
+      }
+    }
+
+    const readinessPayload = {
+      overall_status: ProactiveReadinessState.NeedsSetup,
+      paired_edge_nodes: {
+        status: ProactiveReadinessState.NeedsSetup,
+        paired_node_count: 0,
+        online_node_count: 0,
+        browser_relay_ready: false,
+        detail: "No paired Mac or desktop edge node yet.",
+        target_section: "devices",
+        focus_target: null,
+      },
+      browser_companion_pack: {
+        pack_id: "seraph.browser-companion-pack",
+        display_name: "Browser Companion Pack (dsh-browser-agent)",
+        status: ProactiveReadinessState.NeedsSetup,
+        catalog_available: true,
+        installed: false,
+        enabled: false,
+        detail: "Available in catalog.",
+        target_section: "extensions",
+        focus_target: "pack:seraph.browser-companion-pack",
+      },
+      connectors: [],
+      daily_loop: {
+        status: ProactiveReadinessState.NeedsSetup,
+        configured_instance_count: 0,
+        enabled_instance_count: 0,
+        dossier_scheduler_ready: false,
+        morning_briefing_scheduler_ready: false,
+        last_dossier_at: null,
+        last_dossier_date: null,
+        detail: "No research blueprints configured yet.",
+      },
+    };
+
+    const classInstance = new ClassBridge(
+      vi.fn(async (path: string) => {
+        if (path === "/api/proactive-research/readiness") return jsonResp(readinessPayload);
+        return jsonResp({}, 404);
+      }),
+    );
+    const unlockedBridge = classInstance.asHostBridge();
+
+    const { rerender } = render(<ResearchRoutinesPanel bridge={unlockedBridge} />);
+    const card = await screen.findByTestId("proactive-readiness-card");
+    const edgeRow = await within(card).findByTestId("readiness-row-edge-nodes");
+    fireEvent.click(within(edgeRow).getByRole("button", { name: /Open Devices/i }));
+    expect(classInstance.opened).toEqual([{ section: SettingsSection.Devices, focusTarget: undefined }]);
+
+    // 2. Swap to a mobile-locked bridge -> resets mobileLocked/readiness and fails closed
+    const lockedFetch = vi.fn(async (_path: string) => jsonResp({}, 404));
+    const lockedBridge = makeBridge({
+      apiFetch: lockedFetch,
+      getMobilePairingStatus: vi.fn(async () => ({
+        configured: true,
+        origin: "https://seraph.local",
+        pairing_id_prefix: "pair-2",
+      })),
+    });
+    rerender(<ResearchRoutinesPanel bridge={lockedBridge} />);
+    await screen.findByTestId("proactive-readiness-mobile-locked");
+    expect(screen.queryByTestId("proactive-readiness-card")).toBeNull();
+    expect(
+      lockedFetch.mock.calls.some(([p]) => p === "/api/proactive-research/readiness"),
+    ).toBe(false);
+
+    // 3. HTTP 404 surfaces explicit unavailable notice instead of blank card
+    const notFoundBridge = makeBridge({
+      apiFetch: vi.fn(async () => jsonResp({}, 404)),
+    });
+    rerender(<ResearchRoutinesPanel bridge={notFoundBridge} />);
+    const errEl = await screen.findByTestId("proactive-readiness-error");
+    expect(errEl.textContent).toContain("unavailable");
+  });
 });

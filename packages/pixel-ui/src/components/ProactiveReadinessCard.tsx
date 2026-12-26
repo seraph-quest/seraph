@@ -249,7 +249,12 @@ export function ProactiveReadinessCard({
   runningDossier = false,
   refreshToken = 0,
 }: ProactiveReadinessCardProps) {
-  const [mobileLocked, setMobileLocked] = useState<boolean | null>(null);
+  const [mobileLockState, setMobileLockState] = useState<{
+    bridge: SeraphHostBridge;
+    locked: boolean;
+  } | null>(null);
+  const mobileLocked =
+    mobileLockState && mobileLockState.bridge === bridge ? mobileLockState.locked : null;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [readiness, setReadiness] = useState<ProactiveResearchReadiness | null>(null);
@@ -258,14 +263,21 @@ export function ProactiveReadinessCard({
   const loadSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
-  const openSettings = onOpenSettings ?? bridge.openSettings;
+  const openSettings =
+    onOpenSettings
+    ?? (bridge.openSettings
+      ? (section: SettingsSection, focusTarget?: string) =>
+          bridge.openSettings?.(section, focusTarget)
+      : undefined);
 
   useEffect(() => {
     mountedRef.current = true;
     let active = true;
+    setReadiness(null);
+    setError(null);
     void isMobilePairingActive(bridge).then((locked) => {
       if (active && mountedRef.current) {
-        setMobileLocked(locked);
+        setMobileLockState({ bridge, locked });
       }
     });
     return () => {
@@ -294,7 +306,9 @@ export function ProactiveReadinessCard({
       });
       if (!isCurrent()) return;
       if (!resp.ok) {
-        if (resp.status !== 404) {
+        if (resp.status === 404) {
+          setError("Agency readiness endpoint is unavailable on this host.");
+        } else {
           setError(humanizeError("Failed to load agency readiness", resp.status).summary);
         }
         setReadiness(null);

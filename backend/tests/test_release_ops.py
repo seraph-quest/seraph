@@ -399,6 +399,87 @@ def test_gh_read_is_read_only_and_rerun_failed_is_separate(
     ]
 
 
+def test_parse_pr_check_summary_fail_closed(release_ops: ModuleType) -> None:
+    summary = release_ops._parse_pr_check_summary(
+        {
+            "state": "OPEN",
+            "mergeStateStatus": "BLOCKED",
+            "statusCheckRollup": [
+                {"name": "ok-run", "conclusion": "SUCCESS"},
+                {"name": "skip-run", "conclusion": "SKIPPED"},
+                {"name": "neutral-run", "conclusion": "NEUTRAL"},
+                {"name": "startup-bad", "conclusion": "STARTUP_FAILURE"},
+                {"name": "action-bad", "conclusion": "ACTION_REQUIRED"},
+                {"name": "stale-bad", "conclusion": "STALE"},
+                {"name": "weird-state", "state": "SOMETHING_UNEXPECTED"},
+                {"name": "expected-status", "state": "EXPECTED"},
+            ],
+        }
+    )
+    assert summary.total == 8
+    assert summary.passed == 1
+    assert summary.skipped == 1
+    assert summary.failed == ["startup-bad", "action-bad", "stale-bad", "weird-state"]
+    assert summary.pending == ["expected-status"]
+
+
+def test_wait_for_pr_ci_requires_consecutive_green_and_open_state(
+    release_ops: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    responses = iter(
+        [
+            {"state": "OPEN", "mergeStateStatus": "CLEAN", "statusCheckRollup": [{"name": "fast", "conclusion": "SUCCESS"}]},
+            {
+                "state": "OPEN",
+                "mergeStateStatus": "UNKNOWN",
+                "statusCheckRollup": [
+                    {"name": "fast", "conclusion": "SUCCESS"},
+                    {"name": "slow", "status": "IN_PROGRESS"},
+                ],
+            },
+            {
+                "state": "OPEN",
+                "mergeStateStatus": "CLEAN",
+                "statusCheckRollup": [
+                    {"name": "fast", "conclusion": "SUCCESS"},
+                    {"name": "slow", "conclusion": "SUCCESS"},
+                ],
+            },
+            {
+                "state": "OPEN",
+                "mergeStateStatus": "CLEAN",
+                "statusCheckRollup": [
+                    {"name": "fast", "conclusion": "SUCCESS"},
+                    {"name": "slow", "conclusion": "SUCCESS"},
+                ],
+            },
+        ]
+    )
+    poll_count = 0
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal poll_count
+        poll_count += 1
+        return _completed(cmd, stdout=json.dumps(next(responses)))
+
+    monkeypatch.setattr(release_ops, "run", fake_run)
+    monkeypatch.setattr(release_ops.time, "sleep", lambda _s: None)
+    release_ops._wait_for_pr_ci("42", timeout_s=60, poll_interval_s=1)
+    assert poll_count == 4
+
+    monkeypatch.setattr(
+        release_ops,
+        "run",
+        lambda cmd, **kwargs: _completed(
+            cmd,
+            stdout=json.dumps({"state": "CLOSED", "mergeStateStatus": "UNKNOWN", "statusCheckRollup": []}),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="no longer OPEN"):
+        release_ops._wait_for_pr_ci("42", timeout_s=60, poll_interval_s=1)
+
+
 def test_ship_prepare_order(
     release_ops: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
@@ -409,6 +490,7 @@ def test_ship_prepare_order(
     events: list[tuple[str, Any]] = []
 
     monkeypatch.setattr(release_ops, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(release_ops, "_current_branch", lambda cwd: "develop")
     monkeypatch.setattr(
         release_ops,
         "cmd_merge_pr",
@@ -444,6 +526,38 @@ def test_ship_prepare_order(
         ("sync",),
         ("bump", "0.8.0", ".agent-worktrees/bump-v0-8-0"),
     ]
+
+
+def test_ship_commands_reject_off_develop_before_mutation(
+    release_ops: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_repo = tmp_path / "repo"
+    bump_wt = fake_repo / ".agent-worktrees" / "bump-v0-8-0"
+    bump_wt.mkdir(parents=True)
+    notes_file = tmp_path / "notes.md"
+    notes_file.write_text("notes\n", encoding="utf-8")
+    mutated = False
+
+    def fail_if_called(*args: Any, **kwargs: Any) -> int:
+        nonlocal mutated
+        mutated = True
+        return 0
+
+    monkeypatch.setattr(release_ops, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(release_ops, "_current_branch", lambda cwd: "feat/not-develop")
+    monkeypatch.setattr(release_ops, "cmd_merge_pr", fail_if_called)
+    monkeypatch.setattr(release_ops, "cmd_cleanup", fail_if_called)
+    monkeypatch.setattr(release_ops, "cmd_sync_develop", fail_if_called)
+    monkeypatch.setattr(release_ops, "cmd_bump", fail_if_called)
+    monkeypatch.setattr(release_ops, "_pr_create_and_get_url", fail_if_called)
+
+    with pytest.raises(RuntimeError, match="expected 'develop'"):
+        release_ops.cmd_ship_prepare("0.8.0", str(bump_wt), merge_prs=["11"])
+    with pytest.raises(RuntimeError, match="expected 'develop'"):
+        release_ops.cmd_ship_finish("0.8.0", str(bump_wt), notes_file, tmp_path / "Seraph.ipa")
+    assert not mutated
 
 
 def test_ship_finish_happy_path(
@@ -504,6 +618,11 @@ def test_ship_finish_happy_path(
     )
     monkeypatch.setattr(
         release_ops,
+        "cmd_sync_develop",
+        lambda: events.append(("sync",)) or 0,
+    )
+    monkeypatch.setattr(
+        release_ops,
         "cmd_build_all",
         lambda out, cert_name, relaunch=True: events.append(("build_all", out, cert_name)) or 0,
     )
@@ -534,13 +653,17 @@ def test_ship_finish_happy_path(
         ("pr_create", "chore/bump-v0-8-0", "501"),
         ("ci_poll", "501", 1),
         ("ci_poll", "501", 2),
+        ("ci_poll", "501", 3),
         ("merge_pr", ["501"]),
-        ("cleanup", ["bump-v0-8-0"], True),
+        ("cleanup", ["bump-v0-8-0"], False),
+        ("sync",),
         ("cleanup", ["chore-ops"], False),
         ("pr_create", "develop", "502"),
+        ("sync",),
         ("build_all", ios_out, "Seraph Local Dev"),
         ("ci_poll", "502", 1),
         ("ci_poll", "502", 2),
+        ("ci_poll", "502", 3),
         ("release", "502", "0.8.0"),
         ("deploy", "v0.8.0", "jupyter"),
     ]
@@ -560,6 +683,8 @@ def test_ship_finish_fails_fast_on_ci_failure(
 
     def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if cmd == ["git", "branch", "--show-current"]:
+            if kwargs.get("cwd") == fake_repo:
+                return _completed(cmd, stdout="develop\n")
             return _completed(cmd, stdout="chore/bump-v0-8-0\n")
         if cmd[:3] == ["gh", "pr", "create"]:
             return _completed(cmd, stdout="https://github.com/seraph-quest/seraph/pull/601\n")
@@ -597,3 +722,83 @@ def test_ship_finish_fails_fast_on_ci_failure(
             poll_interval=1,
         )
     assert not downstream_called
+
+
+def test_main_argparse_dispatch_smoke(
+    release_ops: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    dispatched: list[tuple[str, Any]] = []
+    notes_file = tmp_path / "notes.md"
+    notes_file.write_text("n\n", encoding="utf-8")
+    ios_out = tmp_path / "Seraph.ipa"
+
+    monkeypatch.setattr(
+        release_ops,
+        "cmd_gh_read",
+        lambda action, state="open", limit=30, target=None: dispatched.append(("gh-read", action, state, limit, target)) or 0,
+    )
+    monkeypatch.setattr(
+        release_ops,
+        "cmd_gh_rerun_failed",
+        lambda run_id: dispatched.append(("gh-rerun-failed", run_id)) or 0,
+    )
+    monkeypatch.setattr(
+        release_ops,
+        "cmd_merge_pr",
+        lambda prs, mode, delete_branch, worktree: dispatched.append(("merge-pr", prs, mode, delete_branch, worktree)) or 0,
+    )
+    monkeypatch.setattr(
+        release_ops,
+        "cmd_cleanup",
+        lambda wts, delete_branches, force=False: dispatched.append(("cleanup", wts, delete_branches, force)) or 0,
+    )
+    monkeypatch.setattr(
+        release_ops,
+        "cmd_sync_develop",
+        lambda: dispatched.append(("sync-develop",)) or 0,
+    )
+    monkeypatch.setattr(
+        release_ops,
+        "cmd_ship_prepare",
+        lambda version, worktree, **kw: dispatched.append(("ship-prepare", version, worktree, kw)) or 0,
+    )
+    monkeypatch.setattr(
+        release_ops,
+        "cmd_ship_finish",
+        lambda version, bump_wt, nf, out, **kw: dispatched.append(("ship-finish", version, bump_wt, nf, out, kw)) or 0,
+    )
+
+    for argv in (
+        ["release_ops.py", "gh-read", "issues", "--state", "all", "--limit", "10"],
+        ["release_ops.py", "gh-read", "checks", "88"],
+        ["release_ops.py", "gh-rerun-failed", "99999"],
+        ["release_ops.py", "merge-pr", "10", "11", "--mode", "merge"],
+        ["release_ops.py", "cleanup", "--worktrees", ".agent-worktrees/a", "--force"],
+        ["release_ops.py", "sync-develop"],
+        ["release_ops.py", "ship-prepare", "--version", "0.8.0", "--worktree", ".agent-worktrees/bump"],
+        [
+            "release_ops.py", "ship-finish", "--version", "0.8.0",
+            "--bump-worktree", ".agent-worktrees/bump",
+            "--notes-file", str(notes_file),
+            "--ios-out", str(ios_out),
+        ],
+    ):
+        monkeypatch.setattr(sys, "argv", argv)
+        assert release_ops.main() == 0
+
+    assert [d[0] for d in dispatched] == [
+        "gh-read",
+        "gh-read",
+        "gh-rerun-failed",
+        "merge-pr",
+        "cleanup",
+        "sync-develop",
+        "ship-prepare",
+        "ship-finish",
+    ]
+    assert dispatched[0] == ("gh-read", "issues", "all", 10, None)
+    assert dispatched[1] == ("gh-read", "checks", "open", 30, "88")
+    assert dispatched[2] == ("gh-rerun-failed", "99999")
+    assert dispatched[4] == ("cleanup", [".agent-worktrees/a"], False, True)

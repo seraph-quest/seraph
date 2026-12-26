@@ -50,6 +50,8 @@ CERT_NAME_RE = re.compile(r"^[A-Za-z0-9 ._()-]+$")
 NUMERIC_ID_RE = re.compile(r"^[0-9]+$")
 PR_URL_RE = re.compile(r"/pull/([0-9]+)\b")
 PROTECTED_BRANCHES = frozenset({"develop", "main"})
+OK_CONCLUSIONS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
+OK_STATES = frozenset({"SUCCESS", "PENDING", "EXPECTED"})
 REF_FORBIDDEN_CHARS = frozenset(":+?*[\\~^")
 REF_FORBIDDEN_SUBSTRINGS = ("..", "@{", "//")
 FORBIDDEN_STAGE_RE = re.compile(
@@ -658,18 +660,21 @@ def _parse_pr_check_summary(data: dict[str, Any]) -> PrCheckSummary:
         1 for c in checks if c.get("conclusion") == "SUCCESS" or c.get("state") == "SUCCESS"
     )
     skipped = sum(1 for c in checks if c.get("conclusion") == "SKIPPED")
-    failed = [
-        str(c.get("name") or c.get("context") or "unknown")
-        for c in checks
-        if c.get("conclusion") in ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT")
-        or c.get("state") in ("FAILURE", "ERROR")
-    ]
-    pending = [
-        str(c.get("name") or c.get("context") or "unknown")
-        for c in checks
-        if c.get("status") in ("QUEUED", "IN_PROGRESS", "PENDING")
-        or (not c.get("conclusion") and c.get("state") in ("PENDING", "EXPECTED", None))
-    ]
+    failed: list[str] = []
+    pending: list[str] = []
+    for c in checks:
+        name = str(c.get("name") or c.get("context") or "unknown")
+        conclusion = c.get("conclusion")
+        state = c.get("state")
+        if (
+            (conclusion is not None and conclusion != "" and conclusion not in OK_CONCLUSIONS)
+            or (state is not None and state != "" and state not in OK_STATES)
+        ):
+            failed.append(name)
+        elif c.get("status") in ("QUEUED", "IN_PROGRESS", "PENDING") or (
+            not conclusion and state in ("PENDING", "EXPECTED", None)
+        ):
+            pending.append(name)
     return PrCheckSummary(
         state=str(data.get("state") or "UNKNOWN"),
         merge_state_status=str(data.get("mergeStateStatus") or "UNKNOWN"),
@@ -694,6 +699,7 @@ def _wait_for_pr_ci(pr: str, timeout_s: int, poll_interval_s: int) -> None:
     _validate_positive_int(timeout_s, "ci-timeout")
     _validate_positive_int(poll_interval_s, "poll-interval")
     deadline = time.monotonic() + timeout_s
+    green_streak = 0
     while True:
         res = run(
             [
@@ -704,10 +710,18 @@ def _wait_for_pr_ci(pr: str, timeout_s: int, poll_interval_s: int) -> None:
         )
         summary = _parse_pr_check_summary(json.loads(res.stdout))
         print(_format_pr_check_summary(validated_pr, summary), flush=True)
+        if summary.state != "OPEN":
+            raise RuntimeError(
+                f"PR #{validated_pr} is no longer OPEN (state={summary.state!r})"
+            )
         if summary.failed:
             raise RuntimeError(f"CI failed on PR #{validated_pr}: {summary.failed}")
         if summary.total > 0 and not summary.pending:
-            return
+            green_streak += 1
+            if green_streak >= 2:
+                return
+        else:
+            green_streak = 0
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise RuntimeError(
@@ -859,6 +873,11 @@ def cmd_ship_prepare(
     if cleanup_worktrees:
         for raw_wt in cleanup_worktrees:
             _validate_worktree_path(raw_wt)
+    current_branch = _current_branch(REPO_ROOT)
+    if current_branch != "develop":
+        raise RuntimeError(
+            f"Refusing ship-prepare: {REPO_ROOT} is on {current_branch!r}, expected 'develop'"
+        )
 
     if merge_prs:
         rc = cmd_merge_pr(merge_prs, mode=MergeMode.SQUASH.value, delete_branch=True, worktree=None)
@@ -897,6 +916,11 @@ def cmd_ship_finish(
             _validate_worktree_path(raw_wt)
     if not notes_file.is_file():
         raise FileNotFoundError(f"Release notes file not found: {notes_file}")
+    current_branch = _current_branch(REPO_ROOT)
+    if current_branch != "develop":
+        raise RuntimeError(
+            f"Refusing ship-finish: {REPO_ROOT} is on {current_branch!r}, expected 'develop'"
+        )
 
     bump_branch = f"chore/bump-v{version.replace('.', '-')}"
     with tempfile.TemporaryDirectory(prefix="seraph-ship-") as tmp:
@@ -918,7 +942,10 @@ def cmd_ship_finish(
     rc = cmd_merge_pr([bump_pr], mode=MergeMode.SQUASH.value, delete_branch=True, worktree=None)
     if rc != 0:
         return rc
-    rc = cmd_cleanup([str(bump_wt_path)], delete_branches=True)
+    rc = cmd_cleanup([str(bump_wt_path)], delete_branches=False)
+    if rc != 0:
+        return rc
+    rc = cmd_sync_develop()
     if rc != 0:
         return rc
     if cleanup_worktrees:
@@ -937,6 +964,9 @@ def cmd_ship_finish(
     release_pr = _extract_pr_number(release_url)
     print(f"Release PR: #{release_pr} ({release_url})", flush=True)
 
+    rc = cmd_sync_develop()
+    if rc != 0:
+        return rc
     rc = cmd_build_all(ios_out, cert_name)
     if rc != 0:
         return rc

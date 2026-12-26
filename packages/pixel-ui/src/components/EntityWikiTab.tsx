@@ -3,20 +3,26 @@ import type { SeraphHostBridge } from "../runtime/hostBridge";
 import {
   BadgeTone,
   ButtonVariant,
+  EntityWikiViewMode,
   FrameVariant,
   PixelIconName,
   WikiCategory,
   type EntityGraphEdgeItem,
+  type EntityGraphNodeItem,
+  type EntityGraphPayload,
   type EntityWikiFactItem,
   type EntityWikiPageItem,
   type EntityWikiSummaryItem,
 } from "../types";
+import { KnowledgeGraphCanvas } from "./KnowledgeGraphCanvas";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "./primitives";
 
 export interface EntityWikiTabProps {
   bridge: SeraphHostBridge;
   mobileLocked?: boolean | null;
 }
+
+const DEFAULT_GRAPH_LIMIT = 5000;
 
 const WIKI_CATEGORIES: ReadonlyArray<WikiCategory> = [
   WikiCategory.People,
@@ -40,12 +46,25 @@ function categoryTone(category: string): BadgeTone {
   }
 }
 
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (err instanceof DOMException && err.name === "AbortError") return true;
+  if (err instanceof Error && err.name === "AbortError") return true;
+  return false;
+}
+
 export function EntityWikiTab({ bridge, mobileLocked = false }: EntityWikiTabProps) {
+  const [viewMode, setViewMode] = useState<EntityWikiViewMode>(EntityWikiViewMode.Graph);
   const [selectedCategory, setSelectedCategory] = useState<WikiCategory | "ALL">("ALL");
   const [searchQuery, setSearchQuery] = useState("");
   const [entities, setEntities] = useState<EntityWikiSummaryItem[]>([]);
   const [categoryCounts, setCategoryCounts] = useState<Record<string, number>>({});
+  const [graphNodes, setGraphNodes] = useState<EntityGraphNodeItem[]>([]);
   const [graphEdges, setGraphEdges] = useState<EntityGraphEdgeItem[]>([]);
+  const [graphCategoryCounts, setGraphCategoryCounts] = useState<Record<string, number>>({});
+  const [totalNodeCount, setTotalNodeCount] = useState(0);
+  const [totalEdgeCount, setTotalEdgeCount] = useState(0);
+  const [graphTruncated, setGraphTruncated] = useState(false);
   const [selectedEntityId, setSelectedEntityId] = useState<string | null>(null);
   const [page, setPage] = useState<EntityWikiPageItem | null>(null);
   const [showMarkdown, setShowMarkdown] = useState(false);
@@ -57,10 +76,13 @@ export function EntityWikiTab({ bridge, mobileLocked = false }: EntityWikiTabPro
   const [loading, setLoading] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [graphError, setGraphError] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
   const pageSeqRef = useRef(0);
+  const sidebarAbortRef = useRef<AbortController | null>(null);
+  const pageAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -68,12 +90,17 @@ export function EntityWikiTab({ bridge, mobileLocked = false }: EntityWikiTabPro
       mountedRef.current = false;
       loadSeqRef.current += 1;
       pageSeqRef.current += 1;
+      sidebarAbortRef.current?.abort();
+      pageAbortRef.current?.abort();
     };
   }, []);
 
   const loadEntityPage = useCallback(
     async (entityId: string) => {
       if (mobileLocked !== false) return;
+      pageAbortRef.current?.abort();
+      const controller = new AbortController();
+      pageAbortRef.current = controller;
       const seq = ++pageSeqRef.current;
       setError(null);
       setEditingFactId(null);
@@ -81,18 +108,19 @@ export function EntityWikiTab({ bridge, mobileLocked = false }: EntityWikiTabPro
       try {
         const resp = await bridge.apiFetch(
           `/api/memory/wiki/entities/${encodeURIComponent(entityId)}?include_history=true`,
-          { cache: "no-store" },
+          { cache: "no-store", signal: controller.signal },
         );
-        if (!mountedRef.current || pageSeqRef.current !== seq) return;
+        if (!mountedRef.current || pageSeqRef.current !== seq || controller.signal.aborted) return;
         if (!resp.ok) {
           setError(`Could not load entity wiki page (HTTP ${resp.status}).`);
           return;
         }
         const data = (await resp.json()) as EntityWikiPageItem;
-        if (!mountedRef.current || pageSeqRef.current !== seq) return;
+        if (!mountedRef.current || pageSeqRef.current !== seq || controller.signal.aborted) return;
         setSelectedEntityId(entityId);
         setPage(data);
-      } catch {
+      } catch (err) {
+        if (isAbortError(err, controller.signal)) return;
         if (mountedRef.current && pageSeqRef.current === seq) {
           setError("Could not load entity wiki page.");
         }
@@ -102,9 +130,16 @@ export function EntityWikiTab({ bridge, mobileLocked = false }: EntityWikiTabPro
   );
 
   const refreshSidebar = useCallback(
-    async (category: WikiCategory | "ALL", q: string): Promise<EntityWikiSummaryItem[] | null> => {
+    async (
+      category: WikiCategory | "ALL",
+      q: string,
+    ): Promise<{ entities: EntityWikiSummaryItem[]; nodes: EntityGraphNodeItem[] } | null> => {
       if (mobileLocked !== false) return null;
+      sidebarAbortRef.current?.abort();
+      const controller = new AbortController();
+      sidebarAbortRef.current = controller;
       const seq = ++loadSeqRef.current;
+
       const params = new URLSearchParams();
       if (category !== "ALL") {
         params.set("category", category);
@@ -113,26 +148,44 @@ export function EntityWikiTab({ bridge, mobileLocked = false }: EntityWikiTabPro
         params.set("q", q.trim());
       }
       const queryString = params.toString() ? `?${params.toString()}` : "";
-      const graphQuery = category !== "ALL" ? `?category=${encodeURIComponent(category)}` : "";
+
+      const graphParams = new URLSearchParams();
+      if (category !== "ALL") {
+        graphParams.set("category", category);
+      }
+      if (q.trim()) {
+        graphParams.set("q", q.trim());
+      }
+      graphParams.set("limit", String(DEFAULT_GRAPH_LIMIT));
+      const graphQuery = `?${graphParams.toString()}`;
 
       const [entitiesRes, graphRes] = await Promise.allSettled([
-        bridge.apiFetch(`/api/memory/wiki/entities${queryString}`, { cache: "no-store" }),
-        bridge.apiFetch(`/api/memory/wiki/graph${graphQuery}`, { cache: "no-store" }),
+        bridge.apiFetch(`/api/memory/wiki/entities${queryString}`, {
+          cache: "no-store",
+          signal: controller.signal,
+        }),
+        bridge.apiFetch(`/api/memory/wiki/graph${graphQuery}`, {
+          cache: "no-store",
+          signal: controller.signal,
+        }),
       ]);
-      if (!mountedRef.current || loadSeqRef.current !== seq) return null;
+      if (!mountedRef.current || loadSeqRef.current !== seq || controller.signal.aborted) return null;
 
       let nextEntities: EntityWikiSummaryItem[] = [];
+      let nextNodes: EntityGraphNodeItem[] = [];
       if (entitiesRes.status === "fulfilled" && entitiesRes.value.ok) {
         const data = (await entitiesRes.value.json()) as {
           entities?: EntityWikiSummaryItem[];
           category_counts?: Record<string, number>;
         };
-        if (!mountedRef.current || loadSeqRef.current !== seq) return null;
+        if (!mountedRef.current || loadSeqRef.current !== seq || controller.signal.aborted) return null;
         nextEntities = Array.isArray(data.entities) ? data.entities : [];
         setEntities(nextEntities);
         if (data.category_counts && typeof data.category_counts === "object") {
           setCategoryCounts(data.category_counts);
         }
+      } else if (entitiesRes.status === "rejected" && isAbortError(entitiesRes.reason, controller.signal)) {
+        return null;
       } else {
         const status = entitiesRes.status === "fulfilled" ? entitiesRes.value.status : 0;
         setError(
@@ -144,13 +197,41 @@ export function EntityWikiTab({ bridge, mobileLocked = false }: EntityWikiTabPro
       }
 
       if (graphRes.status === "fulfilled" && graphRes.value.ok) {
-        const gData = (await graphRes.value.json()) as { edges?: EntityGraphEdgeItem[] };
-        if (!mountedRef.current || loadSeqRef.current !== seq) return null;
-        setGraphEdges(Array.isArray(gData.edges) ? gData.edges : []);
+        const gData = (await graphRes.value.json()) as EntityGraphPayload;
+        if (!mountedRef.current || loadSeqRef.current !== seq || controller.signal.aborted) return null;
+        nextNodes = Array.isArray(gData.nodes) ? gData.nodes : [];
+        const nextEdges = Array.isArray(gData.edges) ? gData.edges : [];
+        setGraphNodes(nextNodes);
+        setGraphEdges(nextEdges);
+        setGraphCategoryCounts(
+          gData.category_counts && typeof gData.category_counts === "object"
+            ? gData.category_counts
+            : {},
+        );
+        setTotalNodeCount(
+          typeof gData.total_node_count === "number" ? gData.total_node_count : nextNodes.length,
+        );
+        setTotalEdgeCount(
+          typeof gData.total_edge_count === "number" ? gData.total_edge_count : nextEdges.length,
+        );
+        setGraphTruncated(Boolean(gData.truncated));
+        setGraphError(null);
+      } else if (graphRes.status === "rejected" && isAbortError(graphRes.reason, controller.signal)) {
+        return null;
       } else {
+        const gStatus = graphRes.status === "fulfilled" ? graphRes.value.status : 0;
+        setGraphNodes([]);
         setGraphEdges([]);
+        setTotalNodeCount(0);
+        setTotalEdgeCount(0);
+        setGraphTruncated(false);
+        setGraphError(
+          gStatus === 401 || gStatus === 403
+            ? "Operator sign-in required to inspect the knowledge graph."
+            : "Could not load knowledge graph.",
+        );
       }
-      return nextEntities;
+      return { entities: nextEntities, nodes: nextNodes };
     },
     [bridge, mobileLocked],
   );
@@ -158,20 +239,27 @@ export function EntityWikiTab({ bridge, mobileLocked = false }: EntityWikiTabPro
   const loadDirectory = useCallback(
     async (category: WikiCategory | "ALL", q: string, preferredEntityId?: string | null) => {
       if (mobileLocked !== false) return;
+      const loadPageSeq = pageSeqRef.current;
       setLoading(true);
       setError(null);
-      const nextEntities = await refreshSidebar(category, q);
-      if (!mountedRef.current) return;
+      const result = await refreshSidebar(category, q);
+      if (!mountedRef.current || result === null) return;
       setLoading(false);
-      if (nextEntities === null) return;
+
+      // Do not overwrite an entity page selected/focused while the directory fetch was in flight.
+      if (pageSeqRef.current !== loadPageSeq) return;
 
       const candidateId =
-        preferredEntityId && nextEntities.some((item) => item.entity_id === preferredEntityId)
+        preferredEntityId
+        && (result.entities.some((item) => item.entity_id === preferredEntityId)
+          || result.nodes.some((item) => item.entity_id === preferredEntityId))
           ? preferredEntityId
-          : nextEntities[0]?.entity_id ?? null;
+          : result.entities[0]?.entity_id ?? result.nodes[0]?.entity_id ?? null;
       if (candidateId) {
         await loadEntityPage(candidateId);
       } else {
+        pageAbortRef.current?.abort();
+        pageSeqRef.current += 1;
         setSelectedEntityId(null);
         setPage(null);
       }
@@ -283,66 +371,56 @@ export function EntityWikiTab({ bridge, mobileLocked = false }: EntityWikiTabPro
     );
   }
 
-  const displayedEdges = page ? page.neighbors : graphEdges;
+  const displayedEdges = page ? page.neighbors : [];
+  const mergedCategoryCounts =
+    Object.keys(graphCategoryCounts).length > 0 ? graphCategoryCounts : categoryCounts;
 
   return (
-    <div className="px-panel-grid" data-testid="entity-wiki-tab">
+    <div className="px-wiki-split" data-testid="entity-wiki-tab">
       <div className="px-sidebar-stack">
         <PixelFrame variant={FrameVariant.Gold} className="px-card">
           <div className="px-row-between">
             <h2 className="px-title">Entity Wiki</h2>
-            <PixelButton
-              variant={ButtonVariant.Ghost}
-              disabled={loading}
-              onClick={() => void loadDirectory(selectedCategory, searchQuery, selectedEntityId)}
-            >
-              <PixelIcon name={PixelIconName.Refresh} />
-              <span>Refresh</span>
-            </PixelButton>
-          </div>
-          <div className="px-row-gap" role="tablist" aria-label="Entity Wiki Categories">
-            <PixelButton
-              role="tab"
-              aria-selected={selectedCategory === "ALL"}
-              variant={selectedCategory === "ALL" ? ButtonVariant.Primary : ButtonVariant.Secondary}
-              onClick={() => setSelectedCategory("ALL")}
-            >
-              <span>All</span>
-            </PixelButton>
-            {WIKI_CATEGORIES.map((category) => (
+            <div className="px-row-gap">
+              <div className="px-row-gap" role="tablist" aria-label="Entity Wiki View Mode">
+                <PixelButton
+                  role="tab"
+                  aria-selected={viewMode === EntityWikiViewMode.Graph}
+                  variant={
+                    viewMode === EntityWikiViewMode.Graph
+                      ? ButtonVariant.Primary
+                      : ButtonVariant.Secondary
+                  }
+                  data-testid="entity-wiki-view-graph"
+                  onClick={() => setViewMode(EntityWikiViewMode.Graph)}
+                >
+                  <span>Graph</span>
+                </PixelButton>
+                <PixelButton
+                  role="tab"
+                  aria-selected={viewMode === EntityWikiViewMode.List}
+                  variant={
+                    viewMode === EntityWikiViewMode.List
+                      ? ButtonVariant.Primary
+                      : ButtonVariant.Secondary
+                  }
+                  data-testid="entity-wiki-view-list"
+                  onClick={() => setViewMode(EntityWikiViewMode.List)}
+                >
+                  <span>List</span>
+                </PixelButton>
+              </div>
               <PixelButton
-                key={category}
-                role="tab"
-                aria-selected={selectedCategory === category}
-                variant={selectedCategory === category ? ButtonVariant.Primary : ButtonVariant.Secondary}
-                onClick={() => setSelectedCategory(category)}
+                variant={ButtonVariant.Ghost}
+                disabled={loading}
+                onClick={() => void loadDirectory(selectedCategory, searchQuery, selectedEntityId)}
               >
-                <span>
-                  {category}
-                  {typeof categoryCounts[category] === "number" ? ` (${categoryCounts[category]})` : ""}
-                </span>
+                <PixelIcon name={PixelIconName.Refresh} />
+                <span>Refresh</span>
               </PixelButton>
-            ))}
+            </div>
           </div>
-          <form
-            className="px-composer-row"
-            onSubmit={(e: FormEvent) => {
-              e.preventDefault();
-              void loadDirectory(selectedCategory, searchQuery, selectedEntityId);
-            }}
-          >
-            <input
-              type="search"
-              className="px-input"
-              aria-label="Filter wiki entities"
-              placeholder="Filter entities or facts..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-            <PixelButton type="submit" variant={ButtonVariant.Secondary}>
-              <span>Filter</span>
-            </PixelButton>
-          </form>
+
           {error ? (
             <div className="px-muted" role="alert">
               {error}
@@ -353,32 +431,101 @@ export function EntityWikiTab({ bridge, mobileLocked = false }: EntityWikiTabPro
               {statusMessage}
             </div>
           ) : null}
-          {entities.length === 0 ? (
-            <div className="px-muted">No verified entities match this category yet.</div>
+
+          {viewMode === EntityWikiViewMode.Graph ? (
+            <KnowledgeGraphCanvas
+              nodes={graphNodes}
+              edges={graphEdges}
+              categoryCounts={mergedCategoryCounts}
+              selectedCategory={selectedCategory}
+              selectedEntityId={selectedEntityId}
+              searchQuery={searchQuery}
+              totalNodeCount={totalNodeCount}
+              totalEdgeCount={totalEdgeCount}
+              truncated={graphTruncated}
+              loading={loading}
+              error={graphError}
+              onSelectNode={(entityId) => void loadEntityPage(entityId)}
+              onCategoryChange={(nextCategory) => setSelectedCategory(nextCategory)}
+              onSearchSubmit={(nextQuery, focusedEntityId) => {
+                setSearchQuery(nextQuery);
+                void loadDirectory(selectedCategory, nextQuery, focusedEntityId ?? selectedEntityId);
+              }}
+              onRefresh={() => void loadDirectory(selectedCategory, searchQuery, selectedEntityId)}
+            />
           ) : (
-            <ul className="px-list" data-testid="entity-wiki-list">
-              {entities.map((entity) => {
-                const isSelected = entity.entity_id === selectedEntityId;
-                return (
-                  <li key={entity.entity_id} className="px-list-item">
-                    <div className="px-row-between">
-                      <PixelButton
-                        variant={isSelected ? ButtonVariant.Primary : ButtonVariant.Ghost}
-                        onClick={() => void loadEntityPage(entity.entity_id)}
-                      >
-                        <span>{entity.canonical_name}</span>
-                      </PixelButton>
-                      <div className="px-row-gap">
-                        <PixelBadge tone={categoryTone(entity.category)}>{entity.category}</PixelBadge>
-                        <PixelBadge tone={BadgeTone.Off}>
-                          {entity.active_fact_count} fact{entity.active_fact_count === 1 ? "" : "s"}
-                        </PixelBadge>
-                      </div>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
+            <>
+              <div className="px-row-gap" role="tablist" aria-label="Entity Wiki Categories">
+                <PixelButton
+                  role="tab"
+                  aria-selected={selectedCategory === "ALL"}
+                  variant={selectedCategory === "ALL" ? ButtonVariant.Primary : ButtonVariant.Secondary}
+                  onClick={() => setSelectedCategory("ALL")}
+                >
+                  <span>All</span>
+                </PixelButton>
+                {WIKI_CATEGORIES.map((category) => (
+                  <PixelButton
+                    key={category}
+                    role="tab"
+                    aria-selected={selectedCategory === category}
+                    variant={selectedCategory === category ? ButtonVariant.Primary : ButtonVariant.Secondary}
+                    onClick={() => setSelectedCategory(category)}
+                  >
+                    <span>
+                      {category}
+                      {typeof categoryCounts[category] === "number" ? ` (${categoryCounts[category]})` : ""}
+                    </span>
+                  </PixelButton>
+                ))}
+              </div>
+              <form
+                className="px-composer-row"
+                onSubmit={(e: FormEvent) => {
+                  e.preventDefault();
+                  void loadDirectory(selectedCategory, searchQuery, selectedEntityId);
+                }}
+              >
+                <input
+                  type="search"
+                  className="px-input"
+                  aria-label="Filter wiki entities"
+                  placeholder="Filter entities or facts..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
+                <PixelButton type="submit" variant={ButtonVariant.Secondary}>
+                  <span>Filter</span>
+                </PixelButton>
+              </form>
+              {entities.length === 0 ? (
+                <div className="px-muted">No verified entities match this category yet.</div>
+              ) : (
+                <ul className="px-list" data-testid="entity-wiki-list">
+                  {entities.map((entity) => {
+                    const isSelected = entity.entity_id === selectedEntityId;
+                    return (
+                      <li key={entity.entity_id} className="px-list-item">
+                        <div className="px-row-between">
+                          <PixelButton
+                            variant={isSelected ? ButtonVariant.Primary : ButtonVariant.Ghost}
+                            onClick={() => void loadEntityPage(entity.entity_id)}
+                          >
+                            <span>{entity.canonical_name}</span>
+                          </PixelButton>
+                          <div className="px-row-gap">
+                            <PixelBadge tone={categoryTone(entity.category)}>{entity.category}</PixelBadge>
+                            <PixelBadge tone={BadgeTone.Off}>
+                              {entity.active_fact_count} fact{entity.active_fact_count === 1 ? "" : "s"}
+                            </PixelBadge>
+                          </div>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </>
           )}
         </PixelFrame>
 

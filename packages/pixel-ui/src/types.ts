@@ -1615,6 +1615,28 @@ export enum WikiCategory {
   Decisions = "Decisions",
 }
 
+export enum EntityWikiViewMode {
+  Graph = "graph",
+  List = "list",
+}
+
+export interface EntityGraphNodeItem {
+  entity_id: string;
+  canonical_name: string;
+  entity_type: string;
+  category: WikiCategory | string;
+  active_fact_count: number;
+}
+
+export interface EntityGraphPayload {
+  nodes: EntityGraphNodeItem[];
+  edges: EntityGraphEdgeItem[];
+  category_counts: Record<string, number>;
+  total_node_count?: number;
+  total_edge_count?: number;
+  truncated?: boolean;
+}
+
 export interface EntityWikiCitation {
   source_kind: string;
   source_id: string;

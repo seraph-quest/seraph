@@ -3,8 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from io import BytesIO
 from xml.sax.saxutils import escape
-from .document_build_contracts import DocumentBuildSpec, MAX_FILE_BYTES, DOCX_MEDIA, XLSX_MEDIA, coordinate
+from .document_build_contracts import DocumentBuildSpec, MAX_FILE_BYTES, DOCX_MEDIA, XLSX_MEDIA, PPTX_MEDIA, coordinate
 from .document_build_formula import calculate
+from .document_build_pptx import pptx
 
 
 @dataclass(frozen=True)
@@ -173,7 +174,18 @@ def render(spec: DocumentBuildSpec, selected_view=None) -> RenderResult:
     spec = DocumentBuildSpec.model_validate(spec.model_dump())
     values = calculate(spec.tables[0]) if spec.kind == 'table_workbook' else {}
     semantic = content(spec, values)
-    editable = xlsx(spec, values) if spec.kind == 'table_workbook' else docx(spec, semantic)
+    if spec.kind == 'table_workbook':
+        editable = xlsx(spec, values)
+        editable_media = XLSX_MEDIA
+        editable_extension = 'xlsx'
+    elif spec.kind == 'slides':
+        editable = pptx(spec, semantic)
+        editable_media = PPTX_MEDIA
+        editable_extension = 'pptx'
+    else:
+        editable = docx(spec, semantic)
+        editable_media = DOCX_MEDIA
+        editable_extension = 'docx'
     if not 0 < len(editable) <= MAX_FILE_BYTES:
         raise ValueError('document_editable_byte_bound')
     warnings = []
@@ -184,4 +196,4 @@ def render(spec: DocumentBuildSpec, selected_view=None) -> RenderResult:
     except Exception as exc:
         rendered = None
         warnings.append(str(exc) if str(exc) in ('document_pdf_unsupported_glyph', 'document_pdf_page_bound', 'document_pdf_byte_bound') else 'document_pdf_render_unavailable')
-    return RenderResult(editable, XLSX_MEDIA if spec.kind == 'table_workbook' else DOCX_MEDIA, 'xlsx' if spec.kind == 'table_workbook' else 'docx', rendered, warnings, [citation.source_ref for citation in spec.citations])
+    return RenderResult(editable, editable_media, editable_extension, rendered, warnings, [citation.source_ref for citation in spec.citations])

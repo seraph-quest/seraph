@@ -369,12 +369,12 @@ def descriptor():
     from src.tools.policy import get_task_policy_snapshot
     from src.native_tools.registry import get_tool_metadata
     from src.work_board.document_build_storage import PROFILE_DIGEST, OUTPUT_LIMIT
+    from src.work_board.document_build_contracts import DOCX_MEDIA, PPTX_MEDIA, XLSX_MEDIA
     hash_schema = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
     handle = {"type": "string", "minLength": 55, "maxLength": 60}
     artifact = {"type": "object", "properties": {"artifact_ref": handle, "sha256": hash_schema,
         "size_bytes": {"type": "integer", "minimum": 1, "maximum": OUTPUT_LIMIT},
-        "media_type": {"type": "string", "enum": ["application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/pdf"]}},
+        "media_type": {"type": "string", "enum": [DOCX_MEDIA, XLSX_MEDIA, PPTX_MEDIA, "application/pdf"]}},
         "required": ["artifact_ref", "sha256", "size_bytes", "media_type"], "additionalProperties": False}
     output = {"type": "object", "properties": {"editable_artifact": artifact,
         "pdf_artifact": {"anyOf": [artifact, {"type": "null"}]},
@@ -837,8 +837,14 @@ def prelaunch_metadata_projection(row, value, capacity):
     """Reserve the complete finite future metadata peak before any claim."""
     from src.work_board import document_build_storage as storage
     from copy import deepcopy
+    from src.work_board.document_build_contracts import DOCX_MEDIA, PPTX_MEDIA, XLSX_MEDIA
     projected = deepcopy(value)
-    media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    editable_format = (value.get("formats") or ["docx"])[0]
+    media = (
+        XLSX_MEDIA
+        if editable_format == "xlsx"
+        else (PPTX_MEDIA if editable_format == "pptx" else DOCX_MEDIA)
+    )
     refs = list(value.get("source_binding", {}).get("citation_refs", [])) if value.get("source_binding") else []
     def artifact(slot, selected_media):
         return {"artifact_ref":f"document-build:{row.artifact_id}:{slot}","sha256":"f"*64,

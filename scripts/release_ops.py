@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Release-agnostic Seraph operations CLI (issues, worktrees, PRs, merge, release, build, deploy).
 
-Approve `python3 scripts/release_ops.py` once to cover all future releases without repeated prompts.
+Approve `./scripts/release_ops.py` once to cover all future releases without repeated prompts.
 """
 
 from __future__ import annotations
 
 import argparse
+from enum import Enum
 import json
 import os
 import plistlib
@@ -43,10 +44,31 @@ GH_REPO = "seraph-quest/seraph"
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 TAG_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$")
 CERT_NAME_RE = re.compile(r"^[A-Za-z0-9 ._()-]+$")
+NUMERIC_ID_RE = re.compile(r"^[0-9]+$")
+PROTECTED_BRANCHES = frozenset({"develop", "main"})
 FORBIDDEN_STAGE_RE = re.compile(
     r"(^|/)\.env($|\.)|\.sqlite(\d*)?$|\.pem$|\.key$",
     re.IGNORECASE,
 )
+
+
+class MergeMode(str, Enum):
+    SQUASH = "squash"
+    MERGE = "merge"
+
+
+class IssueState(str, Enum):
+    OPEN = "open"
+    CLOSED = "closed"
+    ALL = "all"
+
+
+class GhReadAction(str, Enum):
+    ISSUES = "issues"
+    ISSUE = "issue"
+    CHECKS = "checks"
+    FAILED_LOGS = "failed-logs"
+    RERUN_FAILED = "rerun-failed"
 
 
 def _validate_host(host: str) -> str:
@@ -65,6 +87,33 @@ def _validate_cert_name(cert_name: str) -> str:
     if not CERT_NAME_RE.fullmatch(cert_name):
         raise ValueError(f"Invalid certificate name: {cert_name!r}")
     return cert_name
+
+
+def _validate_numeric_id(value: str, label: str = "ID") -> str:
+    if not NUMERIC_ID_RE.fullmatch(value):
+        raise ValueError(f"Invalid {label}: {value!r} (expected ASCII digits only)")
+    return value
+
+
+def _validate_ref_name(value: str, label: str = "ref") -> str:
+    if not value or value.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in value):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    return value
+
+
+def _validate_worktree_path(raw_path: str) -> Path:
+    worktrees_root = (REPO_ROOT / ".agent-worktrees").resolve()
+    candidate = Path(raw_path)
+    target = candidate.resolve() if candidate.is_absolute() else (REPO_ROOT / candidate).resolve()
+    if target == worktrees_root or not target.is_relative_to(worktrees_root):
+        raise ValueError(
+            f"Refusing worktree path outside {worktrees_root}: {raw_path!r} (resolved to {target})"
+        )
+    return target
+
+
+def _current_branch(cwd: Path) -> str:
+    return run(["git", "branch", "--show-current"], cwd=cwd, capture=True).stdout.strip()
 
 
 def _redact_cmd(cmd: list[str]) -> str:
@@ -477,6 +526,8 @@ def cmd_pr_create(
     body_file: Path,
     files: list[str] | None = None,
 ) -> int:
+    _validate_ref_name(branch, "branch")
+    _validate_ref_name(base, "base")
     if commit_msg:
         if files:
             _assert_no_forbidden_paths(files)
@@ -494,7 +545,7 @@ def cmd_pr_create(
             raise
         run(["git", "status", "--short"], cwd=worktree, capture=True)
         run(["git", "commit", "-m", commit_msg], cwd=worktree, capture=True)
-        run(["git", "push", "-u", "origin", branch], cwd=worktree, capture=True)
+    run(["git", "push", "-u", "origin", branch], cwd=worktree, capture=True)
     body = body_file.read_text(encoding="utf-8")
     res = run(
         [
@@ -533,15 +584,92 @@ def cmd_check_pr(prs: list[str]) -> int:
     return 0
 
 
-def cmd_merge_pr(pr: str, mode: str, delete_branch: bool, worktree: str | None) -> int:
-    cmd = ["gh", "pr", "merge", pr, "--repo", GH_REPO, f"--{mode}"]
-    if delete_branch:
-        cmd.append("--delete-branch")
-    run(cmd, capture=True)
+def cmd_merge_pr(prs: list[str], mode: str, delete_branch: bool, worktree: str | None) -> int:
+    merge_mode = MergeMode(mode)
+    validated_prs = [_validate_numeric_id(pr, "PR number") for pr in prs]
+    if not validated_prs:
+        raise ValueError("At least one PR number is required")
+    if worktree and len(validated_prs) > 1:
+        raise ValueError("--worktree can only be used when merging a single PR")
+    for pr in validated_prs:
+        cmd = ["gh", "pr", "merge", pr, "--repo", GH_REPO, f"--{merge_mode.value}"]
+        if delete_branch:
+            cmd.append("--delete-branch")
+        run(cmd, capture=True)
     if worktree:
         run(["git", "worktree", "remove", worktree], cwd=REPO_ROOT, capture=True)
     run(["git", "fetch", "origin", "develop", "main", "--tags"], cwd=REPO_ROOT, capture=True)
     return 0
+
+
+def _fast_forward_develop() -> int:
+    run(["git", "fetch", "origin", "develop"], cwd=REPO_ROOT, capture=True)
+    run(["git", "merge", "--ff-only", "origin/develop"], cwd=REPO_ROOT, capture=True)
+    return 0
+
+
+def cmd_sync_develop() -> int:
+    current_branch = _current_branch(REPO_ROOT)
+    if current_branch != "develop":
+        print(
+            f"Refusing sync-develop: {REPO_ROOT} is on {current_branch!r}, expected 'develop'",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+    return _fast_forward_develop()
+
+
+def cmd_cleanup(worktrees: list[str], delete_branches: bool) -> int:
+    targets = [_validate_worktree_path(raw) for raw in worktrees]
+    branches_to_delete: list[str] = []
+    for target in targets:
+        if not target.exists():
+            print(f"Skipping missing worktree path: {target}", flush=True)
+            continue
+        if delete_branches:
+            br_res = run(["git", "branch", "--show-current"], cwd=target, capture=True, check=False)
+            branch = br_res.stdout.strip()
+            if branch and branch not in PROTECTED_BRANCHES and branch not in branches_to_delete:
+                branches_to_delete.append(branch)
+        run(["git", "worktree", "remove", "--force", str(target)], cwd=REPO_ROOT, capture=True)
+    if delete_branches:
+        for branch in branches_to_delete:
+            run(["git", "branch", "-d", branch], cwd=REPO_ROOT, capture=True)
+    if _current_branch(REPO_ROOT) == "develop":
+        return _fast_forward_develop()
+    return 0
+
+
+def cmd_gh_read(
+    action: str,
+    *,
+    state: str = IssueState.OPEN.value,
+    limit: int = 30,
+    target: str | None = None,
+) -> int:
+    gh_action = GhReadAction(action)
+    if gh_action is GhReadAction.ISSUES:
+        issue_state = IssueState(state)
+        if limit <= 0:
+            raise ValueError(f"Invalid limit: {limit!r} (must be positive)")
+        cmd = ["gh", "issue", "list", "--repo", GH_REPO, "--state", issue_state.value, "--limit", str(limit)]
+    elif gh_action is GhReadAction.ISSUE:
+        num = _validate_numeric_id(target or "", "issue number")
+        cmd = ["gh", "issue", "view", num, "--repo", GH_REPO]
+    elif gh_action is GhReadAction.CHECKS:
+        pr = _validate_numeric_id(target or "", "PR number")
+        cmd = ["gh", "pr", "checks", pr, "--repo", GH_REPO]
+    elif gh_action is GhReadAction.FAILED_LOGS:
+        run_id = _validate_numeric_id(target or "", "run ID")
+        cmd = ["gh", "run", "view", run_id, "--repo", GH_REPO, "--log-failed"]
+    elif gh_action is GhReadAction.RERUN_FAILED:
+        run_id = _validate_numeric_id(target or "", "run ID")
+        cmd = ["gh", "run", "rerun", run_id, "--repo", GH_REPO, "--failed"]
+    else:
+        raise ValueError(f"Unsupported gh-read action: {action!r}")
+    res = run(cmd, capture=True, check=False)
+    return res.returncode
 
 
 def cmd_worktree_add(pairs: list[str], base: str) -> int:
@@ -631,10 +759,39 @@ def main() -> int:
     p_chk.add_argument("prs", nargs="+")
 
     p_mrg = sub.add_parser("merge-pr")
-    p_mrg.add_argument("pr")
-    p_mrg.add_argument("--mode", choices=("squash", "merge"), default="squash")
+    p_mrg.add_argument("prs", nargs="+")
+    p_mrg.add_argument("--mode", choices=[m.value for m in MergeMode], default=MergeMode.SQUASH.value)
     p_mrg.add_argument("--delete-branch", action="store_true")
     p_mrg.add_argument("--worktree", default=None)
+
+    sub.add_parser("sync-develop")
+
+    p_cln = sub.add_parser("cleanup")
+    p_cln.add_argument("--worktrees", nargs="+", required=True)
+    p_cln.add_argument("--delete-branches", action="store_true")
+
+    p_ghr = sub.add_parser("gh-read")
+    ghr_sub = p_ghr.add_subparsers(dest="gh_action", required=True)
+
+    p_ghr_issues = ghr_sub.add_parser(GhReadAction.ISSUES.value)
+    p_ghr_issues.add_argument(
+        "--state",
+        choices=[s.value for s in IssueState],
+        default=IssueState.OPEN.value,
+    )
+    p_ghr_issues.add_argument("--limit", type=int, default=30)
+
+    p_ghr_issue = ghr_sub.add_parser(GhReadAction.ISSUE.value)
+    p_ghr_issue.add_argument("num")
+
+    p_ghr_checks = ghr_sub.add_parser(GhReadAction.CHECKS.value)
+    p_ghr_checks.add_argument("pr")
+
+    p_ghr_logs = ghr_sub.add_parser(GhReadAction.FAILED_LOGS.value)
+    p_ghr_logs.add_argument("run_id")
+
+    p_ghr_rerun = ghr_sub.add_parser(GhReadAction.RERUN_FAILED.value)
+    p_ghr_rerun.add_argument("run_id")
 
     p_wt = sub.add_parser("worktree-add")
     p_wt.add_argument("pairs", nargs="+", help="branch:path")
@@ -676,7 +833,22 @@ def main() -> int:
     if args.cmd == "check-pr":
         return cmd_check_pr(args.prs)
     if args.cmd == "merge-pr":
-        return cmd_merge_pr(args.pr, args.mode, args.delete_branch, args.worktree)
+        return cmd_merge_pr(args.prs, args.mode, args.delete_branch, args.worktree)
+    if args.cmd == "sync-develop":
+        return cmd_sync_develop()
+    if args.cmd == "cleanup":
+        return cmd_cleanup(args.worktrees, args.delete_branches)
+    if args.cmd == "gh-read":
+        if args.gh_action == GhReadAction.ISSUES.value:
+            return cmd_gh_read(args.gh_action, state=args.state, limit=args.limit)
+        target_val = (
+            args.num
+            if args.gh_action == GhReadAction.ISSUE.value
+            else args.pr
+            if args.gh_action == GhReadAction.CHECKS.value
+            else args.run_id
+        )
+        return cmd_gh_read(args.gh_action, target=target_val)
     if args.cmd == "worktree-add":
         return cmd_worktree_add(args.pairs, args.base)
     if args.cmd == "bump":

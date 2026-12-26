@@ -1455,7 +1455,7 @@ class DispatcherLifecycleMixin(_WorkBoardDispatcherBase):
             if capability == "guardian-routine.v1":
                 from src.workflows.routines import routine_service
 
-                result = await routine_service.cancel_invocation_job_tree(
+                routine_results = await routine_service.cancel_invocation_job_tree(
                     _text(attempt.workflow_run_id),
                     routine_id=_text(inputs["routine_id"]),
                     owner_principal_id=task.owner_principal_id,
@@ -1467,10 +1467,10 @@ class DispatcherLifecycleMixin(_WorkBoardDispatcherBase):
                 # remain running or carry an unresolved effect.  Preserve only
                 # safe projections and let the common tree readback perform its
                 # independent second check.
-                if not isinstance(result, list) or not result:
+                if not isinstance(routine_results, list) or not routine_results:
                     return receipts, False
                 proven = True
-                for item in result:
+                for item in routine_results:
                     if not isinstance(item, Mapping):
                         proven = False
                         continue

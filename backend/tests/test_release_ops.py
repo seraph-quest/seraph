@@ -386,6 +386,7 @@ def test_gh_read_is_read_only_and_rerun_failed_is_separate(
 
     assert release_ops.cmd_gh_read("issues", state="closed", limit=15) == 0
     assert release_ops.cmd_gh_read("issue", target="42") == 0
+    assert release_ops.cmd_gh_read("issue", target="42", comments=True) == 0
     assert release_ops.cmd_gh_read("checks", target="77") == 0
     assert release_ops.cmd_gh_read("failed-logs", target="123456") == 0
     assert release_ops.cmd_gh_rerun_failed("123456") == 0
@@ -393,9 +394,93 @@ def test_gh_read_is_read_only_and_rerun_failed_is_separate(
     assert calls == [
         ["gh", "issue", "list", "--repo", release_ops.GH_REPO, "--state", "closed", "--limit", "15"],
         ["gh", "issue", "view", "42", "--repo", release_ops.GH_REPO],
+        ["gh", "issue", "view", "42", "--repo", release_ops.GH_REPO, "--comments"],
         ["gh", "pr", "checks", "77", "--repo", release_ops.GH_REPO],
         ["gh", "run", "view", "123456", "--repo", release_ops.GH_REPO, "--log-failed"],
         ["gh", "run", "rerun", "123456", "--repo", release_ops.GH_REPO, "--failed"],
+    ]
+
+
+def test_gh_read_rejects_comments_for_non_issue_actions(
+    release_ops: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(release_ops, "run", lambda cmd, **kwargs: calls.append(cmd) or _completed(cmd))
+
+    for action, target in (("issues", None), ("checks", "77"), ("failed-logs", "123456")):
+        with pytest.raises(ValueError, match="comments is only supported for gh-read issue"):
+            release_ops.cmd_gh_read(action, target=target, comments=True)
+
+    assert calls == []
+
+
+def test_redact_cmd_redacts_comment_flags(release_ops: ModuleType) -> None:
+    assert (
+        release_ops._redact_cmd(["gh", "issue", "close", "42", "--comment", "sensitive note"])
+        == "gh issue close 42 --comment [REDACTED]"
+    )
+    assert (
+        release_ops._redact_cmd(["gh", "issue", "close", "42", "--comment=sensitive note"])
+        == "gh issue close 42 --comment=[REDACTED]"
+    )
+
+
+def test_issue_close_validates_id_and_comment_file(
+    release_ops: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        return _completed(cmd)
+
+    monkeypatch.setattr(release_ops, "run", fake_run)
+
+    comment_file = tmp_path / "close.md"
+    comment_file.write_text("Verified fixed on develop.\n", encoding="utf-8")
+
+    for bad_id in ("", "--help", "abc", "123;id", "١٢"):
+        with pytest.raises(ValueError, match="Invalid issue number"):
+            release_ops.cmd_issue_close(bad_id, comment_file)
+
+    with pytest.raises(FileNotFoundError, match="comment file not found"):
+        release_ops.cmd_issue_close("42", tmp_path / "missing.md")
+
+    symlink_file = tmp_path / "link.md"
+    symlink_file.symlink_to(comment_file)
+    with pytest.raises(ValueError, match="symlink"):
+        release_ops.cmd_issue_close("42", symlink_file)
+
+    with pytest.raises(ValueError, match="regular file"):
+        release_ops.cmd_issue_close("42", tmp_path)
+
+    secret_file = tmp_path / ".env"
+    secret_file.write_text("SECRET=value\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="sensitive/secret"):
+        release_ops.cmd_issue_close("42", secret_file)
+
+    oversize_file = tmp_path / "oversize.md"
+    oversize_file.write_bytes(b"x" * (release_ops.ISSUE_CLOSE_COMMENT_MAX_BYTES + 1))
+    with pytest.raises(ValueError, match="exceeds"):
+        release_ops.cmd_issue_close("42", oversize_file)
+
+    empty_file = tmp_path / "empty.md"
+    empty_file.write_text("   \n\t ", encoding="utf-8")
+    with pytest.raises(ValueError, match="empty"):
+        release_ops.cmd_issue_close("42", empty_file)
+
+    assert calls == []
+
+    assert release_ops.cmd_issue_close("42", comment_file) == 0
+    assert calls == [
+        [
+            "gh", "issue", "close", "42",
+            "--repo", release_ops.GH_REPO,
+            "--comment=Verified fixed on develop.\n",
+        ],
     ]
 
 
@@ -737,7 +822,12 @@ def test_main_argparse_dispatch_smoke(
     monkeypatch.setattr(
         release_ops,
         "cmd_gh_read",
-        lambda action, state="open", limit=30, target=None: dispatched.append(("gh-read", action, state, limit, target)) or 0,
+        lambda action, state="open", limit=30, target=None, comments=False: dispatched.append(("gh-read", action, state, limit, target, comments)) or 0,
+    )
+    monkeypatch.setattr(
+        release_ops,
+        "cmd_issue_close",
+        lambda num, comment_file: dispatched.append(("issue-close", num, comment_file)) or 0,
     )
     monkeypatch.setattr(
         release_ops,
@@ -770,10 +860,15 @@ def test_main_argparse_dispatch_smoke(
         lambda version, bump_wt, nf, out, **kw: dispatched.append(("ship-finish", version, bump_wt, nf, out, kw)) or 0,
     )
 
+    comment_file = tmp_path / "comment.md"
+    comment_file.write_text("Done.\n", encoding="utf-8")
+
     for argv in (
         ["release_ops.py", "gh-read", "issues", "--state", "all", "--limit", "10"],
+        ["release_ops.py", "gh-read", "issue", "42", "--comments"],
         ["release_ops.py", "gh-read", "checks", "88"],
         ["release_ops.py", "gh-rerun-failed", "99999"],
+        ["release_ops.py", "issue-close", "42", "--comment-file", str(comment_file)],
         ["release_ops.py", "merge-pr", "10", "11", "--mode", "merge"],
         ["release_ops.py", "cleanup", "--worktrees", ".agent-worktrees/a", "--force"],
         ["release_ops.py", "sync-develop"],
@@ -791,14 +886,18 @@ def test_main_argparse_dispatch_smoke(
     assert [d[0] for d in dispatched] == [
         "gh-read",
         "gh-read",
+        "gh-read",
         "gh-rerun-failed",
+        "issue-close",
         "merge-pr",
         "cleanup",
         "sync-develop",
         "ship-prepare",
         "ship-finish",
     ]
-    assert dispatched[0] == ("gh-read", "issues", "all", 10, None)
-    assert dispatched[1] == ("gh-read", "checks", "open", 30, "88")
-    assert dispatched[2] == ("gh-rerun-failed", "99999")
-    assert dispatched[4] == ("cleanup", [".agent-worktrees/a"], False, True)
+    assert dispatched[0] == ("gh-read", "issues", "all", 10, None, False)
+    assert dispatched[1] == ("gh-read", "issue", "open", 30, "42", True)
+    assert dispatched[2] == ("gh-read", "checks", "open", 30, "88", False)
+    assert dispatched[3] == ("gh-rerun-failed", "99999")
+    assert dispatched[4] == ("issue-close", "42", comment_file)
+    assert dispatched[6] == ("cleanup", [".agent-worktrees/a"], False, True)

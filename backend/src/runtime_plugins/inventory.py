@@ -469,7 +469,9 @@ OWNERS = (*OWNERS,
 # consent is current.
 OWNERS = (*OWNERS,
     *_owned("seraph.observer.v1", "seraph-edge", {
-           "src.api.observer:router": "router", "src.api.selected_context:router": "router",
+           "src.api.observer:router": "router",
+           "src.api.observer_artifacts:router": "router",
+           "src.api.selected_context:router": "router",
            # The daemon-pairing consent read, off the event loop (#1209).
            "src.runtime_plugins.adapters:_daemon_ingest_consent": "thread",
            "src.observer.local_capture_upload:_enforce_store_cap": "thread",

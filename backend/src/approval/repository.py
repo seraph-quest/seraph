@@ -459,12 +459,18 @@ _EXACT_PAYLOAD_APPROVAL_TOOLS = EXACT_PAYLOAD_APPROVAL_TOOLS
 
 
 def _check_connector_send_decision(row: ApprovalRequest, decision: str, expected_payload_digest: str | None) -> None:
-    """Refuse approving an exact-payload send/write without the exact payload digest the operator was shown."""
-    if decision != "approved" or row.tool_name not in _EXACT_PAYLOAD_APPROVAL_TOOLS:
+    """Refuse approving an exact-payload send/write/browser action without the exact payload digest."""
+    if decision != "approved":
+        return
+    details = _approval_details(row)
+    if (
+        row.tool_name not in _EXACT_PAYLOAD_APPROVAL_TOOLS
+        and details.get("require_exact_payload_digest") is not True
+    ):
         return
     if not isinstance(expected_payload_digest, str) or not expected_payload_digest:
         raise ValueError("connector_send_payload_digest_required")
-    bound = _approval_details(row).get("payload_digest")
+    bound = details.get("payload_digest")
     if not isinstance(bound, str) or not hmac.compare_digest(bound, expected_payload_digest):
         raise ValueError("connector_send_payload_digest_mismatch")
 

@@ -18,6 +18,7 @@ from src.api.chat import _begin_rest_revocation_watch, _end_rest_revocation_watc
 from src.auth.cancellation import RuntimeRevokedError, assert_runtime_not_revoked
 from src.auth.service import auth_enabled, bind_operator_principal, local_no_login_active
 from src.browser.sessions import browser_session_runtime
+from src.nodes.mesh import BrowserEdgeRelayDispatchRequest
 from src.extensions.browser_providers import list_browser_provider_inventory
 from src.extensions.registry import ExtensionRegistry, default_manifest_roots_for_workspace
 from src.extensions.state import connector_enabled_overrides, load_extension_state_payload
@@ -704,8 +705,9 @@ async def open_dedicated_browser_profile_session(request: Request):
     from src.browser.dedicated_profile import dedicated_browser_profile_service
 
     owner = _interaction_owner(request)
-    return _call_dedicated_profile(
-        lambda: dedicated_browser_profile_service.open_session(owner.principal_id, owner.session_id)
+    return await asyncio.to_thread(
+        _call_dedicated_profile,
+        lambda: dedicated_browser_profile_service.open_session(owner.principal_id, owner.session_id),
     )
 
 
@@ -714,12 +716,13 @@ async def kill_switch_dedicated_browser_profile(request: Request, body: Dedicate
     from src.browser.dedicated_profile import dedicated_browser_profile_service
 
     owner = _interaction_owner(request)
-    return _call_dedicated_profile(
+    return await asyncio.to_thread(
+        _call_dedicated_profile,
         lambda: dedicated_browser_profile_service.activate_kill_switch(
             owner.principal_id,
             owner.session_id,
             expected_revision=body.expected_revision,
-        )
+        ),
     )
 
 
@@ -742,12 +745,13 @@ async def revoke_dedicated_browser_profile(request: Request, body: DedicatedProf
     from src.browser.dedicated_profile import dedicated_browser_profile_service
 
     owner = _interaction_owner(request)
-    return _call_dedicated_profile(
+    return await asyncio.to_thread(
+        _call_dedicated_profile,
         lambda: dedicated_browser_profile_service.revoke(
             owner.principal_id,
             owner.session_id,
             expected_revision=body.expected_revision,
-        )
+        ),
     )
 
 
@@ -848,3 +852,174 @@ async def resolve_dedicated_browser_profile_handoff(
         )
     except BrowserPhoneHandoffError as exc:
         raise HTTPException(exc.status_code, detail={"code": exc.code}) from None
+
+
+# ─── Mac Edge Relay (dsh-browser-agent) dispatch (#1316) ────────────────────
+
+_URL_ARG_KEY_PARTS = ("url", "uri", "href", "origin", "endpoint")
+_NON_HTTP_SCHEME_PREFIXES = ("file://", "ftp://", "ws://", "wss://", "javascript:", "data:")
+_MAX_URL_SCAN_DEPTH = 8
+_MAX_URL_SCAN_NODES = 256
+
+
+def _validate_edge_relay_arguments_urls(
+    arguments: object,
+    *,
+    allowed_origins: tuple[str, ...],
+) -> None:
+    """Recursively enforce ``site_policy.py`` and profile ``allowed_origins`` on URL-bearing args."""
+    from src.security.site_policy import evaluate_site_access
+    from src.tools.browser_tool import _normalize_request_origin
+
+    normalized_allowlist = {_normalize_request_origin(origin) for origin in allowed_origins if origin}
+    visited_nodes = 0
+
+    def _walk(value: object, *, key_hint: str, depth: int) -> None:
+        nonlocal visited_nodes
+        visited_nodes += 1
+        if depth > _MAX_URL_SCAN_DEPTH or visited_nodes > _MAX_URL_SCAN_NODES:
+            raise HTTPException(400, detail={"code": "browser_edge_relay_arguments_too_complex"})
+        if isinstance(value, dict):
+            for k, v in value.items():
+                _walk(v, key_hint=str(k).strip().lower(), depth=depth + 1)
+            return
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                _walk(item, key_hint=key_hint, depth=depth + 1)
+            return
+        if not isinstance(value, str):
+            return
+        stripped = value.strip()
+        if not stripped:
+            return
+        lower = stripped.lower()
+        is_url_key = any(part in key_hint for part in _URL_ARG_KEY_PARTS)
+        looks_like_url = (
+            lower.startswith(("http://", "https://"))
+            or lower.startswith(_NON_HTTP_SCHEME_PREFIXES)
+            or "://" in lower
+        )
+        if not (is_url_key or looks_like_url):
+            return
+        if not lower.startswith(("http://", "https://")):
+            raise HTTPException(403, detail={"code": "browser_edge_relay_url_blocked"})
+        decision = evaluate_site_access(stripped, resolve_dns=True)
+        if not decision.allowed:
+            raise HTTPException(403, detail={"code": "browser_edge_relay_url_blocked"})
+        origin = _normalize_request_origin(stripped)
+        if not origin:
+            raise HTTPException(403, detail={"code": "browser_edge_relay_url_blocked"})
+        if normalized_allowlist and origin not in normalized_allowlist:
+            raise HTTPException(403, detail={"code": "browser_edge_relay_origin_not_allowed"})
+
+    _walk(arguments, key_hint="", depth=0)
+
+
+@router.get("/browser/edge-relay")
+async def get_browser_edge_relay_status(
+    request: Request,
+    response: Response,
+):
+    from src.browser.dedicated_profile import (
+        DedicatedBrowserProfileState,
+        dedicated_browser_profile_service,
+    )
+    from src.nodes.mesh import build_browser_edge_relay_status
+
+    operator = _dedicated_profile_operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    profile = dedicated_browser_profile_service.inspect(
+        operator.principal.principal_id,
+        operator.session_id,
+    )
+    status = build_browser_edge_relay_status(
+        operator,
+        kill_switch_active=bool(profile.get("kill_switch_active")),
+        profile_revoked=profile.get("state") == DedicatedBrowserProfileState.REVOKED.value,
+        profile_state=str(profile.get("state") or DedicatedBrowserProfileState.DISABLED.value),
+    )
+    return status.model_dump(mode="json")
+
+
+@router.post("/browser/edge-relay/dispatch")
+async def dispatch_browser_edge_relay(
+    request: Request,
+    response: Response,
+    body: BrowserEdgeRelayDispatchRequest,
+):
+    from src.browser.dedicated_profile import (
+        DedicatedBrowserProfileState,
+        dedicated_browser_profile_service,
+    )
+    from src.nodes.mesh import (
+        BROWSER_EDGE_RELAY_SERVER,
+        MeshDispatchAction,
+        MeshError,
+        MeshNodeStatus,
+        NodeCapabilityState,
+        build_browser_edge_relay_status,
+        dispatch_to_mesh_node,
+    )
+
+    operator = _dedicated_profile_operator(request)
+    response.headers["Cache-Control"] = "no-store"
+
+    if body.server_name != BROWSER_EDGE_RELAY_SERVER:
+        raise HTTPException(403, detail={"code": "browser_edge_server_forbidden"})
+
+    profile = dedicated_browser_profile_service.inspect(
+        operator.principal.principal_id,
+        operator.session_id,
+    )
+    profile_revoked = profile.get("state") == DedicatedBrowserProfileState.REVOKED.value
+    kill_switch_active = bool(profile.get("kill_switch_active"))
+    if profile_revoked:
+        raise HTTPException(409, detail={"code": "browser_profile_revoked"})
+    if kill_switch_active:
+        raise HTTPException(409, detail={"code": "browser_profile_kill_switch_active"})
+    if profile.get("paused_handoff_id"):
+        raise HTTPException(409, detail={"code": "browser_profile_paused_for_handoff"})
+
+    relay_status = build_browser_edge_relay_status(
+        operator,
+        kill_switch_active=kill_switch_active,
+        profile_revoked=profile_revoked,
+        profile_state=str(profile.get("state") or DedicatedBrowserProfileState.DISABLED.value),
+    )
+    if not relay_status.paired_browser_nodes:
+        raise HTTPException(503, detail={"code": "no_paired_browser_edge_node"})
+    matched_node = next(
+        (node for node in relay_status.paired_browser_nodes if node.node_id == body.node_id),
+        None,
+    )
+    if matched_node is None:
+        raise HTTPException(403, detail={"code": "browser_edge_node_capability_missing"})
+    if matched_node.status is not MeshNodeStatus.ONLINE:
+        raise HTTPException(409, detail={"code": "browser_edge_node_offline"})
+    if not matched_node.can_dispatch:
+        raise HTTPException(403, detail={"code": "node_dispatch_forbidden"})
+    if matched_node.browser_capability_state is not NodeCapabilityState.READY:
+        raise HTTPException(409, detail={"code": "browser_edge_node_capability_not_ready"})
+    if not relay_status.available:
+        raise HTTPException(
+            409,
+            detail={"code": relay_status.blocked_reason or "browser_edge_relay_unavailable"},
+        )
+
+    allowed_origins = tuple(str(o) for o in (profile.get("allowed_origins") or []) if isinstance(o, str))
+    _validate_edge_relay_arguments_urls(body.arguments, allowed_origins=allowed_origins)
+
+    try:
+        result = await dispatch_to_mesh_node(
+            operator,
+            body.node_id,
+            action=MeshDispatchAction.MCP_TOOL,
+            tool_name=body.tool_name,
+            server_name=body.server_name,
+            arguments=body.arguments,
+            confirmed=body.confirmed,
+            idempotency_key=body.idempotency_key,
+        )
+    except MeshError as exc:
+        raise HTTPException(exc.status_code, detail={"code": exc.code}) from None
+    return result.to_dict()

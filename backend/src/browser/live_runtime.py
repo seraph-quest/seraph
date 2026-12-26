@@ -9,8 +9,10 @@ from enum import Enum
 import hashlib
 import json
 import logging
+from pathlib import Path
 import threading
 from typing import Any, Awaitable, Callable, Coroutine, Protocol
+import uuid
 
 from config.settings import settings
 from src.security.site_policy import evaluate_site_access
@@ -129,6 +131,25 @@ class _LaunchedPage:
 
 class PageFactory(Protocol):
     async def __call__(self, url: str) -> _LaunchedPage: ...
+
+
+class DedicatedPageFactory(Protocol):
+    async def __call__(
+        self,
+        profile_dir: Path,
+        *,
+        executable_path: str | None = None,
+    ) -> _LaunchedPage: ...
+
+
+@dataclass
+class _DedicatedSessionEntry:
+    owner_tag: str
+    session_id: str
+    profile_dir: Path
+    allowed_origins: tuple[str, ...]
+    handle: _LaunchedPage
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 @dataclass
@@ -350,6 +371,65 @@ async def _default_playwright_page_factory(url: str) -> _LaunchedPage:
         ) from exc
 
 
+async def _launch_dedicated_persistent_page(
+    profile_dir: Path,
+    *,
+    executable_path: str | None = None,
+) -> _LaunchedPage:
+    """Launch a persistent Chromium context bound strictly to ``profile_dir``.
+
+    Never imports cookies or storage from the operator's main browser profile.
+    """
+    try:
+        from playwright.async_api import async_playwright
+    except Exception as exc:  # pragma: no cover - playwright missing
+        raise LiveBrowserError(
+            LiveBrowserErrorCode.CHROMIUM_UNAVAILABLE,
+            "Error: Playwright is not available in this runtime.",
+        ) from exc
+
+    playwright = await async_playwright().start()
+    context = None
+    page = None
+    try:
+        launch_kwargs: dict[str, Any] = {
+            "user_data_dir": str(profile_dir),
+            "headless": True,
+            "chromium_sandbox": True,
+            "accept_downloads": False,
+            "service_workers": "block",
+            "permissions": [],
+        }
+        if executable_path:
+            launch_kwargs["executable_path"] = executable_path
+        context = await playwright.chromium.launch_persistent_context(**launch_kwargs)
+        existing_pages = getattr(context, "pages", None)
+        if isinstance(existing_pages, list) and existing_pages:
+            page = existing_pages[0]
+        else:
+            page = await context.new_page()
+        return _LaunchedPage(page=page, context=context, browser=None, playwright=playwright)
+    except BaseException as exc:
+        for obj, method in ((page, "close"), (context, "close"), (playwright, "stop")):
+            if obj is not None and hasattr(obj, method):
+                try:
+                    await asyncio.wait_for(getattr(obj, method)(), timeout=CLOSE_TIMEOUT_SECONDS)
+                except Exception:
+                    pass
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        msg = str(exc)
+        if "Executable doesn't exist" in msg or "playwright install" in msg.lower():
+            raise LiveBrowserError(
+                LiveBrowserErrorCode.CHROMIUM_UNAVAILABLE,
+                "Error: Chromium browser executable is not installed. Run `uv run playwright install chromium`.",
+            ) from exc
+        raise LiveBrowserError(
+            LiveBrowserErrorCode.RUNTIME_FAILED,
+            "Error: Failed to launch dedicated persistent Chromium browser.",
+        ) from exc
+
+
 class LiveBrowserRuntime:
     """In-memory owner of persistent interactive Playwright pages."""
 
@@ -357,11 +437,15 @@ class LiveBrowserRuntime:
         self,
         *,
         page_factory: PageFactory | None = None,
+        dedicated_page_factory: DedicatedPageFactory | None = None,
         max_sessions: int = MAX_LIVE_SESSIONS,
         max_sessions_per_owner: int = MAX_LIVE_SESSIONS_PER_OWNER,
         idle_ttl_seconds: float = IDLE_TTL_SECONDS,
     ) -> None:
         self._page_factory: PageFactory = page_factory or _default_playwright_page_factory
+        self._dedicated_page_factory: DedicatedPageFactory = (
+            dedicated_page_factory or _launch_dedicated_persistent_page
+        )
         self._max_sessions = max_sessions
         self._max_sessions_per_owner = max_sessions_per_owner
         self._idle_ttl_seconds = idle_ttl_seconds
@@ -371,16 +455,44 @@ class LiveBrowserRuntime:
         self._thread: threading.Thread | None = None
         self._generation: int = 0
         self._sessions: dict[tuple[str, str], _LiveSessionEntry] = {}
+        self._dedicated_sessions: dict[str, _DedicatedSessionEntry] = {}
         self._reserved_slots: dict[tuple[str, str], str] = {}
+        self._dedicated_reserved_slots: dict[str, str] = {}
         self._bg_tasks: set[asyncio.Task[object]] = set()
 
     def set_page_factory_for_tests(self, factory: PageFactory | None) -> None:
         self.close_all()
         self._page_factory = factory or _default_playwright_page_factory
 
+    def set_dedicated_page_factory_for_tests(self, factory: DedicatedPageFactory | None) -> None:
+        self.close_all()
+        self._dedicated_page_factory = factory or _launch_dedicated_persistent_page
+
     def has_session(self, *, owner_session_id: str, session_id: str) -> bool:
         with self._thread_lock:
             return (owner_session_id, session_id) in self._sessions
+
+    def has_dedicated_session(self, session_id: str) -> bool:
+        with self._thread_lock:
+            return session_id in self._dedicated_sessions
+
+    def peek_element(
+        self,
+        *,
+        owner_session_id: str,
+        session_id: str,
+        ref: str,
+    ) -> tuple[str, InteractiveElement] | None:
+        """Read-only lookup of current URL and interactive element for approval binding."""
+        with self._thread_lock:
+            entry = self._sessions.get((owner_session_id, session_id))
+            if entry is None:
+                return None
+            url = entry.current_url or entry.snapshot_url
+            element = entry.ref_map.get(ref.strip())
+            if element is None:
+                return None
+            return (url, element)
 
     def _ensure_loop_locked(self) -> tuple[asyncio.AbstractEventLoop, int]:
         if self._loop is not None and self._thread is not None and self._thread.is_alive():
@@ -511,6 +623,51 @@ class LiveBrowserRuntime:
                 await asyncio.wait_for(closer(), timeout=CLOSE_TIMEOUT_SECONDS)
             except Exception:
                 logger.warning("Failed closing custom browser resource", exc_info=True)
+
+    @staticmethod
+    def _is_benign_already_closed_error(exc: Exception) -> bool:
+        message = str(exc).lower()
+        return any(
+            marker in message
+            for marker in (
+                "target page, context or browser has been closed",
+                "target closed",
+                "browser has been closed",
+                "context has been closed",
+                "page has been closed",
+                "already closed",
+            )
+        )
+
+    async def _close_handle_strict(self, handle: _LaunchedPage) -> None:
+        """Close every resource on ``handle``, propagating unexpected failures."""
+        first_error: Exception | None = None
+        for obj, method in (
+            (handle.page, "close"),
+            (handle.context, "close"),
+            (handle.browser, "close"),
+            (handle.playwright, "stop"),
+        ):
+            if obj is not None and hasattr(obj, method):
+                try:
+                    await asyncio.wait_for(getattr(obj, method)(), timeout=CLOSE_TIMEOUT_SECONDS)
+                except Exception as exc:
+                    if self._is_benign_already_closed_error(exc):
+                        continue
+                    logger.warning("Failed closing dedicated browser resource via %s", method, exc_info=True)
+                    if first_error is None:
+                        first_error = exc
+        for closer in handle.closers:
+            try:
+                await asyncio.wait_for(closer(), timeout=CLOSE_TIMEOUT_SECONDS)
+            except Exception as exc:
+                if self._is_benign_already_closed_error(exc):
+                    continue
+                logger.warning("Failed closing custom dedicated browser resource", exc_info=True)
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
     async def _drain_bg_tasks(self) -> None:
         if not self._bg_tasks:
@@ -978,13 +1135,135 @@ class LiveBrowserRuntime:
                 raise
         return True
 
+    def open_dedicated_session(
+        self,
+        owner_tag: str,
+        profile_dir: Path,
+        allowed_origins: tuple[str, ...],
+    ) -> str:
+        """Open a persistent dedicated Chrome session enforcing ``allowed_origins``."""
+        if not str(owner_tag or "").strip():
+            raise LiveBrowserError(
+                LiveBrowserErrorCode.INVALID_ARGUMENT,
+                "Error: Dedicated browser session requires a non-empty owner_tag.",
+            )
+        if profile_dir.is_symlink():
+            raise LiveBrowserError(
+                LiveBrowserErrorCode.INVALID_ARGUMENT,
+                "Error: Dedicated browser profile directory must not be a symlink.",
+            )
+        origins = tuple(allowed_origins)
+        session_id = f"ded-sess-{uuid.uuid4().hex[:16]}"
+
+        async def _op() -> str:
+            with self._thread_lock:
+                total = len(self._dedicated_sessions) + len(self._dedicated_reserved_slots)
+                owner_count = sum(
+                    1 for entry in self._dedicated_sessions.values() if entry.owner_tag == owner_tag
+                )
+                owner_count += sum(
+                    1 for reserved_owner in self._dedicated_reserved_slots.values() if reserved_owner == owner_tag
+                )
+                if total >= self._max_sessions:
+                    raise LiveBrowserError(
+                        LiveBrowserErrorCode.SESSION_LIMIT,
+                        f"Error: Maximum dedicated browser sessions ({self._max_sessions}) reached; close one first.",
+                    )
+                if owner_count >= self._max_sessions_per_owner:
+                    raise LiveBrowserError(
+                        LiveBrowserErrorCode.SESSION_LIMIT,
+                        f"Error: Maximum dedicated browser sessions per operator ({self._max_sessions_per_owner}) reached.",
+                    )
+                self._dedicated_reserved_slots[session_id] = owner_tag
+                gen = self._generation
+            handle: _LaunchedPage | None = None
+            inserted = False
+            try:
+                handle = await self._dedicated_page_factory(profile_dir)
+                self._install_guards(handle)
+
+                async def _guarded_route(route: Any, request: Any) -> None:
+                    await _route_guarded_browser_request(
+                        route,
+                        request,
+                        allowed_origins=origins,
+                    )
+
+                if handle.context is not None and hasattr(handle.context, "route"):
+                    await handle.context.route("**/*", _guarded_route)
+                elif hasattr(handle.page, "route"):
+                    await handle.page.route("**/*", _guarded_route)
+
+                entry = _DedicatedSessionEntry(
+                    owner_tag=owner_tag,
+                    session_id=session_id,
+                    profile_dir=profile_dir,
+                    allowed_origins=origins,
+                    handle=handle,
+                )
+                with self._thread_lock:
+                    if self._generation != gen:
+                        raise LiveBrowserError(
+                            LiveBrowserErrorCode.RUNTIME_FAILED,
+                            "Error: Browser runtime shut down while opening dedicated session.",
+                        )
+                    self._dedicated_sessions[session_id] = entry
+                    inserted = True
+                return session_id
+            except BaseException:
+                if handle is not None and not inserted:
+                    await self._close_handle(handle)
+                    await self._drain_bg_tasks()
+                raise
+            finally:
+                with self._thread_lock:
+                    self._dedicated_reserved_slots.pop(session_id, None)
+
+        return self._run_coro(_op(), operation="open_dedicated")
+
+    def close_dedicated_session(self, session_id: str) -> None:
+        """Close a persistent dedicated session; propagates close failures.
+
+        Keeps the entry registered on close failure so a subsequent kill-switch
+        or revoke retry attempts teardown against the same live handle.
+        """
+        with self._thread_lock:
+            entry = self._dedicated_sessions.get(session_id)
+        if entry is None:
+            return None
+
+        async def _op() -> None:
+            async with entry.lock:
+                await self._close_handle_strict(entry.handle)
+            await self._drain_bg_tasks()
+
+        try:
+            self._run_coro(
+                _op(),
+                operation="close_dedicated",
+                timeout=CLOSE_TIMEOUT_SECONDS * 4,
+                spawn_loop=False,
+            )
+        except LiveBrowserError as exc:
+            if exc.code == LiveBrowserErrorCode.SESSION_NOT_FOUND:
+                with self._thread_lock:
+                    self._dedicated_sessions.pop(session_id, None)
+                return None
+            raise
+        with self._thread_lock:
+            self._dedicated_sessions.pop(session_id, None)
+        return None
+
     def close_all(self) -> None:
         with self._shutdown_lock:
             with self._thread_lock:
                 self._generation += 1
                 self._reserved_slots.clear()
+                self._dedicated_reserved_slots.clear()
                 entries = list(self._sessions.values())
                 self._sessions.clear()
+                dedicated_entries = list(self._dedicated_sessions.values())
+                self._dedicated_sessions.clear()
                 loop = self._loop
                 thread = self._thread
                 self._loop = None
@@ -999,11 +1278,16 @@ class LiveBrowserRuntime:
                         await self._close_handle(entry.handle)
                     except Exception:
                         logger.warning("Failed closing live browser session during shutdown", exc_info=True)
+                for ded_entry in dedicated_entries:
+                    try:
+                        await self._close_handle(ded_entry.handle)
+                    except Exception:
+                        logger.warning("Failed closing dedicated browser session during shutdown", exc_info=True)
                 await self._drain_bg_tasks()
 
             try:
                 future = asyncio.run_coroutine_threadsafe(_shutdown(), loop)
-                future.result(timeout=CLOSE_TIMEOUT_SECONDS * max(2, len(entries) + 1))
+                future.result(timeout=CLOSE_TIMEOUT_SECONDS * max(2, len(entries) + len(dedicated_entries) + 1))
             except Exception:
                 logger.warning("Timed out waiting for live browser shutdown", exc_info=True)
             finally:
@@ -1019,5 +1303,6 @@ live_browser_runtime = LiveBrowserRuntime()
 
 
 def reset_live_browser_runtime() -> None:
-    """Close all live sessions and restore default Playwright factory for test isolation."""
+    """Close all live sessions and restore default Playwright factories for test isolation."""
     live_browser_runtime.set_page_factory_for_tests(None)
+    live_browser_runtime.set_dedicated_page_factory_for_tests(None)

@@ -16,6 +16,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -58,6 +59,7 @@ FORBIDDEN_STAGE_RE = re.compile(
     r"(^|/)\.env($|\.)|\.sqlite(\d*)?$|\.pem$|\.key$",
     re.IGNORECASE,
 )
+ISSUE_CLOSE_COMMENT_MAX_BYTES = 64 * 1024
 
 
 class MergeMode(str, Enum):
@@ -174,9 +176,12 @@ def _redact_cmd(cmd: list[str]) -> str:
             redacted.append("[REDACTED]")
             redact_next = False
             continue
-        if token in ("-P", "--password"):
+        if token in ("-P", "--password", "--comment"):
             redacted.append(token)
             redact_next = True
+            continue
+        if token.startswith("--comment="):
+            redacted.append("--comment=[REDACTED]")
             continue
         if token.startswith("pass:"):
             redacted.append("pass:[REDACTED]")
@@ -812,14 +817,65 @@ def cmd_cleanup(worktrees: list[str], delete_branches: bool, *, force: bool = Fa
     return 0
 
 
+def cmd_issue_close(num: str, comment_file: Path) -> int:
+    validated_num = _validate_numeric_id(num, "issue number")
+    if comment_file.is_symlink():
+        raise ValueError(f"Refusing symlink issue close comment file: {comment_file}")
+    if FORBIDDEN_STAGE_RE.search(str(comment_file)) or FORBIDDEN_STAGE_RE.search(
+        str(comment_file.resolve())
+    ):
+        raise ValueError(f"Refusing sensitive/secret issue close comment file: {comment_file}")
+    try:
+        st = os.lstat(comment_file)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Issue close comment file not found: {comment_file}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Issue close comment path must be a regular file: {comment_file}")
+    if st.st_size > ISSUE_CLOSE_COMMENT_MAX_BYTES:
+        raise ValueError(
+            f"Issue close comment file exceeds {ISSUE_CLOSE_COMMENT_MAX_BYTES} bytes: {comment_file}"
+        )
+    fd = os.open(comment_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        opened_st = os.fstat(fd)
+        if not stat.S_ISREG(opened_st.st_mode):
+            raise ValueError(f"Issue close comment path must be a regular file: {comment_file}")
+        if opened_st.st_size > ISSUE_CLOSE_COMMENT_MAX_BYTES:
+            raise ValueError(
+                f"Issue close comment file exceeds {ISSUE_CLOSE_COMMENT_MAX_BYTES} bytes: {comment_file}"
+            )
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(ISSUE_CLOSE_COMMENT_MAX_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > ISSUE_CLOSE_COMMENT_MAX_BYTES:
+        raise ValueError(
+            f"Issue close comment file exceeds {ISSUE_CLOSE_COMMENT_MAX_BYTES} bytes: {comment_file}"
+        )
+    comment = raw.decode("utf-8")
+    if not comment.strip():
+        raise ValueError(f"Issue close comment file is empty: {comment_file}")
+    res = run(
+        ["gh", "issue", "close", validated_num, "--repo", GH_REPO, f"--comment={comment}"],
+        capture=True,
+        check=False,
+    )
+    return res.returncode
+
+
 def cmd_gh_read(
     action: str,
     *,
     state: str = IssueState.OPEN.value,
     limit: int = 30,
     target: str | None = None,
+    comments: bool = False,
 ) -> int:
     gh_action = GhReadAction(action)
+    if comments and gh_action is not GhReadAction.ISSUE:
+        raise ValueError("comments is only supported for gh-read issue")
     if gh_action is GhReadAction.ISSUES:
         issue_state = IssueState(state)
         validated_limit = _validate_positive_int(limit, "limit")
@@ -830,6 +886,8 @@ def cmd_gh_read(
     elif gh_action is GhReadAction.ISSUE:
         num = _validate_numeric_id(target or "", "issue number")
         cmd = ["gh", "issue", "view", num, "--repo", GH_REPO]
+        if comments:
+            cmd.append("--comments")
     elif gh_action is GhReadAction.CHECKS:
         pr = _validate_numeric_id(target or "", "PR number")
         cmd = ["gh", "pr", "checks", pr, "--repo", GH_REPO]
@@ -1053,6 +1111,10 @@ def main() -> int:
     p_ib = sub.add_parser("issue-batch")
     p_ib.add_argument("--file", required=True, type=Path)
 
+    p_ic = sub.add_parser("issue-close")
+    p_ic.add_argument("num")
+    p_ic.add_argument("--comment-file", required=True, type=Path)
+
     p_pr = sub.add_parser("pr-create")
     p_pr.add_argument("--worktree", required=True, type=Path)
     p_pr.add_argument("--branch", required=True)
@@ -1091,6 +1153,7 @@ def main() -> int:
 
     p_ghr_issue = ghr_sub.add_parser(GhReadAction.ISSUE.value)
     p_ghr_issue.add_argument("num")
+    p_ghr_issue.add_argument("--comments", action="store_true")
 
     p_ghr_checks = ghr_sub.add_parser(GhReadAction.CHECKS.value)
     p_ghr_checks.add_argument("pr")
@@ -1145,6 +1208,8 @@ def main() -> int:
         return cmd_deploy_local(args.tag)
     if args.cmd == "issue-batch":
         return cmd_issue_batch(args.file)
+    if args.cmd == "issue-close":
+        return cmd_issue_close(args.num, args.comment_file)
     if args.cmd == "pr-create":
         return cmd_pr_create(
             args.worktree,
@@ -1173,7 +1238,11 @@ def main() -> int:
             if args.gh_action == GhReadAction.CHECKS.value
             else args.run_id
         )
-        return cmd_gh_read(args.gh_action, target=target_val)
+        return cmd_gh_read(
+            args.gh_action,
+            target=target_val,
+            comments=bool(getattr(args, "comments", False)),
+        )
     if args.cmd == "gh-rerun-failed":
         return cmd_gh_rerun_failed(args.run_id)
     if args.cmd == "ship-prepare":

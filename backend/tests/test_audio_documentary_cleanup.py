@@ -280,7 +280,6 @@ async def test_corrupt_outer_header_is_bounded_before_any_body_or_file(historica
 
 
 def process_cleaner(database_url,workspace,values,mode,barrier,results):
-    settings.workspace_dir=workspace
     async def run():
         engine=create_database_engine(database_url)
         shadow_functions_newer_than_floor(engine)
@@ -318,7 +317,10 @@ def process_cleaner(database_url,workspace,values,mode,barrier,results):
             deleted=await doc.delete_successful(ModelFabricRepository(provider),Bundle.model_validate(values),automatic=False)
             results.put({'pid':os.getpid(),'deleted':int(deleted),'unknown':int(not deleted),'physical':physical,'unlinks':unlinks,'final_cas_rowcounts':final_cas})
         finally: await engine.dispose()
-    try: asyncio.run(run())
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(settings,'workspace_dir',workspace)
+            asyncio.run(run())
     except BaseException as exc: results.put({'pid':os.getpid(),'error':type(exc).__name__})
 
 

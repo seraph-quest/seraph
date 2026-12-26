@@ -84,6 +84,10 @@ export {
   type EntityWikiTabProps,
 } from "./components/EntityWikiTab";
 export {
+  KnowledgeGraphCanvas,
+  type KnowledgeGraphCanvasProps,
+} from "./components/KnowledgeGraphCanvas";
+export {
   ContextInspectorPanel,
   ContextNodeKind,
   ContextBlockKind,
@@ -92,6 +96,8 @@ export {
   type FoldedSpanItem,
   type ContextTurnBlockItem,
   type SessionContextStatePayload,
+  type UnfoldedSpanTurnItem,
+  type UnfoldedContextSpanPayload,
 } from "./components/ContextInspectorPanel";
 export {
   SkillDiffReviewer,
@@ -190,6 +196,7 @@ export {
 } from "./components/ProactiveReadinessCard";
 export {
   ResearchRoutinesPanel,
+  ResearchSourceStatus,
   DossierActionCardKind,
   DossierActionCardRiskTier,
   MarkdownBlockKind,
@@ -200,6 +207,7 @@ export {
   type SignalBlueprintInstance,
   type DailyResearchDossierItem,
   type DossierActionCardItem,
+  type SourceCollectionReceiptItem,
 } from "./components/ResearchRoutinesPanel";
 export * from "./lib/voiceCatalog";
 export * from "./lib/humanErrors";

@@ -10,6 +10,12 @@ from smolagents import tool
 from config.settings import settings
 from src.approval.runtime import get_current_session_id
 from src.audit.runtime import log_integration_event_sync, log_integration_timeout_event_sync
+from src.browser.dedicated_profile import (
+    BrowserApprovalActionKind,
+    EXACT_APPROVAL_REQUIRED_ACTIONS,
+    _normalize_origin_for_digest,
+    compute_browser_action_payload_digest,
+)
 from src.browser.live_runtime import (
     LiveBrowserAction,
     LiveBrowserError,
@@ -666,6 +672,60 @@ def _redact_interact_audit_arguments(arguments: dict[str, object]) -> dict[str, 
     return sanitized
 
 
+def _browser_interact_approval_context(arguments: dict[str, object]) -> dict[str, object] | None:
+    """Bind exact payload digest for sensitive browser actions (#1316)."""
+    raw_action = str(arguments.get("action") or "").strip().lower()
+    sid = str(arguments.get("session_id") or "").strip()
+    ref = str(arguments.get("ref") or "").strip()
+    submit_flag = bool(arguments.get("submit"))
+    owner_session_id = _require_owner_session_id() or ""
+
+    peeked = (
+        live_browser_runtime.peek_element(
+            owner_session_id=owner_session_id,
+            session_id=sid,
+            ref=ref,
+        )
+        if owner_session_id and sid and ref
+        else None
+    )
+    element = peeked[1] if peeked is not None else None
+    origin = peeked[0] if peeked is not None else ""
+    if not origin and owner_session_id and sid:
+        session_payload = browser_session_runtime.get_session(sid, owner_session_id=owner_session_id)
+        if isinstance(session_payload, dict):
+            origin = str(session_payload.get("url") or "")
+
+    effective_action_kind: str | None = None
+    if raw_action in EXACT_APPROVAL_REQUIRED_ACTIONS:
+        effective_action_kind = raw_action
+    elif submit_flag or (element is not None and element.is_submit):
+        effective_action_kind = BrowserApprovalActionKind.SUBMIT.value
+
+    if effective_action_kind is None:
+        return None
+
+    raw_value = "" if arguments.get("value") is None else str(arguments.get("value"))
+    value_sha256, value_bytes = _value_digest_fields(raw_value)
+    digest = compute_browser_action_payload_digest(
+        origin=origin,
+        action_kind=effective_action_kind,
+        target=ref,
+        value_sha256=value_sha256,
+        session_id=sid,
+        profile_id=owner_session_id,
+    )
+    return {
+        "origin": _normalize_origin_for_digest(origin),
+        "action_kind": effective_action_kind,
+        "target": ref,
+        "value_sha256": value_sha256,
+        "value_bytes": value_bytes,
+        "payload_digest": digest,
+        "require_exact_payload_digest": True,
+    }
+
+
 def _browser_session_admission(arguments: dict):
     """#1327: the browser seam admits only actions that touch a browser."""
     if str(arguments.get("action") or "list").strip().lower() not in _SEAM_ADMITTED_SESSION_ACTIONS:
@@ -677,4 +737,5 @@ def _browser_session_admission(arguments: dict):
 # admit live browser actions through these hooks.
 setattr(browser_session, "get_capability_admission", _browser_session_admission)
 setattr(browser_interact, "get_capability_admission", browser_call_admission)
+setattr(browser_interact, "get_approval_context", _browser_interact_approval_context)
 setattr(browser_interact, "get_audit_arguments", _redact_interact_audit_arguments)

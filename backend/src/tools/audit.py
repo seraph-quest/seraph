@@ -129,6 +129,15 @@ class AuditedTool(Tool):
             return payload
         return None
 
+    def get_audit_arguments(self, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        hook = getattr(self.wrapped_tool, "get_audit_arguments", None)
+        if not callable(hook):
+            return None
+        payload = hook(arguments)
+        if isinstance(payload, dict):
+            return payload
+        return None
+
     def __call__(self, *args, sanitize_inputs_outputs: bool = False, **kwargs):
         assert_runtime_not_revoked()
         session_id = get_current_session_id()

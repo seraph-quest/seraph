@@ -119,6 +119,24 @@ sandbox and `start_process` is refused
 Windows is blocked (`platform_unsupported`;
 [ADR-038](docs/implementation/decisions/038-agent-process-sandbox.md)).
 
+For a single-command local install, upgrade, or uninstall (validates Python
+3.12+, `uv`, and Node.js `^20.19.0 || ^22.12.0 || >=24.0.0` + `npm` without
+curl-piped downloads; preserves existing `.env.dev` and workspace data):
+
+```bash
+./scripts/install_local.sh --install --dry-run   # preview with zero mutations
+./scripts/install_local.sh --install             # create .env.dev (0600) if absent & sync backend
+./scripts/install_local.sh --upgrade             # atomic SQLite backup before syncing backend
+./scripts/install_local.sh --uninstall           # remove runtime caches; keep workspace & .env.dev
+```
+
+Pass `--skip-node-check` for backend-only headless installs. On macOS,
+`./scripts/install_local.sh --install-launchd` writes a loopback-only
+(`127.0.0.1`) `~/Library/LaunchAgents/quest.seraph.local.plist` with no
+embedded secrets and loads it via `launchctl` (remove with
+`--uninstall-launchd`; use `--launchd-dir <path>` to write without loading).
+The local installer does not claim signed binaries or remote auto-updates.
+
 Use `./manage.sh -e dev local run` for a foreground session, particularly in
 managed development shells. Stop with `./manage.sh -e dev local down`.
 Preserve your existing `.env.dev` when returning to an installed workspace.

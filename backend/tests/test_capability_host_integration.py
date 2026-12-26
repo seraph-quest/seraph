@@ -81,35 +81,36 @@ def _native_write_worker(journal: str, workspace: str, barrier, results) -> None
     from config.settings import settings as child_settings
     from src.extensions.capability_execution import CapabilityExecutionHost, CapabilityExecutionRequest
 
-    child_settings.workspace_dir = workspace
-    host = CapabilityExecutionHost(journal_path=journal)
-    principal = TrustPrincipal(
-        principal_id="operator:multi-process",
-        principal_type=PrincipalType.OPERATOR,
-        grants=(AuthorityGrant.CAPABILITY_EXECUTE,),
-        session_id="session:multi-process",
-    )
-    tokens = set_runtime_context(
-        "session:multi-process",
-        "off",
-        trust_principal=principal,
-    )
-    request = CapabilityExecutionRequest(
-        owner_principal_id="operator:multi-process",
-        capability_id="write_file",
-        capability_version="native-v1",
-        destination="workspace:multi-process.txt",
-        arguments={"file_path": "multi-process.txt", "content": "one\n"},
-        session_id="session:multi-process",
-        idempotency_key="same-request-key",
-    )
-    barrier.wait(timeout=10)
-    try:
-        results.put(host.execute(request).state)
-    except CapabilityExecutionError as exc:
-        results.put(exc.reason_code)
-    finally:
-        reset_runtime_context(tokens)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(child_settings, "workspace_dir", workspace)
+        host = CapabilityExecutionHost(journal_path=journal)
+        principal = TrustPrincipal(
+            principal_id="operator:multi-process",
+            principal_type=PrincipalType.OPERATOR,
+            grants=(AuthorityGrant.CAPABILITY_EXECUTE,),
+            session_id="session:multi-process",
+        )
+        tokens = set_runtime_context(
+            "session:multi-process",
+            "off",
+            trust_principal=principal,
+        )
+        request = CapabilityExecutionRequest(
+            owner_principal_id="operator:multi-process",
+            capability_id="write_file",
+            capability_version="native-v1",
+            destination="workspace:multi-process.txt",
+            arguments={"file_path": "multi-process.txt", "content": "one\n"},
+            session_id="session:multi-process",
+            idempotency_key="same-request-key",
+        )
+        barrier.wait(timeout=10)
+        try:
+            results.put(host.execute(request).state)
+        except CapabilityExecutionError as exc:
+            results.put(exc.reason_code)
+        finally:
+            reset_runtime_context(tokens)
 
 
 def test_request_and_effect_identity_is_stable_and_owner_scoped(tmp_path):

@@ -1,12 +1,13 @@
 import asyncio
 import logging
+import re
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from sqlalchemy.exc import SQLAlchemyError
 from pydantic import BaseModel, Field
 
 from src.agent.context_window import ContextTurnBlock, build_structured_context_window
-from src.agent.self_context import FoldedSpan, SessionContextGraph
+from src.agent.self_context import FoldedSpan, SessionContextGraph, unfold_span
 from src.agent.session import (
     SessionOwnerMismatchError,
     SessionNotFoundError,
@@ -82,6 +83,25 @@ class SessionContextStateResponse(BaseModel):
     graph: SessionContextGraph
     folded_spans: list[FoldedSpan]
     blocks: list[ContextTurnBlock]
+
+
+class UnfoldedSpanTurn(BaseModel):
+    turn_index: int
+    message_id: str | None = None
+    role: str
+    content: str
+    created_at: str | None = None
+    tool_used: str | None = None
+
+
+class SessionContextSpanUnfoldResponse(BaseModel):
+    session_id: str
+    span_id: str
+    turn_count: int
+    turns: list[UnfoldedSpanTurn]
+
+
+_SPAN_ID_RANGE_RE = re.compile(r"^span:(\d+)-(\d+):[0-9a-f]{12}$")
 
 
 def _require_operator_owner(request: Request) -> tuple[object, str]:
@@ -178,7 +198,8 @@ async def get_session_context_state(
 ):
     """Inspect deterministic Self-Context state (graph, folded spans, structured blocks) for a session."""
     response.headers["Cache-Control"] = "no-store"
-    _, owner_principal_id = _require_operator_owner(request)
+    operator, owner_principal_id = _require_operator_owner(request)
+    operator_session_id = str(getattr(operator, "session_id", "") or "").strip() or None
     try:
         await session_manager.get_for_ingress(
             session_id,
@@ -203,6 +224,11 @@ async def get_session_context_state(
         for msg in raw_messages
         if str(msg.get("role") or "").lower() in _CONTEXT_STATE_ALLOWED_ROLES
         and (msg.get("owner_principal_id") is None or msg.get("owner_principal_id") == owner_principal_id)
+        and (
+            operator_session_id is None
+            or msg.get("operator_session_id") is None
+            or msg.get("operator_session_id") == operator_session_id
+        )
     ]
     async with get_session() as db:
         secret_values = await load_readonly_redaction_values(db)
@@ -255,6 +281,114 @@ async def get_session_context_state(
 
     payload, _ = await asyncio.to_thread(_redact_and_build)
     return payload
+
+
+@router.get(
+    "/sessions/{session_id}/context-spans/{span_id}",
+    response_model=SessionContextSpanUnfoldResponse,
+)
+async def get_session_context_span(
+    session_id: str,
+    span_id: str,
+    request: Request,
+    response: Response,
+):
+    """Losslessly unfold a single folded span with owner enforcement and secret redaction."""
+    response.headers["Cache-Control"] = "no-store"
+    operator, owner_principal_id = _require_operator_owner(request)
+    operator_session_id = str(getattr(operator, "session_id", "") or "").strip() or None
+    try:
+        await session_manager.get_for_ingress(
+            session_id,
+            owner_principal_id=owner_principal_id,
+        )
+    except SessionNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Session not found") from exc
+    except SessionOwnerMismatchError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "session_owner_forbidden", "session_id": exc.session_id},
+        ) from exc
+
+    raw_messages = await session_manager.get_messages(
+        session_id,
+        limit=200,
+        offset=0,
+        newest_first=True,
+    )
+    filtered_messages = [
+        msg
+        for msg in raw_messages
+        if str(msg.get("role") or "").lower() in _CONTEXT_STATE_ALLOWED_ROLES
+        and (msg.get("owner_principal_id") is None or msg.get("owner_principal_id") == owner_principal_id)
+        and (
+            operator_session_id is None
+            or msg.get("operator_session_id") is None
+            or msg.get("operator_session_id") == operator_session_id
+        )
+    ]
+    async with get_session() as db:
+        secret_values = await load_readonly_redaction_values(db)
+
+    def _redact_field(value: object) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        if not cleaned:
+            return None
+        return redact_text_with_values(cleaned, secret_values, fail_closed=True)
+
+    def _redact_and_unfold() -> SessionContextSpanUnfoldResponse | None:
+        redacted_messages = [
+            {
+                **msg,
+                "content": redact_text_with_values(
+                    str(msg.get("content") or ""),
+                    secret_values,
+                    fail_closed=True,
+                ),
+            }
+            for msg in filtered_messages
+        ]
+        try:
+            recovered = unfold_span(redacted_messages, span_id)
+        except KeyError:
+            return None
+        match = _SPAN_ID_RANGE_RE.match(span_id)
+        start_index = int(match.group(1)) if match else 0
+        turns = [
+            UnfoldedSpanTurn(
+                turn_index=start_index + offset,
+                message_id=_redact_field(msg.get("id")),
+                role=redact_text_with_values(
+                    str(msg.get("role") or "unknown"),
+                    secret_values,
+                    fail_closed=True,
+                ),
+                content=redact_text_with_values(
+                    str(msg.get("content") or ""),
+                    secret_values,
+                    fail_closed=True,
+                ),
+                created_at=_redact_field(msg.get("created_at")),
+                tool_used=_redact_field(msg.get("tool_used")),
+            )
+            for offset, msg in enumerate(recovered)
+        ]
+        return SessionContextSpanUnfoldResponse(
+            session_id=session_id,
+            span_id=span_id,
+            turn_count=len(turns),
+            turns=turns,
+        )
+
+    result = await asyncio.to_thread(_redact_and_unfold)
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "context_span_not_found", "message": "Folded context span not found or invalid."},
+        )
+    return result
 
 
 @router.patch("/sessions/{session_id}")

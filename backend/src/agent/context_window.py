@@ -349,7 +349,7 @@ def build_structured_context_window(
     if use_llm_summary:
         range_key = f"{span.start_turn_index}-{span.end_turn_index}"
         summary_text = _summarize_middle(middle_slice, session_id, range_key)
-        folded_rendered = f"[Summary of {len(middle_slice)} earlier messages: {summary_text}]"
+        folded_rendered = f"[Summary of {len(middle_slice)} earlier messages (span {span.span_id}): {summary_text}]"
     else:
         summary_text = span.summary
         folded_rendered = f"[Folded span {span.span_id} ({span.turn_count} turns): {summary_text}]"

@@ -520,7 +520,6 @@ async def test_actual_cordis_app_lifespan_authenticated_status_and_positive_clea
     """One real stock host crosses actual app startup, authenticated RPC and reap."""
     import os
     import json
-    import time
     from pathlib import Path
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -667,14 +666,15 @@ async def test_actual_cordis_app_lifespan_authenticated_status_and_positive_clea
                 process = host.process
                 pid = process.pid
                 assert host.snapshot()["readiness"]["state"] == "unknown"
-                started = int(time.time()*1000)
+                assert host.snapshot()["readiness"]["checked_at"] is None
                 response = await client.get("/api/runtime/status")
                 assert response.status_code == 200
                 actual = response.json()["cordis_runtime"]
                 assert actual["state"] == "ready" and actual["reason"] is None
                 assert actual["runtime_role"] == "lifecycle_host"
                 assert actual["readiness"]["state"] == "verified"
-                assert started <= actual["readiness"]["checked_at"] <= int(time.time()*1000)
+                assert isinstance(actual["readiness"]["checked_at"], int)
+                assert actual["readiness"]["checked_at"] == host._readiness_checked_at
                 assert [(item["id"], item["state"], item["reason"]) for item in actual["plugins"]] == [
                     (spec["id"], "ready", None) for spec in host.reviewed.profile["plugins"]]
                 assert {item["id"]: item["digest"] for item in actual["plugins"]} == host.reviewed.plugin_digests

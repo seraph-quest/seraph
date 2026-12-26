@@ -1070,6 +1070,10 @@ async def test_phone_handoff_api_endpoints_roundtrip(
     fake_clock,
 ) -> None:
     monkeypatch.setattr("config.settings.settings.workspace_dir", str(tmp_path))
+    dedicated_browser_profile_service.set_hooks(
+        session_launcher=lambda tag, _dir, _origins: f"sess-api-{tag[:6]}",
+        session_closer=lambda _sid: None,
+    )
     browser_phone_handoff_service.set_hooks(
         mesh_provider=lambda _owner: _phone_mesh_snapshot(paired=True),
     )

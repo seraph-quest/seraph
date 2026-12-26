@@ -8,6 +8,7 @@ import {
 } from "../types";
 import type { SeraphHostBridge } from "../runtime/hostBridge";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "./primitives";
+import { SkillPackageInstallerCard } from "./SkillPackageInstallerCard";
 
 export interface ExtensionsTabProps {
   bridge: SeraphHostBridge;
@@ -320,6 +321,8 @@ export function ExtensionsTab({ bridge, focusTarget, onOpenArmory }: ExtensionsT
           })}
         </ul>
       )}
+
+      <SkillPackageInstallerCard bridge={bridge} onInstalled={() => void loadAll()} />
     </div>
   );
 }

@@ -5,6 +5,9 @@ import {
   ButtonVariant,
   DedicatedBrowserProfileState,
   FrameVariant,
+  MeshNodeStatus,
+  NodeCapabilityState,
+  type BrowserEdgeRelayStatus,
   type DedicatedBrowserProfileSummary,
 } from "../types";
 import { humanizeError } from "../lib/humanErrors";
@@ -126,11 +129,99 @@ async function readErrorText(resp: Response, fallback: string): Promise<string> 
   return `${fallback} (HTTP ${resp.status}).`;
 }
 
+function isMeshNodeStatus(value: unknown): value is MeshNodeStatus {
+  return (
+    value === MeshNodeStatus.Online
+    || value === MeshNodeStatus.Stale
+    || value === MeshNodeStatus.Offline
+    || value === MeshNodeStatus.Revoked
+    || value === MeshNodeStatus.Unpaired
+  );
+}
+
+function isNodeCapabilityState(value: unknown): value is NodeCapabilityState {
+  return (
+    value === NodeCapabilityState.Ready
+    || value === NodeCapabilityState.NeedsAuth
+    || value === NodeCapabilityState.NeedsSetup
+    || value === NodeCapabilityState.Offline
+    || value === NodeCapabilityState.Blocked
+    || value === NodeCapabilityState.Disabled
+  );
+}
+
+function isValidEdgeRelayNode(raw: unknown): boolean {
+  if (!raw || typeof raw !== "object") return false;
+  const node = raw as Record<string, unknown>;
+  return (
+    typeof node.node_id === "string"
+    && typeof node.label === "string"
+    && isMeshNodeStatus(node.status)
+    && typeof node.platform === "string"
+    && typeof node.paired === "boolean"
+    && typeof node.revoked === "boolean"
+    && typeof node.can_dispatch === "boolean"
+    && isNodeCapabilityState(node.browser_capability_state)
+    && Array.isArray(node.mcp_servers)
+    && node.mcp_servers.every((item) => typeof item === "string")
+    && typeof node.has_dsh_browser_agent === "boolean"
+  );
+}
+
+function isValidEdgeRelayStatus(raw: unknown): raw is BrowserEdgeRelayStatus {
+  if (!raw || typeof raw !== "object") return false;
+  const candidate = raw as Partial<BrowserEdgeRelayStatus>;
+  return (
+    typeof candidate.available === "boolean"
+    && typeof candidate.server_name === "string"
+    && Array.isArray(candidate.paired_browser_nodes)
+    && candidate.paired_browser_nodes.every(isValidEdgeRelayNode)
+    && typeof candidate.kill_switch_active === "boolean"
+    && typeof candidate.profile_revoked === "boolean"
+    && typeof candidate.profile_state === "string"
+    && (candidate.blocked_reason === null || typeof candidate.blocked_reason === "string")
+    && typeof candidate.site_policy_note === "string"
+  );
+}
+
+function formatEdgeRelayBlockedReason(reason: string | null): string {
+  switch (reason) {
+    case "browser_profile_revoked":
+      return "Profile revoked";
+    case "browser_profile_kill_switch_active":
+      return "Kill switch active";
+    case "browser_profile_paused_for_handoff":
+      return "Paused for handoff";
+    case "no_paired_browser_edge_node":
+      return "No paired browser node";
+    case "browser_edge_node_offline":
+      return "Edge node offline";
+    case "browser_edge_node_capability_not_ready":
+      return "Browser capability not ready";
+    case null:
+      return "Unavailable";
+    default:
+      return reason.replace(/_/g, " ");
+  }
+}
+
+function edgeRelayNodeTone(status: MeshNodeStatus, capState: NodeCapabilityState): BadgeTone {
+  if (status === MeshNodeStatus.Online && capState === NodeCapabilityState.Ready) {
+    return BadgeTone.Ready;
+  }
+  if (status === MeshNodeStatus.Revoked || capState === NodeCapabilityState.Blocked) {
+    return BadgeTone.Blocked;
+  }
+  return BadgeTone.NeedsYou;
+}
+
 export function DedicatedBrowserProfileCard({
   bridge,
   mobileLocked,
 }: DedicatedBrowserProfileCardProps) {
   const [profile, setProfile] = useState<DedicatedBrowserProfileSummary | null>(null);
+  const [edgeRelay, setEdgeRelay] = useState<BrowserEdgeRelayStatus | null>(null);
+  const [edgeRelayError, setEdgeRelayError] = useState<string | null>(null);
   const [handoffs, setHandoffs] = useState<BrowserPhoneHandoffSummary[]>([]);
   const [slugDraft, setSlugDraft] = useState("everyday");
   const [originsDraft, setOriginsDraft] = useState("");
@@ -181,6 +272,34 @@ export function DedicatedBrowserProfileCard({
     }
   }, [bridge]);
 
+  const fetchEdgeRelayStatus = useCallback(async (isCurrent: () => boolean) => {
+    try {
+      const resp = await bridge.apiFetch("/api/browser/edge-relay", {
+        cache: "no-store",
+      });
+      if (!isCurrent()) return;
+      if (!resp.ok) {
+        setEdgeRelay(null);
+        setEdgeRelayError(await readErrorText(resp, "Could not load Mac Edge Relay status"));
+        return;
+      }
+      const data = (await resp.json()) as unknown;
+      if (!isCurrent()) return;
+      if (isValidEdgeRelayStatus(data)) {
+        setEdgeRelay(data);
+        setEdgeRelayError(null);
+      } else {
+        setEdgeRelay(null);
+        setEdgeRelayError("Mac Edge Relay status unavailable.");
+      }
+    } catch {
+      if (isCurrent()) {
+        setEdgeRelay(null);
+        setEdgeRelayError("Could not load Mac Edge Relay status due to a network error.");
+      }
+    }
+  }, [bridge]);
+
   const loadProfile = useCallback(async (preserveError = false) => {
     if (mobileLocked !== false) return;
     const seq = ++loadSeqRef.current;
@@ -200,15 +319,17 @@ export function DedicatedBrowserProfileCard({
       if (Array.isArray(data.allowed_origins)) {
         setOriginsDraft(data.allowed_origins.join(", "));
       }
+      const tasks: Array<Promise<void>> = [fetchEdgeRelayStatus(isCurrent)];
       if (data.configured && data.state !== DedicatedBrowserProfileState.Revoked) {
-        await fetchActiveHandoffs(isCurrent);
+        tasks.push(fetchActiveHandoffs(isCurrent));
       } else {
         setHandoffs([]);
       }
+      await Promise.all(tasks);
     } catch {
       if (isCurrent()) setError("Could not load dedicated browser profile.");
     }
-  }, [bridge, fetchActiveHandoffs, mobileLocked]);
+  }, [bridge, fetchActiveHandoffs, fetchEdgeRelayStatus, mobileLocked]);
 
   useEffect(() => {
     if (mobileLocked === false) {
@@ -251,6 +372,10 @@ export function DedicatedBrowserProfileCard({
         setOriginsDraft(data.allowed_origins.join(", "));
       }
       setNotice(successMsg);
+      if (actionKey === "kill-switch" || actionKey === "reset-kill-switch" || actionKey === "revoke") {
+        const refreshSeq = ++loadSeqRef.current;
+        await fetchEdgeRelayStatus(() => mountedRef.current && loadSeqRef.current === refreshSeq);
+      }
     } catch {
       if (mountedRef.current) setError(`Action '${actionKey}' failed due to a network error.`);
     } finally {
@@ -378,9 +503,78 @@ export function DedicatedBrowserProfileCard({
         purchases, posts, payments, and deletes always require exact approval.
       </div>
 
+      {Array.isArray(profile?.exact_approval_required_actions) && profile.exact_approval_required_actions.length > 0 ? (
+        <div
+          className="px-row-gap"
+          style={{ flexWrap: "wrap" }}
+          data-testid="dedicated-browser-exact-approval-actions"
+        >
+          <span className="px-label">Exact approval required:</span>
+          {profile.exact_approval_required_actions.map((action) => (
+            <PixelBadge key={action} tone={BadgeTone.NeedsYou}>
+              {action}
+            </PixelBadge>
+          ))}
+        </div>
+      ) : null}
+
       {profile?.profile_dir ? (
         <div className="px-muted">Profile path: {profile.profile_dir}</div>
       ) : null}
+
+      <PixelFrame
+        variant={FrameVariant.Recessed}
+        className="px-card"
+        data-testid="dedicated-browser-edge-relay"
+      >
+        <div className="px-row-between">
+          <span className="px-label">Mac Edge Relay (dsh-browser-agent)</span>
+          <PixelBadge
+            tone={
+              edgeRelay?.available
+                ? BadgeTone.Ready
+                : edgeRelay?.profile_revoked || edgeRelay?.kill_switch_active
+                  ? BadgeTone.Blocked
+                  : BadgeTone.Off
+            }
+          >
+            {edgeRelay ? (edgeRelay.available ? "Ready" : formatEdgeRelayBlockedReason(edgeRelay.blocked_reason)) : "Unavailable"}
+          </PixelBadge>
+        </div>
+        {edgeRelayError ? (
+          <div className="px-muted" role="alert" data-testid="dedicated-browser-edge-relay-error">
+            {edgeRelayError}
+          </div>
+        ) : null}
+        {edgeRelay ? (
+          <>
+            {edgeRelay.paired_browser_nodes.length === 0 ? (
+              <div className="px-muted">
+                No paired edge node currently reports the browser capability.
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                {edgeRelay.paired_browser_nodes.map((node) => (
+                  <div key={node.node_id} className="px-row-between">
+                    <span className="px-muted">
+                      {node.label} ({node.node_id})
+                    </span>
+                    <div className="px-row-gap">
+                      {node.has_dsh_browser_agent ? (
+                        <PixelBadge tone={BadgeTone.Ready}>dsh-browser-agent</PixelBadge>
+                      ) : null}
+                      <PixelBadge tone={edgeRelayNodeTone(node.status, node.browser_capability_state)}>
+                        {node.status} · {node.browser_capability_state}
+                      </PixelBadge>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="px-muted">{edgeRelay.site_policy_note}</div>
+          </>
+        ) : null}
+      </PixelFrame>
 
       {!isRevoked ? (
         <>
@@ -473,6 +667,26 @@ export function DedicatedBrowserProfileCard({
 
       {isConfigured && profile ? (
         <div className="px-row-gap" style={{ flexWrap: "wrap" }}>
+          {!isRevoked
+            && !profile.kill_switch_active
+            && !profile.unclosed_session_id
+            && !profile.paused_handoff_id
+            && !profile.active_session_id ? (
+            <PixelButton
+              variant={ButtonVariant.Primary}
+              disabled={busyAction !== null}
+              onClick={() =>
+                void mutate(
+                  "open-session",
+                  "/api/browser/dedicated-profile/session/open",
+                  {},
+                  "Dedicated browser session opened.",
+                )
+              }
+            >
+              <span>Open Session</span>
+            </PixelButton>
+          ) : null}
           {!isRevoked && profile.unclosed_session_id ? (
             <PixelButton
               variant={ButtonVariant.Secondary}

@@ -2,7 +2,6 @@ from dataclasses import replace
 from copy import deepcopy
 from pathlib import Path
 import shutil
-import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -710,7 +709,7 @@ async def test_extension_remaining_mutators_reject_snapshot_swap_before_effect()
 
 
 @pytest.mark.asyncio
-async def test_extension_lifecycle_approval_and_failure_receipts_redact_private_paths():
+async def test_extension_lifecycle_approval_and_failure_receipts_redact_private_paths(monkeypatch):
     from src.api.extensions import (
         _content_hash,
         _log_extension_lifecycle_event,
@@ -733,6 +732,8 @@ async def test_extension_lifecycle_approval_and_failure_receipts_redact_private_
         },
     }
     pending = SimpleNamespace(id="approval-secret", risk_level="high")
+    fixed_now = 1_700_000_000.0
+    monkeypatch.setattr("src.api.extensions.time", SimpleNamespace(time=lambda: fixed_now))
     with (
         patch("src.api.extensions.approval_repository.consume_approved", new_callable=AsyncMock, return_value=False),
         patch("src.api.extensions.approval_repository.get_or_create_pending", new_callable=AsyncMock, return_value=pending) as create_pending,
@@ -751,7 +752,7 @@ async def test_extension_lifecycle_approval_and_failure_receipts_redact_private_
     assert "package_path" not in pending_payload["details"]
     assert pending_payload["details"]["package_path_hash"] == _content_hash(private_path)
     assert pending_payload["details"]["approval_expires_at"] == pending_payload["details"]["expires_at"]
-    assert 0 < pending_payload["details"]["expires_at"] - time.time() <= 5 * 60
+    assert pending_payload["details"]["expires_at"] == fixed_now + 5 * 60
     assert private_path not in repr(approval_error.value.detail)
 
     with patch("src.api.extensions.log_integration_event", new_callable=AsyncMock) as audit:
@@ -2408,8 +2409,7 @@ def _write_duplicate_automation_extension(root: Path, *, package_name: str, exte
 
 
 @pytest.fixture
-def extension_runtime(tmp_path):
-    original_workspace_dir = settings.workspace_dir
+def extension_runtime(tmp_path, monkeypatch):
     original_skill_manager = (
         list(skill_manager._skills),
         list(skill_manager._load_errors),
@@ -2462,7 +2462,7 @@ def extension_runtime(tmp_path):
     workflows_dir.mkdir()
     runbooks_dir.mkdir()
 
-    settings.workspace_dir = str(workspace_dir)
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace_dir))
     manifest_roots = default_manifest_roots_for_workspace(str(workspace_dir))
     skill_manager.init(str(skills_dir), manifest_roots=manifest_roots)
     workflow_manager.init(str(workflows_dir), manifest_roots=manifest_roots)
@@ -2475,8 +2475,6 @@ def extension_runtime(tmp_path):
     mcp_manager._config_path = str(workspace_dir / "mcp-servers.json")
 
     yield workspace_dir
-
-    settings.workspace_dir = original_workspace_dir
 
     (
         skill_manager._skills,

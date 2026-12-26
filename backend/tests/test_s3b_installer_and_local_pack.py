@@ -872,6 +872,12 @@ def _stage_installer_fixture(
         encoding="utf-8",
     )
     os.chmod(uv_shim, 0o755)
+    node_shim = bin_dir / "node"
+    node_shim.write_text("#!/usr/bin/env bash\nprintf 'v24.13.1\\n'\n", encoding="utf-8")
+    os.chmod(node_shim, 0o755)
+    npm_shim = bin_dir / "npm"
+    npm_shim.write_text("#!/usr/bin/env bash\nprintf '11.8.0\\n'\n", encoding="utf-8")
+    os.chmod(npm_shim, 0o755)
     py_link = bin_dir / "python3"
     if not py_link.exists():
         py_link.symlink_to(sys.executable)

@@ -1434,11 +1434,36 @@ export interface DedicatedBrowserProfileSummary {
   kill_switch_active: boolean;
   active_session_id: string | null;
   unclosed_session_id?: string | null;
+  paused_handoff_id?: string | null;
   cookie_import_blocked: boolean;
   exact_approval_required_actions: string[];
   created_at: string | null;
   updated_at: string | null;
   revoked_at: string | null;
+}
+
+export interface BrowserEdgeRelayNodeSummary {
+  node_id: string;
+  label: string;
+  status: MeshNodeStatus;
+  platform: MeshPlatform;
+  paired: boolean;
+  revoked: boolean;
+  can_dispatch: boolean;
+  browser_capability_state: NodeCapabilityState;
+  mcp_servers: string[];
+  has_dsh_browser_agent: boolean;
+}
+
+export interface BrowserEdgeRelayStatus {
+  available: boolean;
+  server_name: string;
+  paired_browser_nodes: BrowserEdgeRelayNodeSummary[];
+  kill_switch_active: boolean;
+  profile_revoked: boolean;
+  profile_state: string;
+  blocked_reason: string | null;
+  site_policy_note: string;
 }
 
 // ─── P6: Multi-Device Mesh Grid & Targeted Node Dispatch ───────────────────
@@ -1588,6 +1613,28 @@ export enum WikiCategory {
   Projects = "Projects",
   Repos = "Repos",
   Decisions = "Decisions",
+}
+
+export enum EntityWikiViewMode {
+  Graph = "graph",
+  List = "list",
+}
+
+export interface EntityGraphNodeItem {
+  entity_id: string;
+  canonical_name: string;
+  entity_type: string;
+  category: WikiCategory | string;
+  active_fact_count: number;
+}
+
+export interface EntityGraphPayload {
+  nodes: EntityGraphNodeItem[];
+  edges: EntityGraphEdgeItem[];
+  category_counts: Record<string, number>;
+  total_node_count?: number;
+  total_edge_count?: number;
+  truncated?: boolean;
 }
 
 export interface EntityWikiCitation {

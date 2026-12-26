@@ -2234,10 +2234,23 @@ function local_logs() {
 }
 
 function local_run() {
+    local _stopped=0
+    _local_run_cleanup() {
+        if [ "${_stopped}" -eq 0 ]; then
+            _stopped=1
+            local_down || true
+        fi
+    }
+    trap '_local_run_cleanup; exit 143' TERM
+    trap '_local_run_cleanup; exit 130' INT
     if ! local_up; then
+        trap - TERM INT
         return 1
     fi
-    local_logs all
+    local rc=0
+    local_logs all || rc=$?
+    trap - TERM INT
+    return "$rc"
 }
 
 # The one resolution of the local workspace and its lifecycle descriptor. `local

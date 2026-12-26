@@ -23,6 +23,12 @@ class ApprovalRequired(AgentControlFlowInterrupt):
         grant_scope: str | None = None,
         risk_tier: str | None = None,
         action_kind: str | None = None,
+        require_exact_payload_digest: bool | None = None,
+        payload_digest: str | None = None,
+        origin: str | None = None,
+        target: str | None = None,
+        value_sha256: str | None = None,
+        value_bytes: int | None = None,
         expires_at: float | None = None,
     ) -> None:
         super().__init__(summary)
@@ -45,4 +51,10 @@ class ApprovalRequired(AgentControlFlowInterrupt):
         self.grant_scope = grant_scope
         self.risk_tier = risk_tier
         self.action_kind = action_kind
+        self.require_exact_payload_digest = require_exact_payload_digest
+        self.payload_digest = payload_digest
+        self.origin = origin
+        self.target = target
+        self.value_sha256 = value_sha256
+        self.value_bytes = value_bytes
         self.expires_at = expires_at

@@ -571,6 +571,11 @@ describe("EntityWikiTab & SkillDiffReviewer (Release 3 S5)", () => {
         calls.some((c) => c.method === "DELETE" && c.path.includes("/facts/fact-role?expected_revision=2")),
       ).toBe(true);
     });
+    // Default view is Graph + Entity Page split view; switch to List for directory checks.
+    expect(await screen.findByTestId("knowledge-graph-canvas-root")).toBeInTheDocument();
+    expect(screen.getByTestId("entity-wiki-view-graph")).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(screen.getByTestId("entity-wiki-view-list"));
+
     // Sidebar active_fact_count refreshes after DELETE without manual reload.
     await waitFor(() => {
       const list = screen.getByTestId("entity-wiki-list");

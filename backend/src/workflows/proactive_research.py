@@ -50,6 +50,11 @@ from src.workflows.blueprint_engine import (
     PredicateConfig,
     SignalAdapterKind,
 )
+from src.workflows.research_source_collectors import (
+    ResearchSourceCollector,
+    ResearchSourceStatus,
+    SourceCollectionReceipt,
+)
 
 
 WORK_AND_PAPER_RADAR_TEMPLATE_ID = "blueprint.research.work_and_paper_radar.v1"
@@ -1156,6 +1161,7 @@ class DailyDossierRunResult(BaseModel):
     skipped_instance_count: int = Field(ge=0)
     failed_instances: list[FailedBlueprintInstance] = Field(default_factory=list)
     blueprint_receipts: list[BlueprintRunReceipt] = Field(default_factory=list)
+    source_receipts: list[SourceCollectionReceipt] = Field(default_factory=list)
 
 
 _TELEGRAM_DELIVERY_STATE_FILENAME = "telegram_delivery_state.json"
@@ -1211,6 +1217,54 @@ def _default_signal_payload_for_instance(
     return {"items": []}
 
 
+_COLLECTED_ADAPTER_KINDS = frozenset(
+    {
+        SignalAdapterKind.MCP_READ_SNAPSHOT,
+        SignalAdapterKind.HTTPS_PINNED,
+        SignalAdapterKind.CONNECTOR_READ,
+    }
+)
+_SKIP_EVALUATION_SOURCE_STATUSES = frozenset(
+    {
+        ResearchSourceStatus.DEGRADED,
+        ResearchSourceStatus.BLOCKED,
+        ResearchSourceStatus.UNCONFIGURED,
+    }
+)
+
+
+def _finalize_daily_dossier_run(
+    *,
+    root: Path,
+    dossier_date: str | None,
+    title: str | None,
+    receipts: list[BlueprintRunReceipt],
+    source_receipts: list[SourceCollectionReceipt],
+    captures: list[InboxCaptureItem],
+    evaluated_count: int,
+    skipped_count: int,
+    failed_instances: list[FailedBlueprintInstance],
+) -> DailyDossierRunResult:
+    dossier = build_and_persist_daily_dossier(
+        workspace_dir=root,
+        dossier_date=dossier_date,
+        blueprint_receipts=receipts,
+        inbox_captures=captures,
+        title=title,
+        synthesizer=None,
+    )
+    markdown = _render_dossier_markdown(dossier)
+    return DailyDossierRunResult(
+        dossier=dossier,
+        markdown=markdown,
+        evaluated_instance_count=evaluated_count,
+        skipped_instance_count=skipped_count,
+        failed_instances=failed_instances,
+        blueprint_receipts=receipts,
+        source_receipts=source_receipts,
+    )
+
+
 def run_enabled_research_blueprints_and_build_dossier(
     *,
     workspace_dir: str | Path | None = None,
@@ -1219,11 +1273,13 @@ def run_enabled_research_blueprints_and_build_dossier(
     include_inbox_captures: bool = True,
     max_captures: int = 50,
     signal_payloads: Mapping[str, Any] | None = None,
+    source_collector: ResearchSourceCollector | None = None,
     dry_run: bool = False,
 ) -> DailyDossierRunResult:
     """Evaluate all enabled research blueprints deterministically (zero LLM) and persist the daily dossier."""
     root = Path(workspace_dir or settings.workspace_dir)
     engine = build_research_blueprint_engine(workspace_dir=root)
+    collector = source_collector if source_collector is not None else ResearchSourceCollector()
     captures: list[InboxCaptureItem] = []
     if include_inbox_captures:
         captures, _ = InboxCaptureStore(workspace_dir=root).list_captures(limit=max_captures)
@@ -1232,6 +1288,7 @@ def run_enabled_research_blueprints_and_build_dossier(
     instances = engine.list_instances()
 
     receipts: list[BlueprintRunReceipt] = []
+    source_receipts: list[SourceCollectionReceipt] = []
     failed_instances: list[FailedBlueprintInstance] = []
     evaluated_count = 0
     skipped_count = 0
@@ -1252,6 +1309,13 @@ def run_enabled_research_blueprints_and_build_dossier(
 
         if signal_payloads is not None and instance.instance_id in signal_payloads:
             payload = signal_payloads[instance.instance_id]
+        elif template.signal_adapter in _COLLECTED_ADAPTER_KINDS:
+            collected = collector.collect(instance, template)
+            source_receipts.append(collected.receipt)
+            if collected.receipt.status in _SKIP_EVALUATION_SOURCE_STATUSES:
+                skipped_count += 1
+                continue
+            payload = collected.payload
         else:
             payload = _default_signal_payload_for_instance(instance, template, captures)
 
@@ -1272,22 +1336,105 @@ def run_enabled_research_blueprints_and_build_dossier(
                 )
             )
 
-    dossier = build_and_persist_daily_dossier(
-        workspace_dir=root,
+    return _finalize_daily_dossier_run(
+        root=root,
         dossier_date=dossier_date,
-        blueprint_receipts=receipts,
-        inbox_captures=captures,
         title=title,
-        synthesizer=None,
-    )
-    markdown = _render_dossier_markdown(dossier)
-    return DailyDossierRunResult(
-        dossier=dossier,
-        markdown=markdown,
-        evaluated_instance_count=evaluated_count,
-        skipped_instance_count=skipped_count,
+        receipts=receipts,
+        source_receipts=source_receipts,
+        captures=captures,
+        evaluated_count=evaluated_count,
+        skipped_count=skipped_count,
         failed_instances=failed_instances,
-        blueprint_receipts=receipts,
+    )
+
+
+async def run_enabled_research_blueprints_and_build_dossier_async(
+    *,
+    workspace_dir: str | Path | None = None,
+    dossier_date: str | None = None,
+    title: str | None = None,
+    include_inbox_captures: bool = True,
+    max_captures: int = 50,
+    signal_payloads: Mapping[str, Any] | None = None,
+    source_collector: ResearchSourceCollector | None = None,
+    dry_run: bool = False,
+) -> DailyDossierRunResult:
+    """Async counterpart avoiding nested `asyncio.run` loops over shared async DB engines."""
+    root = Path(workspace_dir or settings.workspace_dir)
+    engine = build_research_blueprint_engine(workspace_dir=root)
+    collector = source_collector if source_collector is not None else ResearchSourceCollector()
+    captures: list[InboxCaptureItem] = []
+    if include_inbox_captures:
+        captures, _ = await asyncio.to_thread(
+            InboxCaptureStore(workspace_dir=root).list_captures,
+            limit=max_captures,
+        )
+
+    templates_by_id = {tpl.template_id: tpl for tpl in await asyncio.to_thread(engine.list_templates)}
+    instances = await asyncio.to_thread(engine.list_instances)
+
+    receipts: list[BlueprintRunReceipt] = []
+    source_receipts: list[SourceCollectionReceipt] = []
+    failed_instances: list[FailedBlueprintInstance] = []
+    evaluated_count = 0
+    skipped_count = 0
+
+    for instance in instances:
+        if not instance.enabled:
+            skipped_count += 1
+            continue
+        template = templates_by_id.get(instance.template_id)
+        if template is None:
+            failed_instances.append(
+                FailedBlueprintInstance(
+                    instance_id=instance.instance_id,
+                    error=f"blueprint_template_not_found: Blueprint template '{instance.template_id}' not found.",
+                )
+            )
+            continue
+
+        if signal_payloads is not None and instance.instance_id in signal_payloads:
+            payload = signal_payloads[instance.instance_id]
+        elif template.signal_adapter in _COLLECTED_ADAPTER_KINDS:
+            collected = await collector.collect_async(instance, template)
+            source_receipts.append(collected.receipt)
+            if collected.receipt.status in _SKIP_EVALUATION_SOURCE_STATUSES:
+                skipped_count += 1
+                continue
+            payload = collected.payload
+        else:
+            payload = _default_signal_payload_for_instance(instance, template, captures)
+
+        try:
+            receipt = await asyncio.to_thread(
+                engine.run_blueprint,
+                instance.instance_id,
+                signal_payload=payload,
+                synthesizer=None,
+                dry_run=dry_run,
+            )
+            receipts.append(receipt)
+            evaluated_count += 1
+        except BlueprintEngineError as exc:
+            failed_instances.append(
+                FailedBlueprintInstance(
+                    instance_id=instance.instance_id,
+                    error=f"{exc.code}: {exc}"[:500],
+                )
+            )
+
+    return await asyncio.to_thread(
+        _finalize_daily_dossier_run,
+        root=root,
+        dossier_date=dossier_date,
+        title=title,
+        receipts=receipts,
+        source_receipts=source_receipts,
+        captures=captures,
+        evaluated_count=evaluated_count,
+        skipped_count=skipped_count,
+        failed_instances=failed_instances,
     )
 
 
@@ -1583,5 +1730,6 @@ __all__ = [
     "redact_capture_text",
     "register_proactive_research_blueprints",
     "run_enabled_research_blueprints_and_build_dossier",
+    "run_enabled_research_blueprints_and_build_dossier_async",
     "send_dossier_telegram_summary",
 ]

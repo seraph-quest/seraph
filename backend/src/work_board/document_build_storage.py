@@ -21,7 +21,7 @@ from src.work_board.contracts import (ClosedTaskModel, DocumentTaskBinding, Work
 from src.work_board.input_artifacts import _begin_immediate, _metadata_digest, _private_input_file_metadata
 from src.work_board.pipelines import now, utc, root_binding
 from src.work_board.repository import BoardError
-from src.work_board.document_build_contracts import DocumentBuildSpec
+from src.work_board.document_build_contracts import DOCX_MEDIA, PPTX_MEDIA, XLSX_MEDIA, DocumentBuildSpec
 
 CAPABILITY = sources.BUILD_CAPABILITY
 CHARGE = sources.BUILD_CHARGE
@@ -411,7 +411,7 @@ async def _create_with_source_frame(db, owner, operator, request):
         "phase": "reserved", "generation": 1, "live_writer": None, "sources": {},
         "spec_revision": 1, "spec_digest": immutable["spec_digest"],
         "selection_digest": immutable["selection_digest"], "source_binding": immutable["source_binding"],
-        "formats": ["xlsx" if spec.kind == "table_workbook" else "docx", "pdf"],
+        "formats": ["xlsx" if spec.kind == "table_workbook" else ("pptx" if spec.kind == "slides" else "docx"), "pdf"],
         "root_authority": _digest({"id": root.id, "principal": root.principal_id,
             "token_hash": root.token_hash, "absolute": utc(root.absolute_expires_at).isoformat()})}
     goal, budget = await sources.authority(db, owner, row, value, _staged_source_root_for_sql())
@@ -501,7 +501,7 @@ async def preview(db, owner, operator, identifier, *, descriptor):
     return {**projection(row, value), "spec": spec.model_dump(mode="json"), "selection": selected,
         "review": {"binding": binding, "mac": _review_mac(binding)},
         "limits": {"spec_bytes": SPEC_LIMIT, "editable_bytes": OUTPUT_LIMIT, "pdf_bytes": OUTPUT_LIMIT},
-        "formats": ["xlsx" if spec.kind == "table_workbook" else "docx", "pdf"]}
+        "formats": ["xlsx" if spec.kind == "table_workbook" else ("pptx" if spec.kind == "slides" else "docx"), "pdf"]}
 
 
 async def prepare(db, owner, operator, service, identifier, request):
@@ -577,13 +577,15 @@ def prepare_publications(row, value, rendered, *, task_id, attempt_id, job_id, f
     pdf = rendered.pdf
     if not isinstance(editable, bytes) or not 0 < len(editable) <= OUTPUT_LIMIT or (pdf is not None and (not isinstance(pdf, bytes) or not 0 < len(pdf) <= OUTPUT_LIMIT)):
         raise BoardError("document_build_output_bound", "Renderer output exceeds the fixed bounds", status_code=409)
-    allowed_media = {"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}
+    allowed_media = {DOCX_MEDIA, XLSX_MEDIA, PPTX_MEDIA}
     if rendered.editable_media not in allowed_media:
         raise BoardError("document_build_media_changed", "The fixed renderer media changed", status_code=409)
     specification = spec_read(row, value)
-    expected_media = ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        if specification.kind == "table_workbook" else "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+    expected_media = (
+        XLSX_MEDIA
+        if specification.kind == "table_workbook"
+        else (PPTX_MEDIA if specification.kind == "slides" else DOCX_MEDIA)
+    )
     if (rendered.editable_media != expected_media or rendered.editable_extension != value["formats"][0]
         or rendered.source_refs != [citation.source_ref for citation in specification.citations]):
         raise BoardError("document_build_render_binding_changed", "The fixed renderer output does not match the reviewed specification", status_code=409)
@@ -725,7 +727,14 @@ async def output_read(db, owner, operator, identifier, slot):
     raw = sources.read_private(sources.source_path(row, value, slot), value["sources"][slot], maximum=OUTPUT_LIMIT)
     if len(raw) != artifact["size_bytes"] or _digest(raw) != artifact["sha256"]:
         raise BoardError("document_build_output_changed", "The original physical output changed", status_code=409)
-    extension = "pdf" if slot == "pdf" else ("xlsx" if artifact["media_type"].endswith("spreadsheetml.sheet") else "docx")
+    if slot == "pdf":
+        extension = "pdf"
+    elif artifact["media_type"] == XLSX_MEDIA:
+        extension = "xlsx"
+    elif artifact["media_type"] == PPTX_MEDIA:
+        extension = "pptx"
+    else:
+        extension = "docx"
     return raw, artifact["media_type"], f"document-{identifier}.{extension}"
 
 

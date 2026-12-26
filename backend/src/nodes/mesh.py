@@ -12,7 +12,9 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from config.settings import settings
 from src.audit.formatting import _is_sensitive_key
@@ -38,6 +40,11 @@ from src.utils.background import run_in_tracked_thread
 from src.utils.clock import get_clock
 
 CORE_HOST_NODE_ID = "core-host"
+BROWSER_EDGE_RELAY_SERVER: Literal["dsh-browser-agent"] = "dsh-browser-agent"
+BROWSER_EDGE_RELAY_SITE_POLICY_NOTE = (
+    "Seraph checks URL-bearing dispatch arguments with site_policy.py (blocking loopback and private addresses) "
+    "and profile allowed_origins when configured; the macOS dsh-browser-agent extension enforces its own local browser rules."
+)
 DEFAULT_CORE_HOST_LABEL = "Seraph Core Host"
 ONLINE_THRESHOLD = timedelta(minutes=5)
 STALE_THRESHOLD = timedelta(minutes=30)
@@ -755,6 +762,117 @@ def _safe_node_id(raw: str, fallback: str) -> str:
 
 def _safe_int(value: Any) -> int:
     return value if type(value) is int and value >= 0 else 0
+
+
+class BrowserEdgeRelayNodeSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    node_id: str
+    label: str
+    status: MeshNodeStatus
+    platform: MeshPlatform
+    paired: bool
+    revoked: bool
+    can_dispatch: bool
+    browser_capability_state: NodeCapabilityState
+    mcp_servers: list[str] = Field(default_factory=list)
+    has_dsh_browser_agent: bool = False
+
+
+class BrowserEdgeRelayStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    available: bool
+    server_name: str = BROWSER_EDGE_RELAY_SERVER
+    paired_browser_nodes: list[BrowserEdgeRelayNodeSummary] = Field(default_factory=list)
+    kill_switch_active: bool = False
+    profile_revoked: bool = False
+    profile_state: str = "disabled"
+    blocked_reason: str | None = None
+    site_policy_note: str = BROWSER_EDGE_RELAY_SITE_POLICY_NOTE
+
+
+class BrowserEdgeRelayDispatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    node_id: str = Field(min_length=1, max_length=128)
+    tool_name: str = Field(min_length=1, max_length=128)
+    server_name: Literal["dsh-browser-agent"] = BROWSER_EDGE_RELAY_SERVER
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    confirmed: bool = False
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+def build_browser_edge_relay_status(
+    owner: AuthenticatedOperator,
+    *,
+    kill_switch_active: bool,
+    profile_revoked: bool,
+    profile_state: str,
+    now: datetime | None = None,
+) -> BrowserEdgeRelayStatus:
+    """Summarize paired edge nodes advertising ``NodeCapabilityKind.BROWSER`` (#1316)."""
+    snapshot = build_device_mesh(owner, now=now)
+    paired_browser_nodes: list[BrowserEdgeRelayNodeSummary] = []
+    any_online = False
+    any_online_ready = False
+    for node in snapshot.nodes:
+        if node.revoked or not node.paired:
+            continue
+        browser_cap = next(
+            (cap for cap in node.typed_capabilities if cap.kind is NodeCapabilityKind.BROWSER),
+            None,
+        )
+        if browser_cap is None:
+            continue
+        if node.status is MeshNodeStatus.ONLINE:
+            any_online = True
+        is_ready_online = (
+            node.status is MeshNodeStatus.ONLINE
+            and node.can_dispatch
+            and browser_cap.state is NodeCapabilityState.READY
+        )
+        if is_ready_online:
+            any_online_ready = True
+        paired_browser_nodes.append(
+            BrowserEdgeRelayNodeSummary(
+                node_id=node.node_id,
+                label=node.label,
+                status=node.status,
+                platform=node.platform,
+                paired=node.paired,
+                revoked=node.revoked,
+                can_dispatch=node.can_dispatch,
+                browser_capability_state=browser_cap.state,
+                mcp_servers=list(node.mcp_servers),
+                has_dsh_browser_agent=BROWSER_EDGE_RELAY_SERVER in node.mcp_servers,
+            )
+        )
+
+    blocked_reason: str | None
+    if profile_revoked:
+        blocked_reason = "browser_profile_revoked"
+    elif kill_switch_active:
+        blocked_reason = "browser_profile_kill_switch_active"
+    elif not paired_browser_nodes:
+        blocked_reason = "no_paired_browser_edge_node"
+    elif not any_online:
+        blocked_reason = "browser_edge_node_offline"
+    elif not any_online_ready:
+        blocked_reason = "browser_edge_node_capability_not_ready"
+    else:
+        blocked_reason = None
+
+    return BrowserEdgeRelayStatus(
+        available=blocked_reason is None,
+        server_name=BROWSER_EDGE_RELAY_SERVER,
+        paired_browser_nodes=paired_browser_nodes,
+        kill_switch_active=kill_switch_active,
+        profile_revoked=profile_revoked,
+        profile_state=profile_state,
+        blocked_reason=blocked_reason,
+        site_policy_note=BROWSER_EDGE_RELAY_SITE_POLICY_NOTE,
+    )
 
 
 def build_device_mesh(

@@ -44,6 +44,8 @@ _MD_ESCAPE_RE = re.compile(r"([\\`\[\]()!<>*_|#])")
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _INCOMING_LABEL_PREDICATE_ORDER: tuple[str, ...] = ("works_on", "member_of", "located_in")
+DEFAULT_GRAPH_NODE_LIMIT = 5000
+MAX_GRAPH_NODE_LIMIT = 10000
 
 
 class WikiCategory(StrEnum):
@@ -771,7 +773,11 @@ class EntityWikiService:
         *,
         category: WikiCategory | None = None,
         entity_id: str | None = None,
+        query: str | None = None,
+        limit: int = DEFAULT_GRAPH_NODE_LIMIT,
     ) -> dict[str, Any]:
+        bounded_limit = max(1, min(int(limit), MAX_GRAPH_NODE_LIMIT))
+        needle = _sanitize_inline(query).casefold() if query else ""
         async with get_session() as db:
             owner = await _owner(db, operator)
             entities_by_id, owner_facts, categories_by_id, display_names_by_id = (
@@ -813,16 +819,39 @@ class EntityWikiService:
                 node_ids = set(entities_by_id.keys())
 
             active_counts: dict[str, int] = {}
+            fact_text_by_entity: dict[str, list[str]] = {}
             for fact in active_facts:
                 active_counts[fact.entity_id] = active_counts.get(fact.entity_id, 0) + 1
+                if needle:
+                    fact_text_by_entity.setdefault(fact.entity_id, []).append(
+                        f"{fact.predicate} {fact.value_text}".casefold()
+                    )
 
-            nodes: list[dict[str, Any]] = []
+            if needle:
+                matched_ids: set[str] = set()
+                for nid in node_ids:
+                    if nid not in entities_by_id:
+                        continue
+                    if (
+                        needle in display_names_by_id[nid].casefold()
+                        or needle in nid.casefold()
+                        or any(needle in text for text in fact_text_by_entity.get(nid, ()))
+                    ):
+                        matched_ids.add(nid)
+                node_ids = matched_ids
+                edges = [
+                    edge
+                    for edge in edges
+                    if edge.source_entity_id in node_ids and edge.target_entity_id in node_ids
+                ]
+
+            all_nodes: list[dict[str, Any]] = []
             for nid in sorted(node_ids):
                 entity = entities_by_id.get(nid)
                 if entity is None:
                     continue
                 entity_type_str = _entity_type_str(entity)
-                nodes.append(
+                all_nodes.append(
                     {
                         "entity_id": nid,
                         "canonical_name": display_names_by_id[nid],
@@ -831,7 +860,7 @@ class EntityWikiService:
                         "active_fact_count": active_counts.get(nid, 0),
                     }
                 )
-            nodes.sort(
+            all_nodes.sort(
                 key=lambda item: (
                     str(item["category"]),
                     str(item["canonical_name"]).casefold(),
@@ -839,13 +868,30 @@ class EntityWikiService:
                 )
             )
             category_counts = {cat.value: 0 for cat in WikiCategory}
-            for node in nodes:
-                cat_key = str(node["category"])
-                category_counts[cat_key] = category_counts.get(cat_key, 0) + 1
+            for cat in categories_by_id.values():
+                category_counts[cat.value] = category_counts.get(cat.value, 0) + 1
+
+            total_node_count = len(all_nodes)
+            total_edge_count = len(edges)
+            truncated = total_node_count > bounded_limit
+            if truncated:
+                nodes = all_nodes[:bounded_limit]
+                included_ids = {str(node["entity_id"]) for node in nodes}
+                edges = [
+                    edge
+                    for edge in edges
+                    if edge.source_entity_id in included_ids and edge.target_entity_id in included_ids
+                ]
+            else:
+                nodes = all_nodes
+
             return {
                 "nodes": nodes,
                 "edges": [edge.to_dict() for edge in edges],
                 "category_counts": category_counts,
+                "total_node_count": total_node_count,
+                "total_edge_count": total_edge_count,
+                "truncated": truncated,
             }
 
 

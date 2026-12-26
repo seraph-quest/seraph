@@ -84,6 +84,10 @@ export {
   type EntityWikiTabProps,
 } from "./components/EntityWikiTab";
 export {
+  KnowledgeGraphCanvas,
+  type KnowledgeGraphCanvasProps,
+} from "./components/KnowledgeGraphCanvas";
+export {
   ContextInspectorPanel,
   ContextNodeKind,
   ContextBlockKind,

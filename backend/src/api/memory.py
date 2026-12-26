@@ -35,7 +35,12 @@ from src.memory.control import (
     restore_memory_recovery as restore_memory_recovery_control,
 )
 from src.memory.decay import summarize_memory_reconciliation_state
-from src.memory.entity_wiki import WikiCategory, get_entity_wiki_service
+from src.memory.entity_wiki import (
+    DEFAULT_GRAPH_NODE_LIMIT,
+    MAX_GRAPH_NODE_LIMIT,
+    WikiCategory,
+    get_entity_wiki_service,
+)
 from src.memory.providers import list_memory_provider_inventory
 from src.memory.repository import memory_repository
 from src.memory.procedure_preferences import ProcedurePreferenceActionRequest
@@ -270,6 +275,8 @@ async def get_wiki_graph(
     http_request: Request,
     category: WikiCategory | None = None,
     entity_id: str | None = Query(default=None, max_length=64),
+    q: str | None = Query(default=None, max_length=200),
+    limit: int = Query(default=DEFAULT_GRAPH_NODE_LIMIT, ge=1, le=MAX_GRAPH_NODE_LIMIT),
 ):
     """Return typed EntityGraphEdge knowledge-graph links for owner-anchored entities (#1318)."""
     authenticated_memory_context(http_request)
@@ -278,6 +285,8 @@ async def get_wiki_graph(
             http_request.state.operator,
             category=category,
             entity_id=entity_id,
+            query=q,
+            limit=limit,
         )
 
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   BadgeTone,
   ButtonVariant,
@@ -174,6 +174,38 @@ export function ModelConfigSection({
   const [nearTextConsent, setNearTextConsent] = useState(false);
 
   const loadSeqRef = useRef(0);
+  const tablistRef = useRef<HTMLDivElement | null>(null);
+  const tabIdPrefix = useId();
+  const ownTabId = `${tabIdPrefix}-tab-own`;
+  const nearTabId = `${tabIdPrefix}-tab-near`;
+  const ownPanelId = `${tabIdPrefix}-panel-own`;
+  const nearPanelId = `${tabIdPrefix}-panel-near`;
+
+  const selectProviderTab = (next: ModelProviderTab, focusTab = false) => {
+    setProviderTab(next);
+    if (focusTab) {
+      tablistRef.current
+        ?.querySelector<HTMLButtonElement>(`[data-provider-tab="${next}"]`)
+        ?.focus();
+    }
+  };
+
+  const handleProviderTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+      event.preventDefault();
+      const next =
+        providerTab === ModelProviderTab.OwnServer
+          ? ModelProviderTab.NearTee
+          : ModelProviderTab.OwnServer;
+      selectProviderTab(next, true);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      selectProviderTab(ModelProviderTab.OwnServer, true);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      selectProviderTab(ModelProviderTab.NearTee, true);
+    }
+  };
 
   const hydrateFromFabric = useCallback((data: ModelFabricPayload) => {
     const own = data.own_server;
@@ -529,23 +561,38 @@ export function ModelConfigSection({
     <div className="px-sidebar-stack" data-testid="model-config-section">
       <div className="px-row-between">
         <span className="px-label">Model Providers</span>
-        <div className="px-row-gap" role="tablist" aria-label="Model providers">
+        <div
+          ref={tablistRef}
+          className="px-row-gap"
+          role="tablist"
+          aria-label="Model providers"
+        >
           <PixelButton
+            id={ownTabId}
             type="button"
             role="tab"
             aria-selected={providerTab === ModelProviderTab.OwnServer}
+            aria-controls={ownPanelId}
+            tabIndex={providerTab === ModelProviderTab.OwnServer ? 0 : -1}
             variant={providerTab === ModelProviderTab.OwnServer ? ButtonVariant.Primary : ButtonVariant.Ghost}
-            onClick={() => setProviderTab(ModelProviderTab.OwnServer)}
+            onClick={() => selectProviderTab(ModelProviderTab.OwnServer)}
+            onKeyDown={handleProviderTabKeyDown}
+            data-provider-tab={ModelProviderTab.OwnServer}
             data-testid="model-provider-tab-own"
           >
             <span>Your Own Server</span>
           </PixelButton>
           <PixelButton
+            id={nearTabId}
             type="button"
             role="tab"
             aria-selected={providerTab === ModelProviderTab.NearTee}
+            aria-controls={nearPanelId}
+            tabIndex={providerTab === ModelProviderTab.NearTee ? 0 : -1}
             variant={providerTab === ModelProviderTab.NearTee ? ButtonVariant.Primary : ButtonVariant.Ghost}
-            onClick={() => setProviderTab(ModelProviderTab.NearTee)}
+            onClick={() => selectProviderTab(ModelProviderTab.NearTee)}
+            onKeyDown={handleProviderTabKeyDown}
+            data-provider-tab={ModelProviderTab.NearTee}
             data-testid="model-provider-tab-near"
           >
             <span>NEAR AI</span>
@@ -575,7 +622,13 @@ export function ModelConfigSection({
           </div>
         </PixelFrame>
       ) : providerTab === ModelProviderTab.OwnServer ? (
-        <PixelFrame className="px-editor-card" data-testid="own-server-config-panel">
+        <PixelFrame
+          id={ownPanelId}
+          role="tabpanel"
+          aria-labelledby={ownTabId}
+          className="px-editor-card"
+          data-testid="own-server-config-panel"
+        >
           <div className="px-row-between">
             <strong>Your Own Server (ADR-040)</strong>
             <PixelBadge tone={statusBadgeTone(fabric?.own_server?.status)}>
@@ -743,7 +796,13 @@ export function ModelConfigSection({
           </div>
         </PixelFrame>
       ) : (
-        <PixelFrame className="px-editor-card" data-testid="near-tee-config-panel">
+        <PixelFrame
+          id={nearPanelId}
+          role="tabpanel"
+          aria-labelledby={nearTabId}
+          className="px-editor-card"
+          data-testid="near-tee-config-panel"
+        >
           <div className="px-row-between">
             <strong>NEAR AI (Private Cloud)</strong>
             <PixelBadge tone={fabric?.near_tee?.key_present ? BadgeTone.Ready : BadgeTone.NeedsYou}>

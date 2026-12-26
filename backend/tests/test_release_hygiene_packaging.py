@@ -124,6 +124,12 @@ def _stage_installer_env(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path, 
         encoding="utf-8",
     )
     os.chmod(uv_shim, 0o755)
+    node_shim = fake_bin / "node"
+    node_shim.write_text("#!/usr/bin/env bash\nprintf 'v24.13.1\\n'\n", encoding="utf-8")
+    os.chmod(node_shim, 0o755)
+    npm_shim = fake_bin / "npm"
+    npm_shim.write_text("#!/usr/bin/env bash\nprintf '11.8.0\\n'\n", encoding="utf-8")
+    os.chmod(npm_shim, 0o755)
     (fake_bin / "python3").symlink_to(sys.executable)
 
     workspace = tmp_path / "workspace"
@@ -281,6 +287,7 @@ def test_package_release_homebrew_standalone_target_and_manifest_truth(tmp_path:
     formula = (out_dir / "seraph.rb").read_text(encoding="utf-8")
     assert 'url "https://downloads.example.invalid/seraph/v1.0.0/seraph-1.0.0-bundle.tar.gz"' in formula
     assert f'sha256 "{_sha256_file(bundle)}"' in formula
+    assert 'depends_on "node"' in formula
 
     manifest = json.loads((out_dir / "release-manifest.json").read_text(encoding="utf-8"))
     assert manifest["schema_version"] == "seraph.release-manifest.v1"

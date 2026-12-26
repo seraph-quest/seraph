@@ -5755,6 +5755,29 @@ for inventory and maintenance, not application transport or a required tunnel.
 
 ## Run The Current App
 
+For a single-command local profile install, upgrade, or uninstall (`#1323`), use
+`scripts/install_local.sh`:
+
+```bash
+./scripts/install_local.sh --install --dry-run   # validate prereqs & paths with zero mutations
+./scripts/install_local.sh --install             # create .env.dev (0600) if absent & sync backend
+./scripts/install_local.sh --upgrade             # online-safe SQLite backup, preserve env/data, sync
+./scripts/install_local.sh --uninstall           # remove managed runtime caches; keep workspace & env
+```
+
+It checks Python 3.12+, `uv`, and Node.js `^20.19.0 || ^22.12.0 || >=24.0.0`
+plus `npm` (`--skip-node-check` skips Node/npm for backend-only headless
+installs), rejects symlinks on workspace/backup/env/venv/logs/launchd paths,
+never overwrites an existing `.env.dev` without `--yes-overwrite-env`, never
+prints or sources secret values, and never silently curl-pipes missing
+prerequisites. On macOS, `./scripts/install_local.sh --install-launchd` writes
+an XML-escaped `~/Library/LaunchAgents/quest.seraph.local.plist` bound strictly
+to `BACKEND_BIND_HOST=127.0.0.1` with zero embedded secrets or ambient
+environment values (remove with `--uninstall-launchd`; pass `--launchd-dir
+<path>` to write without calling `launchctl`). This manages local dev
+`manage.sh -e dev local run` only; it does not provide code signing,
+notarization, remote auto-update, or a production `launchd` unit.
+
 ```bash
 cp env.dev.example .env.dev
 ./manage.sh -e dev local up
@@ -6000,7 +6023,7 @@ native or Compose, serves no API schema or docs pages (`/docs`, `/redoc`,
   `loginctl enable-linger`, which Seraph never runs. Seraph adds no restart or
   stop timing; systemd's defaults apply. `KillMode=mixed` means a stop signals
   only the server first, as `host down` does, and systemd then ends anything
-  left over. There is no launchd file yet.
+  left over. There is no launchd file for prod yet.
 
 ### Local single-operator mode without login (#1161, branch-local)
 

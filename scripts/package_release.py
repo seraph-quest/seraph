@@ -432,6 +432,7 @@ def render_homebrew_formula(
         "\n"
         '  depends_on "python@3.12"\n'
         '  depends_on "uv"\n'
+        '  depends_on "node"\n'
         "\n"
         "  def install\n"
         '    libexec.install Dir["*"]\n'

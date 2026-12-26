@@ -82,7 +82,7 @@ function matchesCatalogFocus(
 export function ExtensionsTab({ bridge, focusTarget, onOpenArmory }: ExtensionsTabProps) {
   const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [catalogItems, setCatalogItems] = useState<CatalogItemRow[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -146,12 +146,36 @@ export function ExtensionsTab({ bridge, focusTarget, onOpenArmory }: ExtensionsT
     const targetKey = `${parsedFocus.kind ?? "any"}:${parsedFocus.value}`;
     if (loading || lastScrolledTargetRef.current === targetKey) return;
     const el = focusedItemRef.current;
-    if (el) {
+    if (!el) return;
+
+    const scrollToTarget = () => {
       lastScrolledTargetRef.current = targetKey;
       if (typeof el.scrollIntoView === "function") {
-        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        el.scrollIntoView({ behavior: "auto", block: "center" });
       }
+      const drawerBody = el.closest(".px-drawer-body");
+      if (
+        drawerBody instanceof HTMLElement
+        && drawerBody.scrollHeight > drawerBody.clientHeight
+      ) {
+        const bodyRect = drawerBody.getBoundingClientRect();
+        const elRect = el.getBoundingClientRect();
+        const isVisible = elRect.top >= bodyRect.top && elRect.bottom <= bodyRect.bottom;
+        if (!isVisible) {
+          drawerBody.scrollTop = Math.max(
+            0,
+            drawerBody.scrollTop + (elRect.top - bodyRect.top) - (drawerBody.clientHeight - elRect.height) / 2,
+          );
+        }
+      }
+    };
+
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      const frameId = window.requestAnimationFrame(scrollToTarget);
+      return () => window.cancelAnimationFrame(frameId);
     }
+    scrollToTarget();
+    return undefined;
   }, [loading, parsedFocus, skills, catalogItems]);
 
   const handleToggleSkill = async (skill: SkillSummary) => {

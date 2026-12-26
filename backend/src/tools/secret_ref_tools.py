@@ -173,6 +173,7 @@ class SecretRefResolvingTool(Tool):
                 result,
                 resolved_secret_values,
                 min_length=4,
+                redact_short_tokens=True,
             )
             if leaked:
                 raise ValueError(

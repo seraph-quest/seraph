@@ -84,6 +84,16 @@ export {
   type EntityWikiTabProps,
 } from "./components/EntityWikiTab";
 export {
+  ContextInspectorPanel,
+  ContextNodeKind,
+  ContextBlockKind,
+  type ContextInspectorPanelProps,
+  type ContextGraphNodeItem,
+  type FoldedSpanItem,
+  type ContextTurnBlockItem,
+  type SessionContextStatePayload,
+} from "./components/ContextInspectorPanel";
+export {
   SkillDiffReviewer,
   type SkillDiffReviewerProps,
 } from "./components/SkillDiffReviewer";
@@ -167,6 +177,17 @@ export {
   ExtensionsTab,
   type ExtensionsTabProps,
 } from "./components/ExtensionsTab";
+export {
+  ProactiveReadinessCard,
+  ProactiveReadinessState,
+  parseProactiveReadinessPayload,
+  type ProactiveReadinessCardProps,
+  type ProactiveResearchReadiness,
+  type PairedEdgeNodesReadiness,
+  type BrowserCompanionPackReadiness,
+  type ConnectorReadinessItem,
+  type ProactiveDailyLoopReadiness,
+} from "./components/ProactiveReadinessCard";
 export {
   ResearchRoutinesPanel,
   DossierActionCardKind,

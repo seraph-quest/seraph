@@ -18,6 +18,22 @@ os.environ.setdefault("CAPABILITY_JOURNAL_SECRET", "test-capability-journal-secr
 # ships. No test may reach the network, so every test process uses the bundled map.
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "true"
 
+# tiktoken downloads BPE vocabularies from openaipublic.blob.core.windows.net on cold
+# caches, which trips the DNS guard (#1496) on fresh CI runners. Disable URL fetches
+# here while preserving local cache/file reads so callers fall back cleanly offline.
+import tiktoken.load as _tiktoken_load
+
+_orig_tiktoken_read_file = _tiktoken_load.read_file
+
+
+def _offline_tiktoken_read_file(blobpath: str) -> bytes:
+    if isinstance(blobpath, str) and blobpath.lower().startswith(("http://", "https://")):
+        raise RuntimeError("tiktoken network download disabled in tests")
+    return _orig_tiktoken_read_file(blobpath)
+
+
+_tiktoken_load.read_file = _offline_tiktoken_read_file
+
 
 def pytest_configure(config):
     # Process-global state (#1223): every test starts from the same registered

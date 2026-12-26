@@ -12,8 +12,8 @@ from typing import NoReturn
 
 EXTERNAL_AGENT_RUNTIME_REMOVED = "external_agent_runtime_removed"
 EXTERNAL_AGENT_MIGRATION_GUIDANCE = (
-    "Command-backed external agent runtimes were removed. Select a local, "
-    "OpenRouter, or generic OpenAI-compatible inference profile instead."
+    "Command-backed external agent runtimes were removed. Select a NEAR TEE "
+    "or own-server inference profile in Settings -> Model instead."
 )
 _LEGACY_EXTERNAL_AGENT_MODEL_IDS = {"codex", "codex-local", "local-codex"}
 

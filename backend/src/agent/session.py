@@ -1210,7 +1210,14 @@ class SessionManager:
                 return ""
 
             msg_dicts = [
-                {"role": m.role, "content": m.content, "created_at": m.created_at.isoformat()}
+                {
+                    "id": m.id,
+                    "role": m.role,
+                    "content": m.content,
+                    "tool_used": m.tool_used,
+                    "step_number": m.step_number,
+                    "created_at": m.created_at.isoformat(),
+                }
                 for m in messages
             ]
 

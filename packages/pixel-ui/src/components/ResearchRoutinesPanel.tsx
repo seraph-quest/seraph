@@ -4,10 +4,12 @@ import {
   ButtonVariant,
   FrameVariant,
   PixelIconName,
+  type SettingsSection,
 } from "../types";
 import { humanizeError } from "../lib/humanErrors";
 import { type SeraphHostBridge } from "../runtime/hostBridge";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "./primitives";
+import { ProactiveReadinessCard } from "./ProactiveReadinessCard";
 
 export enum DossierActionCardRiskTier {
   SessionLowRisk = "session_low_risk",
@@ -106,6 +108,7 @@ export interface TelegramDossierReceipt {
 
 export interface ResearchRoutinesPanelProps {
   bridge: SeraphHostBridge;
+  onOpenSettings?: (section: SettingsSection, focusTarget?: string) => void;
 }
 
 async function readApiError(resp: Response, fallback: string): Promise<string> {
@@ -244,11 +247,12 @@ function riskTierLabel(card: DossierActionCardItem): string {
     : "Exact-Digest Approval Required";
 }
 
-export function ResearchRoutinesPanel({ bridge }: ResearchRoutinesPanelProps) {
+export function ResearchRoutinesPanel({ bridge, onOpenSettings }: ResearchRoutinesPanelProps) {
   const [loading, setLoading] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [readinessRefreshToken, setReadinessRefreshToken] = useState(0);
 
   const [templates, setTemplates] = useState<SignalBlueprintTemplate[]>([]);
   const [instances, setInstances] = useState<SignalBlueprintInstance[]>([]);
@@ -466,6 +470,7 @@ export function ResearchRoutinesPanel({ bridge }: ResearchRoutinesPanelProps) {
       setNewInstanceName("");
       setSlotValues({});
       setNotice(`Created research blueprint "${trimmedName}".`);
+      setReadinessRefreshToken((prev) => prev + 1);
       await loadAll();
     } catch (err) {
       if (mountedRef.current) {
@@ -494,6 +499,7 @@ export function ResearchRoutinesPanel({ bridge }: ResearchRoutinesPanelProps) {
           return;
         }
         setNotice(`${nextEnabled ? "Enabled" : "Paused"} blueprint "${instance.name}".`);
+        setReadinessRefreshToken((prev) => prev + 1);
         await loadAll();
       } catch (err) {
         if (mountedRef.current) {
@@ -537,6 +543,7 @@ export function ResearchRoutinesPanel({ bridge }: ResearchRoutinesPanelProps) {
         const tgNote = data.telegram?.status ? ` (Telegram: ${data.telegram.status})` : "";
         setNotice(`Built daily dossier ${built.dossier_date}${tgNote}.`);
       }
+      setReadinessRefreshToken((prev) => prev + 1);
       await loadAll();
     } catch (err) {
       if (mountedRef.current) {
@@ -624,6 +631,14 @@ export function ResearchRoutinesPanel({ bridge }: ResearchRoutinesPanelProps) {
       {error ? (
         <div className="px-muted" data-testid="research-routines-error">{error}</div>
       ) : null}
+
+      <ProactiveReadinessCard
+        bridge={bridge}
+        onOpenSettings={onOpenSettings}
+        onRunDossierNow={() => void handleBuildDailyDossier()}
+        runningDossier={busyKey === "run-daily-dossier"}
+        refreshToken={readinessRefreshToken}
+      />
 
       {/* Create Blueprint Instance from Template */}
       {templates.length > 0 ? (

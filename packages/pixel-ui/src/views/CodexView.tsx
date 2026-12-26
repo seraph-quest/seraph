@@ -22,6 +22,7 @@ import {
 } from "../types";
 import { COMMUNICATION_TONE_OPTIONS, humanizeError } from "../lib/humanErrors";
 import { ArtifactsDeskTab } from "../components/ArtifactsDeskTab";
+import { ContextInspectorPanel } from "../components/ContextInspectorPanel";
 import { EntityWikiTab } from "../components/EntityWikiTab";
 import {
   PixelBadge,
@@ -885,6 +886,8 @@ export function CodexView({ bridge }: CodexViewProps) {
       </div>
 
       <div className="px-sidebar-stack">
+        {isDesktopReady ? <ContextInspectorPanel bridge={bridge} mobileLocked={!isDesktopReady} /> : null}
+
         {isDesktopReady ? (
           <PixelFrame variant={FrameVariant.Gold} className="px-card" data-testid="memory-dreaming-card">
             <div className="px-row-between">

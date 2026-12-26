@@ -374,7 +374,7 @@ _HTTP_ROUTERS = (
     "activity", "approvals", "audit", "auth", "automation", "blueprints", "browser", "calendar", "calendar_reschedule", "canvas",
     "capabilities", "capability_packs", "catalog", "chat", "connections", "connectors", "desktop_control", "documents", "evolution",
     "extensions", "forgejo", "goals", "guardian_inbox", "local_drafts", "local_model_pack", "mail", "mcp", "memory",
-    "moltbook", "nodes", "operator", "reports", "sessions", "signals", "skills", "task_evidence", "teams", "tools", "voice",
+    "moltbook", "nodes", "operator", "proactive_research", "reports", "sessions", "signals", "skills", "task_evidence", "teams", "tools", "voice",
     "work_board", "workflows",
 )
 _COCKPIT = "seraph-cockpit"
@@ -435,6 +435,8 @@ OWNERS = (*OWNERS,
         "src.api.extension_metadata:bounded_extension_metadata": "thread",
         "src.api.local_model_pack:list_local_model_packs": "thread",
         "src.api.mcp:update_plugins_config": "thread",
+        "src.api.proactive_research:get_proactive_research_readiness": "thread",
+        "src.api.sessions:get_session_context_state": "thread",
         f"{_LS}voice_service_client.aclose]": "lifespan_step",
         "src.voice.client:_schedule_client_close": "background_task",
         **{f"src.api.operator:{name}": "thread" for name in (
@@ -469,7 +471,9 @@ OWNERS = (*OWNERS,
 # consent is current.
 OWNERS = (*OWNERS,
     *_owned("seraph.observer.v1", "seraph-edge", {
-           "src.api.observer:router": "router", "src.api.selected_context:router": "router",
+           "src.api.observer:router": "router",
+           "src.api.observer_artifacts:router": "router",
+           "src.api.selected_context:router": "router",
            # The daemon-pairing consent read, off the event loop (#1209).
            "src.runtime_plugins.adapters:_daemon_ingest_consent": "thread",
            "src.observer.local_capture_upload:_enforce_store_cap": "thread",

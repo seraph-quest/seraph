@@ -29,9 +29,10 @@ from src.workflows.proactive_research import (
     build_research_blueprint_engine,
     list_persisted_dossiers,
     read_dossier_markdown,
-    run_enabled_research_blueprints_and_build_dossier,
+    run_enabled_research_blueprints_and_build_dossier_async,
     send_dossier_telegram_summary,
 )
+from src.workflows.research_source_collectors import SourceCollectionReceipt
 
 
 router = APIRouter()
@@ -110,6 +111,7 @@ class RunDailyResearchDossierResponse(BaseModel):
     evaluated_instance_count: int = Field(ge=0)
     skipped_instance_count: int = Field(ge=0)
     failed_instances: list[FailedBlueprintInstance] = Field(default_factory=list)
+    source_receipts: list[SourceCollectionReceipt] = Field(default_factory=list)
     telegram: TelegramDossierNotificationReceipt
 
 
@@ -254,7 +256,7 @@ async def run_daily_research_dossier(
     operator = _require_authenticated_capability_operator(request)
     response.headers["Cache-Control"] = "no-store"
     try:
-        run_result = run_enabled_research_blueprints_and_build_dossier(
+        run_result = await run_enabled_research_blueprints_and_build_dossier_async(
             workspace_dir=settings.workspace_dir,
             dossier_date=req.dossier_date,
             title=req.title,
@@ -281,6 +283,7 @@ async def run_daily_research_dossier(
             evaluated_instance_count=run_result.evaluated_instance_count,
             skipped_instance_count=run_result.skipped_instance_count,
             failed_instances=run_result.failed_instances,
+            source_receipts=run_result.source_receipts,
             telegram=telegram_receipt,
         )
     except (ProactiveResearchError, BlueprintEngineError) as exc:

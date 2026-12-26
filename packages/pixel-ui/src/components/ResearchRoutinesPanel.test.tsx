@@ -201,6 +201,18 @@ describe("ResearchRoutinesPanel", () => {
           evaluated_instance_count: 1,
           skipped_instance_count: 0,
           failed_instances: [],
+          source_receipts: [
+            {
+              instance_id: "leitro-digest",
+              template_id: "blueprint.research.mcp_knowledge_digest.v1",
+              adapter_kind: "mcp_read_snapshot",
+              source_id: "mcp:leitro-research/list_notes",
+              status: "collected",
+              item_count: 3,
+              detail: "Collected 3 item(s) from mcp:leitro-research/list_notes.",
+              collected_at: "2026-12-22T09:00:00Z",
+            },
+          ],
           telegram: {
             status: "skipped_not_paired",
             dossier_date: "2026-12-22",
@@ -274,6 +286,10 @@ describe("ResearchRoutinesPanel", () => {
     await waitFor(() =>
       expect(screen.getByTestId("research-routines-notice").textContent).toMatch(/skipped_not_paired/),
     );
+    const receiptsBox = await screen.findByTestId("research-source-receipts");
+    expect(within(receiptsBox).getByText("mcp:leitro-research/list_notes")).toBeTruthy();
+    expect(within(receiptsBox).getByText("collected")).toBeTruthy();
+    expect(within(receiptsBox).getByText("3 items")).toBeTruthy();
   });
 
   it("surfaces markdown fetch errors visibly and fails closed on mismatched ADR-044 action card tiers", async () => {

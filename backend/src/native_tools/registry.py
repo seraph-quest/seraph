@@ -232,6 +232,11 @@ TOOL_METADATA: dict[str, dict] = {
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["conversation_history_read"],
     },
+    "unfold_context_span": {
+        "description": "List folded context spans or losslessly unfold a folded span in the current session",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["conversation_history_read"],
+    },
     "get_scheduled_jobs": {
         "description": "List persisted scheduled jobs and their runtime status",
         "policy_modes": ["safe", "balanced", "full"],

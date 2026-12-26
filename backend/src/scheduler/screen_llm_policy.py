@@ -91,7 +91,7 @@ async def screen_derived_llm_decision(runtime_path: str) -> ScreenDerivedLlmDeci
     """Return whether a screen-derived LLM prompt may be sent for this runtime path."""
     # The digest is its own user-visible report surface.  Do not accidentally
     # inherit the end-of-day report flag and leave an explicitly enabled digest
-    # permanently disabled in the OpenRouter-only deployment.
+    # permanently disabled when end-of-day report LLM analysis is off.
     from src.runtime_plugins.profiles import screenshot_observation_digest_enabled
     enabled = (
         screenshot_observation_digest_enabled()

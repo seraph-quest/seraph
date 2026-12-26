@@ -1,11 +1,11 @@
 {
  "version": "2026.12.10",
  "build_id": "SERAPH_PRIME_v2026.12.10",
- "provider": "openrouter",
- "model": "x-ai/grok-4.1-fast",
- "model_label": "grok-4.1-fast",
- "api_base": "https://openrouter.ai/api/v1",
- "active_profile": "openrouter",
+ "provider": "near_tee",
+ "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+ "model_label": "DeepSeek-V4.1-Flash-1017",
+ "api_base": "https://cloud-api.near.ai/v1",
+ "active_profile": "near_tee.text",
  "effective_runtime": {
   "runtime_path": "chat_agent",
   "active_profile": "near_tee.text",
@@ -48,10 +48,10 @@
   },
   "legacy_local_route_blocked": true
  },
- "default_provider": "openrouter",
- "default_model": "openrouter/x-ai/grok-4.1-fast",
- "default_model_label": "grok-4.1-fast",
- "default_api_base": "https://openrouter.ai/api/v1",
+ "default_provider": "near_tee",
+ "default_model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+ "default_model_label": "DeepSeek-V4.1-Flash-1017",
+ "default_api_base": "https://cloud-api.near.ai/v1",
  "provider_profiles": [
   {
    "id": "claude-anthropic",
@@ -255,9 +255,9 @@
   {
    "id": "openai-compatible",
    "provider_kind": "openai_compatible",
-   "model": "openrouter/x-ai/grok-4.1-fast",
-   "transport_model": "openrouter/x-ai/grok-4.1-fast",
-   "api_base": "https://openrouter.ai/api/v1",
+   "model": "openai/gpt-5.5",
+   "transport_model": "gpt-5.5",
+   "api_base": "https://api.openai.com/v1",
    "enabled": true,
    "keyless": false,
    "env_secret": "[redacted]",
@@ -295,66 +295,6 @@
    "contract_hash": "e714a3adc26292b39ddb9b728cd20630ec7fe6c4a36fa9840ef1f91c51f77399",
    "model_fabric_eligible": false,
    "model_fabric_exclusion_reason": "provider_kind_not_allowed"
-  },
-  {
-   "id": "openrouter",
-   "provider_kind": "openrouter",
-   "model": "openrouter/x-ai/grok-4.1-fast",
-   "transport_model": "x-ai/grok-4.1-fast",
-   "api_base": "https://openrouter.ai/api/v1",
-   "enabled": true,
-   "keyless": false,
-   "env_secret": "[redacted]",
-   "secret_env": "[redacted]",
-   "secret_ref": "[redacted]",
-   "secret_configured": false,
-   "missing_secret": true,
-   "options": {
-    "provider": {
-     "only": [],
-     "allow_fallbacks": false,
-     "require_parameters": true,
-     "data_collection": "deny",
-     "data_retention_policy": "deny",
-     "zdr": true
-    }
-   },
-   "capabilities": [
-    "text",
-    "reasoning",
-    "tool_use",
-    "streaming"
-   ],
-   "cost": "medium",
-   "cost_tier": "medium",
-   "latency": "medium",
-   "latency_tier": "medium",
-   "task": "general",
-   "task_class": "general",
-   "task_classes": [
-    "interactive_chat",
-    "report_synthesis",
-    "memory_synthesis",
-    "agent_reasoning"
-   ],
-   "budget": "medium",
-   "budget_class": "medium",
-   "fallback": [],
-   "fallback_models": [],
-   "safety_notes": "OpenRouter-compatible cloud profile; credentials stay provider-scoped.",
-   "transport_adapter": "openai_compatible_chat",
-   "context_window_tokens": null,
-   "max_output_tokens": null,
-   "cost_microusd": null,
-   "cost_source": null,
-   "cost_source_updated_at": null,
-   "local_resource_ms": null,
-   "max_latency_ms": null,
-   "follow_redirects": false,
-   "schema_version": "seraph.model-fabric.v1",
-   "contract_hash": "32c92d6fa229bfe6a3b665efb464742caaaed7cd4ef2a9fb77d826caac6379ab",
-   "model_fabric_eligible": false,
-   "model_fabric_exclusion_reason": "openrouter_retired"
   }
  ],
  "vlm_runtime": {
@@ -402,31 +342,15 @@
   }
  },
  "model_fabric": {
-  "status": "blocked",
+  "status": "ready",
   "configuration_status": "ready",
   "configuration_error": null,
-  "configured_chat_profile": "openrouter",
+  "configured_chat_profile": "near_tee.text",
   "inference_readiness": {
-   "status": "blocked",
-   "profile_id": "openrouter",
-   "provider": null,
-   "reasons": [
-    "openrouter_retired",
-    "no_active_provider",
-    "profile_ineligible:openrouter_retired",
-    "credential_missing",
-    "context_bound_missing",
-    "output_bound_missing",
-    "latency_bound_missing",
-    "cost_bound_missing",
-    "cost_source_missing",
-    "proof_missing:health",
-    "proof_missing:latency_ms",
-    "proof_missing:streaming",
-    "proof_missing:text",
-    "proof_missing:tool_use",
-    "chat_provider_policy_missing"
-   ]
+   "status": "ready",
+   "profile_id": "near_tee.text",
+   "provider": "near_tee",
+   "reasons": []
   },
   "inference_accounting": {
    "authorized_period": "2026-11",
@@ -489,50 +413,11 @@
   ],
   "excluded_profiles": [
    {
-    "id": "openrouter",
-    "profile_contract_hash": "redacted-profile_contract_hash",
-    "provider_kind": "openrouter",
-    "model": "x-ai/grok-4.1-fast",
-    "api_base": "https://openrouter.ai/api/v1",
-    "enabled": true,
-    "keyless": false,
-    "secret_configured": false,
-    "missing_secret": true,
-    "capabilities": [
-     "text",
-     "reasoning",
-     "tool_use",
-     "streaming"
-    ],
-    "transport_adapter": "openai_compatible_chat",
-    "cost_microusd": null,
-    "cost_source": null,
-    "cost_source_updated_at": null,
-    "model_fabric_eligible": false,
-    "model_fabric_exclusion_reason": "openrouter_retired",
-    "routable": false,
-    "non_routable_reasons": [
-     "openrouter_retired",
-     "credential_missing",
-     "context_bound_missing",
-     "output_bound_missing",
-     "latency_bound_missing",
-     "cost_bound_missing",
-     "cost_source_missing",
-     "proof_missing:health",
-     "proof_missing:latency_ms",
-     "proof_missing:streaming",
-     "proof_missing:text",
-     "proof_missing:tool_use"
-    ],
-    "canary_timeout_seconds": 10
-   },
-   {
     "id": "openai-compatible",
     "profile_contract_hash": "redacted-profile_contract_hash",
     "provider_kind": "openai_compatible",
-    "model": "openrouter/x-ai/grok-4.1-fast",
-    "api_base": "https://openrouter.ai/api/v1",
+    "model": "openai/gpt-5.5",
+    "api_base": "https://api.openai.com/v1",
     "enabled": true,
     "keyless": false,
     "secret_configured": false,
@@ -832,46 +717,6 @@
    }
   },
   "proofs": [
-   {
-    "profile_id": "openrouter",
-    "capability": "health",
-    "status": "missing",
-    "outcome": null,
-    "checked_at": null,
-    "expires_at": null
-   },
-   {
-    "profile_id": "openrouter",
-    "capability": "latency_ms",
-    "status": "missing",
-    "outcome": null,
-    "checked_at": null,
-    "expires_at": null
-   },
-   {
-    "profile_id": "openrouter",
-    "capability": "streaming",
-    "status": "missing",
-    "outcome": null,
-    "checked_at": null,
-    "expires_at": null
-   },
-   {
-    "profile_id": "openrouter",
-    "capability": "text",
-    "status": "missing",
-    "outcome": null,
-    "checked_at": null,
-    "expires_at": null
-   },
-   {
-    "profile_id": "openrouter",
-    "capability": "tool_use",
-    "status": "missing",
-    "outcome": null,
-    "checked_at": null,
-    "expires_at": null
-   },
    {
     "profile_id": "openai-compatible",
     "capability": "health",

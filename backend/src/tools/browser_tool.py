@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from typing import Callable
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse, urlsplit, urlunparse
 
 from smolagents import tool
 
@@ -68,7 +68,33 @@ def _blocked_site_message(decision: SiteAccessDecision) -> str:
     return "Error: URL could not be evaluated by site policy."
 
 
-async def _route_guarded_browser_request(route, request) -> None:
+def _normalize_request_origin(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        return ""
+    if parts.username is not None or parts.password is not None:
+        return ""
+    scheme = parts.scheme.lower()
+    if not scheme or not parts.hostname:
+        return ""
+    host = parts.hostname.lower()
+    formatted_host = f"[{host}]" if ":" in host else host
+    default_port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    port_suffix = f":{port}" if port is not None and port != default_port else ""
+    return f"{scheme}://{formatted_host}{port_suffix}"
+
+
+async def _route_guarded_browser_request(
+    route,
+    request,
+    *,
+    allowed_origins: tuple[str, ...] | None = None,
+) -> None:
     decision = evaluate_site_access(request.url, resolve_dns=True)
     if not decision.allowed:
         logger.warning(
@@ -79,6 +105,17 @@ async def _route_guarded_browser_request(route, request) -> None:
         )
         await route.abort()
         return
+    if allowed_origins is not None:
+        request_origin = _normalize_request_origin(request.url)
+        normalized_allowlist = {_normalize_request_origin(item) for item in allowed_origins}
+        if not request_origin or request_origin not in normalized_allowlist:
+            logger.warning(
+                "Blocked dedicated browser request outside allowed_origins: url=%s origin=%s",
+                _safe_url_for_error(request.url),
+                request_origin or "(invalid)",
+            )
+            await route.abort()
+            return
     await route.continue_()
 
 

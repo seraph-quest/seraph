@@ -757,6 +757,24 @@ class ApprovalTool(Tool):
                 approval_owner_details["owner_kind"] = owner_kind
             if workflow_run_identity:
                 approval_owner_details["workflow_run_identity"] = workflow_run_identity
+            exact_payload_details: dict[str, Any] = {}
+            if fallback_context.get("require_exact_payload_digest") is True:
+                exact_payload_details["require_exact_payload_digest"] = True
+                if isinstance(fallback_context.get("payload_digest"), str) and fallback_context["payload_digest"]:
+                    exact_payload_details["payload_digest"] = fallback_context["payload_digest"]
+            audit_hook = getattr(self.wrapped_tool, "get_audit_arguments", None)
+            custom_audit_arguments = (
+                audit_hook(arguments)
+                if exact_payload_details and callable(audit_hook)
+                else None
+            )
+            if isinstance(custom_audit_arguments, dict):
+                safe_approval_arguments = redact_for_audit(custom_audit_arguments)
+                for digest_key in ("value_sha256", "value_bytes"):
+                    if digest_key in custom_audit_arguments and digest_key in safe_approval_arguments:
+                        safe_approval_arguments[digest_key] = custom_audit_arguments[digest_key]
+            else:
+                safe_approval_arguments = redact_for_audit(arguments)
             request = _run_async(
                 approval_repository.get_or_create_pending(
                     session_id=session_id,
@@ -765,8 +783,9 @@ class ApprovalTool(Tool):
                     summary=summary,
                     fingerprint=fingerprint,
                     details={
-                        "arguments": redact_for_audit(arguments),
+                        "arguments": safe_approval_arguments,
                         **approval_owner_details,
+                        **exact_payload_details,
                         **({"approval_context": fallback_context} if fallback_context else {}),
                         "approval_expires_at": approval_expires_at,
                         "expires_at": approval_expires_at,

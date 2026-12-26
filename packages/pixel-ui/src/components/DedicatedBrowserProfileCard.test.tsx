@@ -415,4 +415,204 @@ describe("DedicatedBrowserProfileCard", () => {
     render(<DedicatedBrowserProfileCard bridge={makeBridge(apiFetch)} mobileLocked={false} />);
     expect(await screen.findByTestId("dedicated-browser-profile-error")).toBeTruthy();
   });
+
+  it("renders exact-approval badges, Mac Edge Relay browser node status, and Open Session button", async () => {
+    const posts: Array<{ path: string; body: unknown }> = [];
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (init?.method === "POST" && path === "/api/browser/dedicated-profile/session/open") {
+        posts.push({ path, body: JSON.parse(String(init.body ?? "{}")) });
+        return jsonResp({
+          configured: true,
+          profile_slug: "work",
+          profile_dir: "/ws/browser-profiles/abc/work",
+          state: "active",
+          revision: 2,
+          allowed_origins: ["https://example.com"],
+          kill_switch_active: false,
+          active_session_id: "ded-sess-1",
+          cookie_import_blocked: true,
+          exact_approval_required_actions: ["delete", "payment", "post", "purchase", "submit"],
+          created_at: "2026-12-26T12:00:00Z",
+          updated_at: "2026-12-26T12:01:00Z",
+          revoked_at: null,
+        });
+      }
+      if (path === "/api/browser/edge-relay") {
+        return jsonResp({
+          available: true,
+          server_name: "dsh-browser-agent",
+          paired_browser_nodes: [
+            {
+              node_id: "mac-edge-1",
+              label: "MacBook Pro",
+              status: "online",
+              platform: "macos",
+              paired: true,
+              revoked: false,
+              can_dispatch: true,
+              browser_capability_state: "ready",
+              mcp_servers: ["dsh-browser-agent"],
+              has_dsh_browser_agent: true,
+            },
+          ],
+          kill_switch_active: false,
+          profile_revoked: false,
+          profile_state: "ready",
+          blocked_reason: null,
+          site_policy_note: "site_policy.py blocks loopback and private network addresses.",
+        });
+      }
+      if (path === "/api/browser/dedicated-profile/handoffs") {
+        return jsonResp({ handoffs: [] });
+      }
+      return jsonResp({
+        configured: true,
+        profile_slug: "work",
+        profile_dir: "/ws/browser-profiles/abc/work",
+        state: "ready",
+        revision: 1,
+        allowed_origins: ["https://example.com"],
+        kill_switch_active: false,
+        active_session_id: null,
+        cookie_import_blocked: true,
+        exact_approval_required_actions: ["delete", "payment", "post", "purchase", "submit"],
+        created_at: "2026-12-26T12:00:00Z",
+        updated_at: "2026-12-26T12:00:00Z",
+        revoked_at: null,
+      });
+    });
+
+    render(<DedicatedBrowserProfileCard bridge={makeBridge(apiFetch)} mobileLocked={false} />);
+
+    const badges = await screen.findByTestId("dedicated-browser-exact-approval-actions");
+    for (const action of ["submit", "purchase", "post", "payment", "delete"]) {
+      expect(badges.textContent).toContain(action);
+    }
+
+    const relay = await screen.findByTestId("dedicated-browser-edge-relay");
+    expect(relay.textContent).toContain("MacBook Pro (mac-edge-1)");
+    expect(relay.textContent).toContain("dsh-browser-agent");
+    expect(relay.textContent).toContain("site_policy.py");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Open Session" }));
+    expect(await screen.findByText("Dedicated browser session opened.")).toBeTruthy();
+    expect(posts[0]).toEqual({
+      path: "/api/browser/dedicated-profile/session/open",
+      body: {},
+    });
+  });
+
+  it("shows honest degraded state when Mac Edge Relay status fails to load", async () => {
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/browser/edge-relay") {
+        return jsonResp({ detail: { code: "node_offline" } }, 503);
+      }
+      return jsonResp({
+        configured: false,
+        profile_slug: null,
+        profile_dir: null,
+        state: "disabled",
+        revision: 0,
+        allowed_origins: [],
+        kill_switch_active: false,
+        active_session_id: null,
+        cookie_import_blocked: true,
+        exact_approval_required_actions: ["delete", "payment", "post", "purchase", "submit"],
+        created_at: null,
+        updated_at: null,
+        revoked_at: null,
+      });
+    });
+
+    render(<DedicatedBrowserProfileCard bridge={makeBridge(apiFetch)} mobileLocked={false} />);
+    const relayError = await screen.findByTestId("dedicated-browser-edge-relay-error");
+    expect(relayError.getAttribute("role")).toBe("alert");
+  });
+
+  it("refreshes edge relay status after kill switch and revoke mutations", async () => {
+    let relayFetchCount = 0;
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/api/browser/edge-relay") {
+        relayFetchCount += 1;
+        return jsonResp({
+          available: false,
+          server_name: "dsh-browser-agent",
+          paired_browser_nodes: [],
+          kill_switch_active: relayFetchCount > 1,
+          profile_revoked: relayFetchCount > 2,
+          profile_state: relayFetchCount > 2 ? "revoked" : "ready",
+          blocked_reason: relayFetchCount > 2
+            ? "browser_profile_revoked"
+            : relayFetchCount > 1
+              ? "browser_profile_kill_switch_active"
+              : "no_paired_browser_edge_node",
+          site_policy_note: "Seraph checks URL-bearing dispatch arguments with site_policy.py.",
+        });
+      }
+      if (path === "/api/browser/dedicated-profile/handoffs") {
+        return jsonResp({ handoffs: [] });
+      }
+      if (init?.method === "POST" && path.endsWith("/kill-switch")) {
+        return jsonResp({
+          configured: true,
+          profile_slug: "work",
+          profile_dir: "/ws/browser-profiles/abc/work",
+          state: "ready",
+          revision: 2,
+          allowed_origins: ["https://example.com"],
+          kill_switch_active: true,
+          active_session_id: null,
+          cookie_import_blocked: true,
+          exact_approval_required_actions: ["submit"],
+          created_at: "2026-12-26T12:00:00Z",
+          updated_at: "2026-12-26T12:01:00Z",
+          revoked_at: null,
+        });
+      }
+      if (init?.method === "POST" && path.endsWith("/revoke")) {
+        return jsonResp({
+          configured: true,
+          profile_slug: "work",
+          profile_dir: "/ws/browser-profiles/abc/work",
+          state: "revoked",
+          revision: 3,
+          allowed_origins: ["https://example.com"],
+          kill_switch_active: true,
+          active_session_id: null,
+          cookie_import_blocked: true,
+          exact_approval_required_actions: ["submit"],
+          created_at: "2026-12-26T12:00:00Z",
+          updated_at: "2026-12-26T12:02:00Z",
+          revoked_at: "2026-12-26T12:02:00Z",
+        });
+      }
+      return jsonResp({
+        configured: true,
+        profile_slug: "work",
+        profile_dir: "/ws/browser-profiles/abc/work",
+        state: "ready",
+        revision: 1,
+        allowed_origins: ["https://example.com"],
+        kill_switch_active: false,
+        active_session_id: null,
+        cookie_import_blocked: true,
+        exact_approval_required_actions: ["submit"],
+        created_at: "2026-12-26T12:00:00Z",
+        updated_at: "2026-12-26T12:00:00Z",
+        revoked_at: null,
+      });
+    });
+
+    render(<DedicatedBrowserProfileCard bridge={makeBridge(apiFetch)} mobileLocked={false} />);
+    await screen.findByText("No paired browser node");
+    expect(relayFetchCount).toBe(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Kill Switch (Close Session)" }));
+    await screen.findByText("Kill switch active");
+    expect(relayFetchCount).toBe(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Revoke Profile" }));
+    await screen.findByText("Profile revoked");
+    expect(relayFetchCount).toBe(3);
+  });
 });

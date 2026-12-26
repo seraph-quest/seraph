@@ -20,8 +20,70 @@ _EXECUTOR_KINDS = frozenset({"local", "docker_rootless", "docker_rootful"})
 _STATUS_VALUES = frozenset({"pending", "approved", "consumed", "expired", "rejected"})
 _GRANT_SCOPE_VALUES = frozenset(item.value for item in GrantScope)
 _RISK_TIER_VALUES = frozenset(item.value for item in WriteRiskTier)
+_BROWSER_ACTION_KINDS = frozenset({"submit", "purchase", "post", "payment", "delete"})
 _DIGEST_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SAFE_TEXT_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,256}$")
+
+
+def _safe_browser_origin(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw or len(raw) > 256 or any(ord(ch) < 33 or ord(ch) == 127 for ch in raw):
+        return None
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        return None
+    if (
+        parts.scheme.lower() not in {"http", "https"}
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+    ):
+        return None
+    scheme = parts.scheme.lower()
+    host = parts.hostname.lower()
+    formatted_host = f"[{host}]" if ":" in host else host
+    default_port = 443 if scheme == "https" else 80
+    port_suffix = f":{port}" if port is not None and port != default_port else ""
+    return f"{scheme}://{formatted_host}{port_suffix}"
+
+
+def _safe_browser_exact_payload_metadata(details: Mapping[str, Any]) -> dict[str, Any]:
+    """Project closed, non-secret exact-payload metadata for sensitive browser approvals."""
+    if _nested_value(details, "require_exact_payload_digest") is not True:
+        return {}
+    output: dict[str, Any] = {"require_exact_payload_digest": True}
+    payload_digest = _nested_value(details, "payload_digest")
+    if isinstance(payload_digest, str) and _DIGEST_RE.fullmatch(payload_digest):
+        output["payload_digest"] = payload_digest.lower()
+    origin = _safe_browser_origin(_nested_value(details, "origin"))
+    if origin is not None:
+        output["origin"] = origin
+    action_kind = _nested_value(details, "action_kind")
+    if isinstance(action_kind, str) and action_kind.strip().lower() in _BROWSER_ACTION_KINDS:
+        output["action_kind"] = action_kind.strip().lower()
+    target = _nested_value(details, "target")
+    if (
+        isinstance(target, str)
+        and 1 <= len(target.strip()) <= 128
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in target)
+    ):
+        output["target"] = target.strip()
+    value_sha256 = _nested_value(details, "value_sha256")
+    if isinstance(value_sha256, str) and _DIGEST_RE.fullmatch(value_sha256):
+        output["value_sha256"] = value_sha256.lower()
+    value_bytes = _nested_value(details, "value_bytes")
+    if type(value_bytes) is int and value_bytes >= 0:
+        output["value_bytes"] = value_bytes
+    return output
 
 
 def _nested_value(details: Mapping[str, Any], key: str) -> Any:
@@ -132,6 +194,7 @@ def approval_wire_metadata(details: Mapping[str, Any] | None) -> dict[str, Any]:
     safe_card = _safe_action_approval_card(details)
     if safe_card is not None:
         output["action_approval_card"] = safe_card
+    output.update(_safe_browser_exact_payload_metadata(details))
 
     expires = _nested_value(details, "expires_at")
     if expires is not None:

@@ -69,7 +69,7 @@ def test_every_former_1328_inventory_gap_is_owned_by_the_seam():
     for key in ("src.execution.repo_supervisor:main", "src.execution.repo_supervisor:run_command",
                 "src.workflows.repo_repair_source:execute_repository_iteration",
                 "src.workflows.repo_publication:RepoPublicationService.execute",
-                "src.api.workflows:_recover_repo_change_after_restart_inner",
+                "src.api.workflows_repo_change_ops:_recover_repo_change_after_restart_inner",
                 "src.runtime_plugins.application:_full_services[step=repository_seam.attach]"):
         assert key in owned, key
     assert all(row.bundle == "seraph-capabilities" for row in inventory.OWNERS if row.domain == REPOSITORY_DOMAIN)

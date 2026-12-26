@@ -5,10 +5,15 @@ import {
   AudioOwnership,
   CompanionState,
   HostPlatform,
+  SettingsSection,
   ThemeMode,
   type ChatSnapshot,
   type SeraphHostBridge,
 } from "../index";
+import {
+  ProactiveReadinessState,
+  parseProactiveReadinessPayload,
+} from "./ProactiveReadinessCard";
 import {
   DossierActionCardKind,
   DossierActionCardRiskTier,
@@ -414,5 +419,200 @@ describe("ResearchRoutinesPanel", () => {
       expect(container.querySelector("img")).toBeNull();
       expect(container.querySelector("script")).toBeNull();
     });
+  });
+
+  it("renders ProactiveReadinessCard with honest badges, 1-click settings navigation, and Run Dossier Now", async () => {
+    const onOpenSettings = vi.fn();
+    let runDailyCalls = 0;
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/api/proactive-research/readiness") {
+        return jsonResp({
+          overall_status: ProactiveReadinessState.NeedsSetup,
+          paired_edge_nodes: {
+            status: ProactiveReadinessState.Offline,
+            paired_node_count: 1,
+            online_node_count: 0,
+            browser_relay_ready: false,
+            detail: "1 paired edge node(s), none currently online.",
+            target_section: "devices",
+            focus_target: null,
+          },
+          browser_companion_pack: {
+            pack_id: "seraph.browser-companion-pack",
+            display_name: "Browser Companion Pack (dsh-browser-agent)",
+            status: ProactiveReadinessState.NeedsSetup,
+            catalog_available: true,
+            installed: false,
+            enabled: false,
+            detail: "Available in catalog; install from Extensions to enable browser relay.",
+            target_section: "extensions",
+            focus_target: "pack:seraph.browser-companion-pack",
+          },
+          connectors: [
+            {
+              id: "github",
+              label: "GitHub",
+              status: ProactiveReadinessState.Ready,
+              detail: "Connected and ready.",
+              target_section: "connectors",
+              focus_target: "github",
+            },
+            {
+              id: "gmail",
+              label: "Gmail",
+              status: ProactiveReadinessState.Offline,
+              detail: "Connection needs reconnect.",
+              target_section: "connectors",
+              focus_target: "gmail",
+            },
+            {
+              id: "google_calendar",
+              label: "Google Calendar",
+              status: ProactiveReadinessState.NeedsSetup,
+              detail: "Not connected yet.",
+              target_section: "connectors",
+              focus_target: "google_calendar",
+            },
+            {
+              id: "telegram",
+              label: "Telegram",
+              status: ProactiveReadinessState.NeedsSetup,
+              detail: "Not paired yet.",
+              target_section: "connectors",
+              focus_target: "telegram",
+            },
+          ],
+          daily_loop: {
+            status: ProactiveReadinessState.Ready,
+            configured_instance_count: 1,
+            enabled_instance_count: 1,
+            dossier_scheduler_ready: true,
+            morning_briefing_scheduler_ready: true,
+            last_dossier_at: "2026-12-26T08:15:00Z",
+            last_dossier_date: "2026-12-26",
+            detail: "1 enabled blueprint(s); daily dossier scheduler active.",
+          },
+        });
+      }
+      if (path === "/api/signals/dossiers/run-daily" && (init?.method ?? "GET") === "POST") {
+        runDailyCalls += 1;
+        return jsonResp({
+          dossier: {
+            dossier_id: "dossier-2026-12-26-live1",
+            dossier_date: "2026-12-26",
+            title: "Daily Work & Research Dossier (2026-12-26)",
+            generated_at: "2026-12-26T09:00:00Z",
+            push_summary: "Deterministic dossier run.",
+            sections: [],
+            action_cards: [],
+            blueprint_receipt_count: 1,
+            inbox_capture_count: 0,
+            changed_signal_count: 0,
+            synthesizer_invoked: false,
+          },
+          markdown: "# Daily Work & Research Dossier",
+          telegram: {
+            status: "skipped_unconfigured",
+            dossier_date: "2026-12-26",
+            dossier_id: "dossier-2026-12-26-live1",
+            idempotency_key: "research-dossier-daily:2026-12-26",
+          },
+        });
+      }
+      if (path === "/api/signals/blueprints/templates") return jsonResp({ templates: [] });
+      if (path === "/api/signals/blueprints") return jsonResp({ instances: [] });
+      if (path === "/api/signals/dossiers") return jsonResp({ dossiers: [] });
+      return jsonResp({}, 404);
+    });
+
+    render(
+      <ResearchRoutinesPanel
+        bridge={makeBridge({ apiFetch })}
+        onOpenSettings={onOpenSettings}
+      />,
+    );
+
+    const card = await screen.findByTestId("proactive-readiness-card");
+    const edgeRow = await within(card).findByTestId("readiness-row-edge-nodes");
+    expect(edgeRow.textContent).toContain("OFFLINE");
+    fireEvent.click(within(edgeRow).getByRole("button", { name: /Open Devices/i }));
+    expect(onOpenSettings).toHaveBeenCalledWith(SettingsSection.Devices, undefined);
+
+    const packRow = within(card).getByTestId("readiness-row-browser-pack");
+    expect(packRow.textContent).toContain("NEEDS SETUP");
+    fireEvent.click(within(packRow).getByRole("button", { name: /Open Extensions/i }));
+    expect(onOpenSettings).toHaveBeenCalledWith(
+      SettingsSection.Extensions,
+      "pack:seraph.browser-companion-pack",
+    );
+
+    const githubRow = within(card).getByTestId("readiness-connector-github");
+    expect(githubRow.textContent).toContain("READY");
+    expect(within(githubRow).queryByRole("button", { name: /Connect/i })).toBeNull();
+
+    const gmailRow = within(card).getByTestId("readiness-connector-gmail");
+    expect(gmailRow.textContent).toContain("OFFLINE");
+    fireEvent.click(within(gmailRow).getByRole("button", { name: /Connect/i }));
+    expect(onOpenSettings).toHaveBeenCalledWith(SettingsSection.Connectors, "gmail");
+
+    const loopRow = within(card).getByTestId("readiness-row-daily-loop");
+    expect(loopRow.textContent).toContain("READY");
+    expect(loopRow.textContent).toContain("Last dossier: 2026-12-26");
+    fireEvent.click(within(loopRow).getByRole("button", { name: /Run Dossier Now/i }));
+
+    await waitFor(() => {
+      expect(runDailyCalls).toBe(1);
+    });
+  });
+
+  it("fails closed on malformed readiness payload, mobile lock, and aborts in-flight fetch on unmount", async () => {
+    expect(parseProactiveReadinessPayload(null)).toBeNull();
+    expect(parseProactiveReadinessPayload({ overall_status: "bogus" })).toBeNull();
+
+    // 1. Mobile pairing active -> fails closed, never calls readiness endpoint
+    const mobileFetch = vi.fn(async (path: string) => {
+      if (path === "/api/signals/blueprints/templates") return jsonResp({ templates: [] });
+      if (path === "/api/signals/blueprints") return jsonResp({ instances: [] });
+      if (path === "/api/signals/dossiers") return jsonResp({ dossiers: [] });
+      return jsonResp({}, 404);
+    });
+    const mobileRender = render(
+      <ResearchRoutinesPanel
+        bridge={makeBridge({
+          apiFetch: mobileFetch,
+          getMobilePairingStatus: vi.fn(async () => ({
+            configured: true,
+            origin: "https://seraph.local",
+            pairing_id_prefix: "pair-1",
+          })),
+        })}
+      />,
+    );
+    await screen.findByTestId("proactive-readiness-mobile-locked");
+    expect(
+      mobileFetch.mock.calls.some(([p]) => p === "/api/proactive-research/readiness"),
+    ).toBe(false);
+    mobileRender.unmount();
+
+    // 2. Unmount aborts in-flight readiness request cleanly
+    let readinessSignal: AbortSignal | undefined;
+    const abortableFetch = vi.fn((path: string, init?: RequestInit) => {
+      if (path === "/api/proactive-research/readiness") {
+        readinessSignal = init?.signal ?? undefined;
+        return new Promise<Response>(() => {
+          // Never resolves; expects abort on unmount.
+        });
+      }
+      return Promise.resolve(jsonResp({}, 404));
+    });
+    const pendingRender = render(
+      <ResearchRoutinesPanel bridge={makeBridge({ apiFetch: abortableFetch })} />,
+    );
+    await waitFor(() => {
+      expect(readinessSignal).toBeDefined();
+    });
+    expect(readinessSignal?.aborted).toBe(false);
+    pendingRender.unmount();
+    expect(readinessSignal?.aborted).toBe(true);
   });
 });

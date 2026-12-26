@@ -168,6 +168,17 @@ export {
   type ExtensionsTabProps,
 } from "./components/ExtensionsTab";
 export {
+  ProactiveReadinessCard,
+  ProactiveReadinessState,
+  parseProactiveReadinessPayload,
+  type ProactiveReadinessCardProps,
+  type ProactiveResearchReadiness,
+  type PairedEdgeNodesReadiness,
+  type BrowserCompanionPackReadiness,
+  type ConnectorReadinessItem,
+  type ProactiveDailyLoopReadiness,
+} from "./components/ProactiveReadinessCard";
+export {
   ResearchRoutinesPanel,
   DossierActionCardKind,
   DossierActionCardRiskTier,

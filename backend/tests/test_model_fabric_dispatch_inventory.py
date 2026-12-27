@@ -353,7 +353,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "model_fabric/near_tee.py",
-        634,
+        635,
         "near_tee_attested_completion",
         "client.send",
         "canonical_adapter",
@@ -380,7 +380,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "llm_runtime.py",
-        5432,
+        5434,
         "stream_completion_with_fallback.default_transport",
         "client.stream",
         "canonical_adapter",
@@ -492,7 +492,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "model_fabric/local_model_pack.py",
-        1425,
+        1446,
         "LocalLlamaServerManager._download_to_temp_at",
         "client.stream",
         "non_model_transport",

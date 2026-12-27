@@ -87,10 +87,10 @@ def _sha(value: str) -> str:
 async def guardian_runtime_status(host=None) -> dict:
     """Which path guardian calls take now, and the exact fix when they cannot run."""
     from src.db.engine import get_session
-    from .bridge import cordis_host, cordis_recovery
+    from .bridge import cordis_host, cordis_recovery, select_composition_host
     from .ownership import CompositionBindingError, inventory
     from sqlalchemy.exc import OperationalError
-    host = host or cordis_host
+    host = host or select_composition_host(override=cordis_host)
     try:
         async with get_session() as db:
             rows = await inventory(db)
@@ -251,10 +251,10 @@ class GuardianTurn:
         from src.db.engine import get_session
         from src.workflows.job_runtime import DurableJobIdentity, DurableJobSpec
         from .agent_turns import composition_drifted
-        from .bridge import cordis_host
+        from .bridge import cordis_host, select_composition_host
         from .ownership import CompositionBindingError, bind_invocation
         from .service_jobs import _grants, _jobs
-        host, jobs = host or cordis_host, _jobs(jobs)
+        host, jobs = host or select_composition_host(override=cordis_host), _jobs(jobs)
         try:
             require_unattended(preset_id)
             digest = preset_digest(preset_id)
@@ -616,8 +616,8 @@ async def guardian_completion(preset_id: str, call, *, timeout_seconds: float, r
         legacy_turns.leave(GUARDIAN_DOMAIN)
     if status["loop"] != LOOP_NAMES["cordis"]:
         raise GuardianBlocked(status["reason"], status.get("recovery"))
-    from .bridge import cordis_host
-    owner_loop = getattr(host or cordis_host, "owner_loop", None)
+    from .bridge import cordis_host, select_composition_host
+    owner_loop = getattr(host or select_composition_host(override=cordis_host), "owner_loop", None)
     if owner_loop is not None and owner_loop is not asyncio.get_running_loop():
         # A sync caller (a workflow flush) runs its own loop in a worker thread;
         # the turn's child traffic must use the loop that owns the child's pipes.

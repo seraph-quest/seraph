@@ -186,12 +186,15 @@ def interface_recovery(reason: str) -> tuple[str, str]:
                 "composition repair stay reachable.")
     if reason in {"cordis_boot_proof_missing", "cordis_plugin_not_running"}:
         return ("start_cordis_or_roll_back",
-                "This interface is Cordis-owned and the running Cordis child does not prove its plugin. Start the "
-                "Cordis runtime (npm ci --prefix runtime/cordis --ignore-scripts, ./manage.sh -e dev cordis build, "
-                "then restart), or roll the domain back to the legacy owner with POST "
-                "/api/runtime/composition/domains/<domain>/owner {\"target\": \"legacy\"} (websocket before http "
-                "before settings); the legacy owner serves the same routes. That rollback exists only until the legacy "
-                "owner retirement (#1211); after it, start the runtime.")
+                "This interface is owned by a legacy Cordis composition row without an active boot proof. "
+                "Default native Python + Rust mode (SERAPH_RUNTIME_COMPOSITION_MODE=native) does not require "
+                "Node.js runtime/cordis: restart Seraph on the native host, or roll the domain back to the "
+                "Python owner with POST /api/runtime/composition/domains/<domain>/owner {\"target\": \"legacy\"} "
+                "(websocket before http before settings; available until legacy owner retirement #1211). "
+                "If this workspace already recorded legacy retirement (PRAGMA user_version >= LEGACY_RETIRED_SCHEMA) "
+                "or you explicitly opted into SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy, rebuild and start "
+                "runtime/cordis (npm ci --prefix runtime/cordis --ignore-scripts and ./manage.sh -e dev "
+                "cordis build).")
     if reason.startswith("interface_owner_"):
         return ("finish_owner_transition",
                 "An owner transition of this interface is in progress or blocked; finish it (cutover or rollback) "

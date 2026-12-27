@@ -166,8 +166,9 @@ async def open_invocation(*, job_id: str, owner: str, fence: int, host, admissio
                           candidate: dict, jobs=None) -> OriginalServiceInvocation:
     """Write the protected original witness under the live lease, then capture it."""
     from .bridge import CordisHost
+    from .native_host import NativeCompositionHost
     jobs = _jobs(jobs)
-    if type(host) is not CordisHost or not host.admitting or host.reviewed is None:
+    if type(host) not in (CordisHost, NativeCompositionHost) or not host.admitting or host.reviewed is None:
         raise NativeServiceBlocked("native_original_host_unavailable")
     claim_ref = hashlib.sha256(f"{job_id}:{owner}:{fence}".encode()).hexdigest()[:48]
     async with jobs._session() as db:

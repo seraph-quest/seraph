@@ -522,9 +522,9 @@ def assert_governed_echo(run, observed: dict) -> None:
 
 async def _execute_governed(*, operator, candidate: dict, idempotency_key: str, host=None, jobs=None,
                             extra_authority: dict | None = None, admission_authority_check=None) -> dict:
-    from .bridge import HostBlocked, cordis_host
+    from .bridge import HostBlocked, cordis_host, select_composition_host
     from .service_jobs import _block, _jobs, admit_service_job, claim_service_job, open_invocation
-    host = host or cordis_host
+    host = host or select_composition_host(override=cordis_host)
     jobs = _jobs(jobs)
     candidate = validate_governed_candidate(candidate)
     method = candidate["method"]

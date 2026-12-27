@@ -136,10 +136,10 @@ def _sha(value: str) -> str:
 async def board_worker_runtime_status(host=None) -> dict:
     """Which path WorkBoard drafts take now, and the exact fix when they cannot run."""
     from src.db.engine import get_session
-    from .bridge import cordis_host, cordis_recovery
+    from .bridge import cordis_host, cordis_recovery, select_composition_host
     from .ownership import CompositionBindingError, inventory
     from sqlalchemy.exc import OperationalError
-    host = host or cordis_host
+    host = host or select_composition_host(override=cordis_host)
     try:
         async with get_session() as db:
             rows = await inventory(db)
@@ -255,11 +255,11 @@ class WorkerTurn:
         from src.db.engine import get_session
         from src.workflows.job_runtime import DurableJobError, DurableJobIdentity, DurableJobSpec
         from .agent_turns import composition_drifted
-        from .bridge import cordis_host
+        from .bridge import cordis_host, select_composition_host
         from .dispatch import current_operator_root
         from .ownership import CompositionBindingError, bind_invocation
         from .service_jobs import _grants, _jobs
-        host, jobs = host or cordis_host, _jobs(jobs)
+        host, jobs = host or select_composition_host(override=cordis_host), _jobs(jobs)
         try:
             require_worker(preset_id)
             digest = preset_digest(preset_id)

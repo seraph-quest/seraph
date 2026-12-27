@@ -22,6 +22,7 @@ from src.runtime_plugins.governed_services import (
     execute_native_connection_operation,
 )
 from src.runtime_plugins.native_host import native_host
+from src.runtime_plugins.ownership import seed_legacy_inventory_sync
 from src.workflows.job_runtime import DurableJobRepository
 from tests.test_inference_accounting import accounting_db  # noqa: F401 - fixture
 from tests.test_mail_reply_operator_vertical import prepared_flow
@@ -63,24 +64,25 @@ def _gmail_send_calls(google) -> list[tuple[str, str, str]]:
     return [call for call in google.calls if call[1].endswith("/messages/send")]
 
 
-async def test_cordis_execute_fails_closed_in_native_mode_before_approval(
+class _AdmittingHostWithoutRequestService:
+    def __init__(self) -> None:
+        self.admitting = True
+        self.reviewed = object()
+
+
+async def test_cordis_execute_fails_closed_when_host_lacks_request_service_before_approval(
     accounting_db, real_auth, monkeypatch  # noqa: F811
 ):
     monkeypatch.setattr(settings, "runtime_composition_mode", RuntimeCompositionMode.NATIVE)
-    stopped_cordis = CordisHost(native_services=True)
-    monkeypatch.setattr(bridge, "cordis_host", stopped_cordis)
+    host_without_rpc = _AdmittingHostWithoutRequestService()
+    monkeypatch.setattr(bridge, "select_composition_host", lambda *, override=None: host_without_rpc)
     client, post, google, _model_calls, preview, _body, _owner, _source = await prepared_flow(
         accounting_db, real_auth, monkeypatch, approve=False, near=True
     )
     jobs = DurableJobRepository()
     job_id = preview["job_id"]
     try:
-        await native_host.start()
-        assert native_host.admitting is True
-        assert native_host.reviewed is not None
-        assert not callable(getattr(native_host, "request_service", None))
-        assert stopped_cordis.admitting is False
-        assert select_composition_host(override=bridge.cordis_host) is native_host
+        assert not callable(getattr(host_without_rpc, "request_service", None))
 
         response = await client.post(
             f"/api/capabilities/mail/reply-sends/{job_id}/cordis-execute",
@@ -112,11 +114,10 @@ async def test_cordis_execute_fails_closed_in_native_mode_before_approval(
         assert sent["outcome"] == "verified_in_sender_sent_mailbox"
         assert len(_gmail_send_calls(google)) == 1
     finally:
-        await native_host.stop()
         await client.aclose()
 
 
-async def test_execute_governed_refuses_admitting_native_host_without_request_service(
+async def test_execute_governed_refuses_host_without_request_service(
     accounting_db, real_auth, monkeypatch  # noqa: F811
 ):
     monkeypatch.setattr(settings, "runtime_composition_mode", RuntimeCompositionMode.NATIVE)
@@ -124,13 +125,11 @@ async def test_execute_governed_refuses_admitting_native_host_without_request_se
         accounting_db, real_auth, monkeypatch, approve=False, until="draft", near=True
     )
     jobs = DurableJobRepository()
+    host_without_rpc = _AdmittingHostWithoutRequestService()
     try:
         operator = await authenticate_token(client.cookies.get(settings.operator_auth_cookie_name))
         assert operator is not None
-        await native_host.start()
-        assert native_host.admitting is True
-        assert native_host.reviewed is not None
-        assert not callable(getattr(native_host, "request_service", None))
+        assert not callable(getattr(host_without_rpc, "request_service", None))
 
         with pytest.raises(NativeServiceBlocked) as blocked:
             await execute_native_connection_operation(
@@ -142,12 +141,53 @@ async def test_execute_governed_refuses_admitting_native_host_without_request_se
                 },
                 idempotency_key="native-host-1797-direct-guard",
                 admitted_by=SEND_ROUTE_SCOPE,
-                host=native_host,
+                host=host_without_rpc,
                 jobs=jobs,
             )
         assert blocked.value.reason_code == "native_governed_host_unavailable"
         assert await _governed_rows(jobs) == []
         assert _gmail_send_calls(google) == []
+    finally:
+        await client.aclose()
+
+
+async def test_cordis_execute_succeeds_in_native_mode_via_in_process_request_service(
+    accounting_db, real_auth, monkeypatch  # noqa: F811
+):
+    """#1026: default NATIVE mode runs gmail.send_reviewed_reply in-process on native_host."""
+    monkeypatch.setattr(settings, "runtime_composition_mode", RuntimeCompositionMode.NATIVE)
+    stopped_cordis = CordisHost(native_services=True)
+    monkeypatch.setattr(bridge, "cordis_host", stopped_cordis)
+    client, _post, google, _model_calls, preview, _body, _owner, _source = await prepared_flow(
+        accounting_db, real_auth, monkeypatch, approve=False, near=True
+    )
+    jobs = DurableJobRepository()
+    job_id = preview["job_id"]
+    try:
+        async with jobs._session() as session:
+            await session.run_sync(lambda sync: seed_legacy_inventory_sync(sync.connection()))
+            await session.commit()
+        await native_host.start()
+        assert native_host.admitting is True
+        assert callable(getattr(native_host, "request_service", None))
+        assert stopped_cordis.admitting is False
+        assert select_composition_host(override=bridge.cordis_host) is native_host
+
+        response = await client.post(
+            f"/api/capabilities/mail/reply-sends/{job_id}/cordis-execute",
+            json={
+                "decision": "approved",
+                "expected_digest": preview["preview"]["decision_digest"],
+            },
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["job"]["status"] == "succeeded"
+        assert body["result"]["outcome"] == "verified_in_sender_sent_mailbox"
+        assert body["replayed"] is False
+        assert len(_gmail_send_calls(google)) == 1
+        assert await _approval_status(jobs, job_id) == "consumed"
+        assert len(await _governed_rows(jobs)) == 1
     finally:
         await native_host.stop()
         await client.aclose()

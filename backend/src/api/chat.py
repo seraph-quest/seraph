@@ -934,28 +934,73 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                 raise
             except RuntimeRevokedError as exc:
                 await cordis_blocked("native_original_root_inactive")
-                raise HTTPException(
-                    status_code=401,
-                    detail={"code": "session_revoked", "message": "Operator session was revoked during inference."},
-                ) from exc
+                with attested_lock:
+                    had_attested_events = bool(attested_events)
+                    terminal_snapshot = attested_terminal
+                detail: dict[str, object] = {
+                    "code": "session_revoked",
+                    "message": "Operator session was revoked during inference.",
+                }
+                if had_attested_events:
+                    reason_code = (
+                        terminal_snapshot.reason_code
+                        if terminal_snapshot is not None and terminal_snapshot.reason_code
+                        else "native_original_root_inactive"
+                    )
+                    detail["verification_state"] = StreamVerificationState.RECEIPT_FAILED.value
+                    detail["retract_stream"] = True
+                    detail["reason_code"] = reason_code
+                raise HTTPException(status_code=401, detail=detail) from exc
             except asyncio.TimeoutError:
                 await cordis_blocked("agent_turn_timed_out")
                 _mark_request_timed_out(llm_request_id)
+                with attested_lock:
+                    had_attested_events = bool(attested_events)
+                    terminal_snapshot = attested_terminal
+                timeout_details: dict[str, object] = {
+                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "message_length": len(request.message),
+                    "timeout_seconds": direct_chat_turn_timeout(),
+                    "request_id": llm_request_id,
+                    "runtime": "direct-openrouter-chat",
+                }
+                timeout_message = chat_timeout_message(await current_chat_route())
+                if had_attested_events:
+                    reason_code = (
+                        terminal_snapshot.reason_code
+                        if terminal_snapshot is not None and terminal_snapshot.reason_code
+                        else "agent_turn_timed_out"
+                    )
+                    timeout_details["verification_state"] = StreamVerificationState.RECEIPT_FAILED.value
+                    timeout_details["retract_stream"] = True
+                    timeout_details["reason_code"] = reason_code
+                    await log_agent_run_event(
+                        session_id=session.id,
+                        transport="rest",
+                        is_onboarding=is_onboarding,
+                        outcome="timed_out",
+                        policy_mode=get_current_tool_policy_mode(),
+                        details=timeout_details,
+                    )
+                    raise HTTPException(
+                        status_code=504,
+                        detail={
+                            "code": reason_code,
+                            "reason_code": reason_code,
+                            "message": timeout_message,
+                            "verification_state": StreamVerificationState.RECEIPT_FAILED.value,
+                            "retract_stream": True,
+                        },
+                    )
                 await log_agent_run_event(
                     session_id=session.id,
                     transport="rest",
                     is_onboarding=is_onboarding,
                     outcome="timed_out",
                     policy_mode=get_current_tool_policy_mode(),
-                    details={
-                        "duration_ms": int((perf_counter() - started_at) * 1000),
-                        "message_length": len(request.message),
-                        "timeout_seconds": direct_chat_turn_timeout(),
-                        "request_id": llm_request_id,
-                        "runtime": "direct-openrouter-chat",
-                    },
+                    details=timeout_details,
                 )
-                raise HTTPException(status_code=504, detail=chat_timeout_message(await current_chat_route()))
+                raise HTTPException(status_code=504, detail=timeout_message)
             except NoCompliantModelRouteError as exc:
                 await cordis_blocked(NoCompliantModelRouteError.code)
                 safe_reason = await redact_secrets_in_text(str(exc) or NoCompliantModelRouteError.code)
@@ -999,19 +1044,50 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                 own_fields = own_server_failure_fields(e)
                 safe_detail = await redact_secrets_in_text(
                     own_fields["content"] if own_fields else f"Agent error: {e}")
+                with attested_lock:
+                    had_attested_events = bool(attested_events)
+                    terminal_snapshot = attested_terminal
+                error_details: dict[str, object] = {
+                    "duration_ms": int((perf_counter() - started_at) * 1000),
+                    "message_length": len(request.message),
+                    "error": safe_detail,
+                    "request_id": llm_request_id,
+                    "runtime": "direct-openrouter-chat",
+                }
+                if had_attested_events:
+                    reason_code = (
+                        terminal_snapshot.reason_code
+                        if terminal_snapshot is not None and terminal_snapshot.reason_code
+                        else getattr(e, "code", None) or "near_tee_receipt_verification_failed"
+                    )
+                    error_details["verification_state"] = StreamVerificationState.RECEIPT_FAILED.value
+                    error_details["retract_stream"] = True
+                    error_details["reason_code"] = reason_code
+                    await log_agent_run_event(
+                        session_id=session.id,
+                        transport="rest",
+                        is_onboarding=is_onboarding,
+                        outcome="failed",
+                        policy_mode=get_current_tool_policy_mode(),
+                        details=error_details,
+                    )
+                    raise HTTPException(
+                        status_code=500,
+                        detail={
+                            "code": reason_code,
+                            "reason_code": reason_code,
+                            "message": safe_detail,
+                            "verification_state": StreamVerificationState.RECEIPT_FAILED.value,
+                            "retract_stream": True,
+                        },
+                    )
                 await log_agent_run_event(
                     session_id=session.id,
                     transport="rest",
                     is_onboarding=is_onboarding,
                     outcome="failed",
                     policy_mode=get_current_tool_policy_mode(),
-                    details={
-                        "duration_ms": int((perf_counter() - started_at) * 1000),
-                        "message_length": len(request.message),
-                        "error": safe_detail,
-                        "request_id": llm_request_id,
-                        "runtime": "direct-openrouter-chat",
-                    },
+                    details=error_details,
                 )
                 raise HTTPException(status_code=500, detail=safe_detail)
             finally:

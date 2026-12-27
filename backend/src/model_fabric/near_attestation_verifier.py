@@ -937,13 +937,19 @@ def verify_nras_verdict(
         error_code="near_attestation_gpu_claims_invalid",
     )
     exp_float = _coerce_finite_timestamp(payload.get("exp"), error_code="near_attestation_gpu_claims_invalid")
-    if checked_unix >= exp_float + skew:
+    exp_with_skew = exp_float + skew
+    if not math.isfinite(exp_with_skew):
+        raise NearAttestationDenied("near_attestation_gpu_claims_invalid")
+    if checked_unix >= exp_with_skew:
         raise NearAttestationDenied("near_attestation_gpu_verdict_expired")
 
     nbf_float: float | None = None
     if "nbf" in payload:
         nbf_float = _coerce_finite_timestamp(payload.get("nbf"), error_code="near_attestation_gpu_claims_invalid")
-        if checked_unix + skew < nbf_float:
+        now_with_skew = checked_unix + skew
+        if not math.isfinite(now_with_skew):
+            raise NearAttestationDenied("near_attestation_gpu_claims_invalid")
+        if now_with_skew < nbf_float:
             raise NearAttestationDenied("near_attestation_gpu_verdict_not_yet_valid")
 
     raw_iss = payload.get("iss")

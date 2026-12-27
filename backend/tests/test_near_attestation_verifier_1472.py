@@ -1191,11 +1191,7 @@ def test_review_regressions_x509_crl_collateral_and_qe_padding():
     )
     assert exp_col_res.tcb_status is TcbVerificationStatus.UNVERIFIED
 
-    # 9. Non-zero qe_report_data[32:64] fails closed.
-    bad_pad_quote = bytearray(valid_quote)
-    # Locate QE report_data[32:64] at offset: 632 + 4 + 64 + 64 + 6 + 320 + 32 = 1122
-    qe_pad_offset = 632 + 4 + 64 + 64 + 6 + 320 + 32
-    # Rebuild properly signed with non-zero trailing pad bytes.
+    # 9. Non-zero qe_report_data[32:64] fails closed (properly signed with non-zero trailing pad bytes).
     hdr = struct.pack(
         "<HHIHH16s20s",
         TDX_QUOTE_VERSION,
@@ -1233,7 +1229,6 @@ def test_review_regressions_x509_crl_collateral_and_qe_padding():
     qe_sec = struct.pack("<HI", TDX_QE_CERT_DATA_TYPE_QE_REPORT, len(qe_pay)) + qe_pay
     sig_data = q_sig + ak_raw + qe_sec
     nonzero_pad_quote = hdr + body + struct.pack("<I", len(sig_data)) + sig_data
-    assert qe_pad_offset > 0 and bad_pad_quote
     with pytest.raises(NearAttestationDenied, match="near_attestation_qe_report_data_mismatch"):
         verify_tdx_v4_quote(
             nonzero_pad_quote,
@@ -1415,3 +1410,130 @@ async def test_review_regressions_chat_api_sticky_failure_and_verified_persisten
     meta = assistant_msgs[0]["metadata"]
     assert meta["verification_state"] == "receipt_verified"
     assert meta["tee_verified"] is True
+
+
+@pytest.mark.asyncio
+async def test_review_regressions_websocket_chat_retraction_delta_suppression_and_timeout(db, monkeypatch):
+    import asyncio
+    from fastapi import WebSocketDisconnect
+    from src.agent.session import session_manager
+    from src.api import ws as ws_api
+    from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
+
+    fake_principal = TrustPrincipal(
+        principal_id="operator:ws-test",
+        principal_type=PrincipalType.OPERATOR,
+        grants=(AuthorityGrant.MODEL_INFERENCE,),
+    )
+    fake_operator = SimpleNamespace(
+        principal=fake_principal,
+        session_id="op-sess-ws-1",
+    )
+
+    async def _fake_auth_ws(_websocket):
+        return fake_operator
+
+    monkeypatch.setattr(ws_api, "authenticate_websocket", _fake_auth_ws)
+    monkeypatch.setattr(ws_api, "auth_enabled", lambda: False)
+    monkeypatch.setattr(ws_api, "local_no_login_active", lambda: False)
+    monkeypatch.setattr(ws_api, "should_use_direct_local_chat", lambda *args, **kwargs: True)
+    monkeypatch.setattr(ws_api, "direct_local_chat_route_error", lambda *args, **kwargs: _async_val_ws(None))
+    monkeypatch.setattr(ws_api, "chat_runtime_status_text", lambda _route: None)
+    monkeypatch.setattr(ws_api, "current_chat_route", lambda: _async_val_ws(None))
+    monkeypatch.setattr(ws_api, "legacy_turns", lambda: True)
+    monkeypatch.setattr(
+        ws_api, "enter_chat_route", lambda *_a, **_kw: _async_val_ws(({"mode": "legacy"}, "legacy", False))
+    )
+    monkeypatch.setattr(ws_api, "get_or_create_profile", lambda: _async_val_ws(SimpleNamespace(onboarding_completed=True)))
+    monkeypatch.setattr(
+        ws_api,
+        "redact_secrets_for_streaming_snapshot",
+        lambda full, prev: _async_val_ws((full[prev:], len(full))),
+    )
+    monkeypatch.setattr(ws_api, "redact_secrets_in_text", lambda text, **_kw: _async_val_ws(text))
+
+    class _FakeWebSocket:
+        def __init__(self, incoming: list[str]) -> None:
+            self._incoming = list(incoming)
+            self.sent: list[dict[str, object]] = []
+            self.headers: dict[str, str] = {"origin": "http://localhost:3001"}
+            self.cookies: dict[str, str] = {}
+            self.query_params: dict[str, str] = {}
+            self.state = SimpleNamespace()
+            self.client = SimpleNamespace(host="127.0.0.1", port=12345)
+
+        async def accept(self) -> None:
+            pass
+
+        async def close(self, code: int = 1000, reason: str | None = None) -> None:
+            pass
+
+        async def receive_text(self) -> str:
+            if not self._incoming:
+                raise WebSocketDisconnect(code=1000)
+            return self._incoming.pop(0)
+
+        async def send_text(self, text: str) -> None:
+            self.sent.append(json.loads(text))
+
+    # Case 1: RECEIPT_FAILED suppresses trailing/fallback delta and persists zero assistant messages.
+    async def _stream_fail_then_fallback(*_args, **_kwargs):
+        emit_attested_stream_event(
+            AttestedStreamEvent(
+                verification_state=StreamVerificationState.UNVERIFIED_STREAM,
+                delta="partial",
+            )
+        )
+        yield "partial"
+        emit_attested_stream_event(
+            AttestedStreamEvent(
+                verification_state=StreamVerificationState.RECEIPT_FAILED,
+                is_terminal=True,
+                retract_stream=True,
+                reason_code="near_attestation_signature_invalid",
+            )
+        )
+        yield "I am here. What should we focus on first?"
+
+    monkeypatch.setattr(ws_api, "stream_direct_local_chat", _stream_fail_then_fallback)
+    ws_fail = _FakeWebSocket([json.dumps({"type": "message", "message": "hello fail"})])
+    await ws_api.websocket_chat(ws_fail)
+
+    deltas = [f for f in ws_fail.sent if f.get("type") == "delta"]
+    errors = [f for f in ws_fail.sent if f.get("type") == "error"]
+    assert len(deltas) == 1
+    assert deltas[0]["content"] == "partial"
+    assert deltas[0]["verification_state"] == "unverified_stream"
+    assert errors and errors[-1]["verification_state"] == "receipt_failed"
+    assert errors[-1]["retract_stream"] is True
+    assert errors[-1]["reason"] == "near_attestation_signature_invalid"
+    fail_session_id = str(errors[-1]["session_id"])
+    assert not any(m["role"] == "assistant" for m in await session_manager.get_messages(fail_session_id))
+
+    # Case 2: Mid-stream asyncio.TimeoutError retracts attested stream and persists zero assistant messages.
+    async def _stream_timeout(*_args, **_kwargs):
+        emit_attested_stream_event(
+            AttestedStreamEvent(
+                verification_state=StreamVerificationState.UNVERIFIED_STREAM,
+                delta="before-timeout",
+            )
+        )
+        yield "before-timeout"
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(ws_api, "stream_direct_local_chat", _stream_timeout)
+    ws_timeout = _FakeWebSocket([json.dumps({"type": "message", "message": "hello timeout"})])
+    await ws_api.websocket_chat(ws_timeout)
+
+    t_deltas = [f for f in ws_timeout.sent if f.get("type") == "delta"]
+    t_errors = [f for f in ws_timeout.sent if f.get("type") == "error"]
+    assert len(t_deltas) == 1
+    assert t_deltas[0]["verification_state"] == "unverified_stream"
+    assert t_errors and t_errors[-1]["verification_state"] == "receipt_failed"
+    assert t_errors[-1]["retract_stream"] is True
+    timeout_session_id = str(t_errors[-1]["session_id"])
+    assert not any(m["role"] == "assistant" for m in await session_manager.get_messages(timeout_session_id))
+
+
+async def _async_val_ws(value):
+    return value

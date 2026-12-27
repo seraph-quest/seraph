@@ -1402,7 +1402,8 @@ async def websocket_chat(websocket: WebSocket):
                     active_turn_completed = True
                     await _cordis_blocked("native_original_root_inactive")
                     if attested_events:
-                        await _send_attested_retraction("native_original_root_inactive", attested_terminal)
+                        with suppress(WebSocketDisconnect):
+                            await _send_attested_retraction("native_original_root_inactive", attested_terminal)
                     raise
                 except asyncio.TimeoutError:
                     await _cordis_blocked("agent_turn_timed_out")

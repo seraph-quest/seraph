@@ -46,6 +46,10 @@ _MIN_HTTPCORE_VERSION = Version("1.0.9")
 _MAX_HTTPCORE_VERSION_EXCLUSIVE = Version("1.1.0")
 
 
+_START_TLS_TRACE_RE = re.compile(r'Trace\(\s*["\']start_tls["\']')
+_SEND_HEADERS_TRACE_RE = re.compile(r'Trace\(\s*["\']send_request_headers["\']')
+
+
 def _verify_httpcore_hooks() -> None:
     """Verify required httpcore async trace hooks exist before pre-write pinning."""
     trace_mod = getattr(httpcore, "_trace", None)
@@ -59,24 +63,26 @@ def _verify_httpcore_hooks() -> None:
     conn_cls = getattr(conn_mod, "AsyncHTTPConnection", None)
     http11_cls = getattr(http11_mod, "AsyncHTTP11Connection", None)
     connect_fn = getattr(conn_cls, "_connect", None)
+    http11_handle_fn = getattr(http11_cls, "handle_async_request", None)
     send_headers_fn = getattr(http11_cls, "_send_request_headers", None)
     if (
         not callable(connect_fn)
+        or not callable(http11_handle_fn)
         or not callable(send_headers_fn)
         or not hasattr(httpcore, "AsyncConnectionPool")
         or not hasattr(httpcore, "AsyncHTTP11Connection")
     ):
         raise NearAttestationDenied("near_attestation_transport_incompatible")
 
-    # Fail closed if source cannot be inspected or required trace event names drifted.
+    # Fail closed if source cannot be inspected or required Trace("...") event names drifted.
     try:
         connect_src = inspect.getsource(connect_fn)
-        send_headers_src = inspect.getsource(send_headers_fn)
+        http11_handle_src = inspect.getsource(http11_handle_fn)
     except (OSError, TypeError):
         raise NearAttestationDenied("near_attestation_transport_incompatible") from None
-    if 'Trace("start_tls"' not in connect_src and "start_tls" not in connect_src:
+    if _START_TLS_TRACE_RE.search(connect_src) is None:
         raise NearAttestationDenied("near_attestation_transport_incompatible")
-    if 'Trace("send_request_headers"' not in send_headers_src and "send_request_headers" not in send_headers_src:
+    if _SEND_HEADERS_TRACE_RE.search(http11_handle_src) is None:
         raise NearAttestationDenied("near_attestation_transport_incompatible")
 
 

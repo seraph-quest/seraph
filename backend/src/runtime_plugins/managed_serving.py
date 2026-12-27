@@ -207,10 +207,12 @@ async def serve_application(record: LaunchRecord, *, open_session, stop: asyncio
     except OSError as exc:
         raise _listener_failure(exc, record) from exc
     _listener = (record.host, record.port)
-    from .bridge import cordis_host
+    from .bridge import cordis_host, select_composition_host
+    active_host = select_composition_host(override=cordis_host)
     # #1211: the plugin tree is a mandatory dependency. Losing an admitted session on the supervisor's tree
     # stops this worker in order with a typed exit, so the whole tree restarts instead of serving blocked.
-    cordis_host.on_session_lost = lambda reason: request_stop("plugin_tree_lost", reason)
+    if hasattr(active_host, "on_session_lost"):
+        active_host.on_session_lost = lambda reason: request_stop("plugin_tree_lost", reason)
     try:
         try:
             from src.app import create_app
@@ -261,7 +263,8 @@ async def serve_application(record: LaunchRecord, *, open_session, stop: asyncio
         await outbox.flush()
         return outcome
     finally:
-        cordis_host.on_session_lost = None
+        if hasattr(active_host, "on_session_lost"):
+            active_host.on_session_lost = None
         _listener = None
         listener.close()
 

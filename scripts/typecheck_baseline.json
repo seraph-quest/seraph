@@ -205,7 +205,7 @@
     "src/runtime_plugins/managed_serving.py": 2,
     "src/runtime_plugins/ownership.py": 20,
     "src/runtime_plugins/read_admission.py": 2,
-    "src/runtime_plugins/service_jobs.py": 4,
+    "src/runtime_plugins/service_jobs.py": 3,
     "src/runtime_plugins/tree_channel.py": 2,
     "src/runtime_plugins/worker.py": 5,
     "src/scheduler/engine.py": 4,

@@ -364,16 +364,35 @@ def _is_native_composition_host(host) -> bool:
     return getattr(host, "host_mode", None) == "native_python_rust"
 
 
+def _native_coach_boot_proved(host) -> bool:
+    """Return True only when a native host supplies a verified boot_proof for ``COACH_DOMAIN``."""
+    boot_proof = getattr(host, "boot_proof", None)
+    if not callable(boot_proof):
+        return False
+    proof = boot_proof(COACH_DOMAIN)
+    expected_digest = _host_digest(host, COACH_DOMAIN)
+    return (
+        isinstance(proof, dict)
+        and expected_digest is not None
+        and proof.get("runtime_domain") == COACH_DOMAIN
+        and proof.get("host_mode") == "native_python_rust"
+        and proof.get("boot_nonce") == getattr(host, "boot_nonce", None)
+        and proof.get("digest") == expected_digest
+    )
+
+
 async def migrate_cordis_rows_for_native_host(host) -> list[dict]:
     """Safely migrate upgraded ``owner_kind == 'cordis'`` rows back to Python on native boot (#1622).
 
     Walks ``reversed(_MANIFEST)`` (dependents before prerequisites) so dependency
     ordering is respected, never touches pinned ``seraph-trust`` domains, defers
-    retired workspaces (``PRAGMA user_version >= LEGACY_RETIRED_SCHEMA``) and
-    ``COACH_DOMAIN`` without mutating rows, checks ``_check_dependencies`` on
-    refreshed rows before every move, advances epochs monotonically through
-    ``_move(..., 'legacy', host)``, and records a ``runtime_composition_native_migration``
-    audit event per migrated or retired-deferred domain.
+    retired workspaces (``PRAGMA user_version >= LEGACY_RETIRED_SCHEMA``) without
+    mutating rows, migrates ``COACH_DOMAIN`` only when the native host supplies a
+    verified ``boot_proof`` for it (otherwise defers honestly), checks
+    ``_check_dependencies`` on refreshed rows before every move, advances epochs
+    monotonically through ``_move(..., 'legacy', host)``, and records a
+    ``runtime_composition_native_migration`` audit event per migrated or
+    retired-deferred domain.
     """
     from src.db.engine import get_session
     from src.workspace.lifecycle import lifecycle_fence_marker
@@ -419,7 +438,7 @@ async def migrate_cordis_rows_for_native_host(host) -> list[dict]:
                                 "reason": "legacy_owner_retired_requires_cordis_legacy",
                             })
                             continue
-                        if entry.domain == COACH_DOMAIN:
+                        if entry.domain == COACH_DOMAIN and not _native_coach_boot_proved(host):
                             logger.warning(
                                 "Native migration for %s deferred: coach_requires_cordis",
                                 entry.domain,

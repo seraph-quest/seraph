@@ -753,7 +753,7 @@ class RuntimeLifecycle:
         flip itself is one writer transaction, so an interruption (shutdown
         cancel or crash) leaves the row at E ready or at E+1, never between.
         """
-        from .bridge import cordis_host
+        from .bridge import cordis_host, select_composition_host
         from .cutover import transition_domain
         if not claimed:
             self.claim_transition(domain)
@@ -764,7 +764,7 @@ class RuntimeLifecycle:
         try:
             await self.deactivate(domain, f"{_SHORT[domain]}_owner_draining", mark_jobs=False)
             self._transitioning[domain] = "transitioning"
-            receipt = await transition_domain(domain, target, host=self.host or cordis_host, actor=actor,
+            receipt = await transition_domain(domain, target, host=self.host or select_composition_host(override=cordis_host), actor=actor,
                                               expected_epoch=expected_epoch, reason=reason)
         except BaseException as exc:
             failure = (exc.reason_code if isinstance(exc, (LifecycleBlocked, CompositionBindingError))

@@ -13,6 +13,12 @@ export enum ModelProviderTab {
   NearTee = "near_tee",
 }
 
+export enum TcbStatus {
+  UpToDate = "UpToDate",
+  OutOfDate = "OutOfDate",
+  Unverified = "Unverified",
+}
+
 const NEAR_TEE_API_BASE = "https://cloud-api.near.ai/v1";
 const NEAR_TEE_TEXT_MODELS = [
   "z-ai/glm-5.3-flash",
@@ -20,6 +26,17 @@ const NEAR_TEE_TEXT_MODELS = [
   "deepseek-ai/DeepSeek-V4.1-Flash-1017",
   "Qwen/Qwen3.6-35B-A3B-FP8",
 ] as const;
+const NEAR_TEE_VISION_MODELS = [
+  "z-ai/glm-5.3-flash",
+  "Qwen/Qwen3.8-27B",
+  "Qwen/Qwen3-VL-30B-A3B-Instruct",
+  "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+] as const;
+const NEAR_TEE_EMBEDDING_MODELS = [
+  "Qwen/Qwen3-Embedding-0.6B",
+] as const;
+const DEFAULT_OUTDATED_TCB_BANNER =
+  "NEAR reports out-of-date security firmware; admitted via operator override (tee_verified=false).";
 
 interface OwnServerSlotSummary {
   model_id?: string;
@@ -43,7 +60,11 @@ interface NearTeeSlotSummary {
   timeout_seconds?: number;
   temperature?: number | null;
   catalog_ttl_hours?: number;
+  max_batch_size?: number | null;
   allow_outdated_tcb?: boolean;
+  tcb_status?: string | null;
+  tee_verified?: boolean;
+  amber_disclosure?: string | null;
   status?: string;
   reason_code?: string | null;
   consent_current?: boolean;
@@ -84,6 +105,9 @@ interface ModelFabricPayload {
     status?: string;
     key_present?: boolean;
     reason_code?: string | null;
+    tcb_status?: string | null;
+    tee_verified?: boolean;
+    amber_disclosure?: string | null;
     allowlist?: {
       text?: string[];
       vision?: string[];
@@ -172,6 +196,11 @@ export function ModelConfigSection({
   const [nearApiKey, setNearApiKey] = useState("");
   const [nearTextModel, setNearTextModel] = useState<string>(NEAR_TEE_TEXT_MODELS[0]);
   const [nearTextConsent, setNearTextConsent] = useState(false);
+  const [nearAllowOutdatedTcb, setNearAllowOutdatedTcb] = useState(false);
+  const [nearVisionModel, setNearVisionModel] = useState<string>(NEAR_TEE_VISION_MODELS[0]);
+  const [nearVisionConsent, setNearVisionConsent] = useState(false);
+  const [nearEmbeddingModel, setNearEmbeddingModel] = useState<string>(NEAR_TEE_EMBEDDING_MODELS[0]);
+  const [nearEmbeddingConsent, setNearEmbeddingConsent] = useState(false);
 
   const loadSeqRef = useRef(0);
   const tablistRef = useRef<HTMLDivElement | null>(null);
@@ -224,10 +253,32 @@ export function ModelConfigSection({
     setClearOwnKey(false);
 
     const nearText = data.near_tee?.slots?.text;
+    const nearTextAllow = data.near_tee?.allowlist?.text;
     if (nearText?.model_id) {
       setNearTextModel(nearText.model_id);
+    } else if (Array.isArray(nearTextAllow) && nearTextAllow[0]) {
+      setNearTextModel(nearTextAllow[0]);
     }
+    setNearAllowOutdatedTcb(nearText?.allow_outdated_tcb === true);
     setNearTextConsent(false);
+
+    const nearVision = data.near_tee?.slots?.vision;
+    const nearVisionAllow = data.near_tee?.allowlist?.vision;
+    if (nearVision?.model_id) {
+      setNearVisionModel(nearVision.model_id);
+    } else if (Array.isArray(nearVisionAllow) && nearVisionAllow[0]) {
+      setNearVisionModel(nearVisionAllow[0]);
+    }
+    setNearVisionConsent(false);
+
+    const nearEmbedding = data.near_tee?.slots?.embedding;
+    const nearEmbeddingAllow = data.near_tee?.allowlist?.embedding;
+    if (nearEmbedding?.model_id) {
+      setNearEmbeddingModel(nearEmbedding.model_id);
+    } else if (Array.isArray(nearEmbeddingAllow) && nearEmbeddingAllow[0]) {
+      setNearEmbeddingModel(nearEmbeddingAllow[0]);
+    }
+    setNearEmbeddingConsent(false);
   }, []);
 
   const loadConfig = useCallback(async () => {
@@ -279,6 +330,30 @@ export function ModelConfigSection({
     Array.isArray(fabric?.near_tee?.allowlist?.text) && fabric.near_tee.allowlist.text.length > 0
       ? fabric.near_tee.allowlist.text.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
       : [...NEAR_TEE_TEXT_MODELS];
+
+  const nearAllowlistVision =
+    Array.isArray(fabric?.near_tee?.allowlist?.vision) && fabric.near_tee.allowlist.vision.length > 0
+      ? fabric.near_tee.allowlist.vision.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+      : [...NEAR_TEE_VISION_MODELS];
+
+  const nearAllowlistEmbedding =
+    Array.isArray(fabric?.near_tee?.allowlist?.embedding) && fabric.near_tee.allowlist.embedding.length > 0
+      ? fabric.near_tee.allowlist.embedding.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+      : [...NEAR_TEE_EMBEDDING_MODELS];
+
+  const nearSlotList = [
+    fabric?.near_tee?.slots?.text,
+    fabric?.near_tee?.slots?.vision,
+    fabric?.near_tee?.slots?.embedding,
+  ];
+  const activeAmberDisclosure =
+    fabric?.near_tee?.amber_disclosure
+    || nearSlotList.find((slot) => Boolean(slot?.amber_disclosure))?.amber_disclosure
+    || null;
+  const isOutdatedTcb =
+    fabric?.near_tee?.tcb_status === TcbStatus.OutOfDate
+    || nearSlotList.some((slot) => slot?.tcb_status === TcbStatus.OutOfDate);
+  const showOutdatedTcbBanner = Boolean(isOutdatedTcb || activeAmberDisclosure);
 
   const modelChoices = Array.from(
     new Set(
@@ -503,10 +578,8 @@ export function ModelConfigSection({
                 max_output_tokens: existing?.max_output_tokens ?? 4096,
                 timeout_seconds: existing?.timeout_seconds ?? 30,
                 catalog_ttl_hours: existing?.catalog_ttl_hours ?? 24,
-                ...(existing?.temperature != null ? { temperature: existing.temperature } : {}),
-                ...(typeof existing?.allow_outdated_tcb === "boolean"
-                  ? { allow_outdated_tcb: existing.allow_outdated_tcb }
-                  : {}),
+                ...(typeof existing?.temperature === "number" ? { temperature: existing.temperature } : {}),
+                allow_outdated_tcb: nearAllowOutdatedTcb,
                 plaintext_provider_egress_acknowledged: nearTextConsent,
               },
             },
@@ -525,6 +598,108 @@ export function ModelConfigSection({
       onUpdated?.();
     } catch {
       setError("Failed to save NEAR AI text slot due to a network error.");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveNearVisionSlot = async () => {
+    if (!canMutate || typeof revision !== "number") return;
+    if (!nearVisionConsent) {
+      setError("Confirm NEAR screenshot plaintext egress disclosure before enabling the vision slot.");
+      return;
+    }
+    setBusyAction("near:vision");
+    setError(null);
+    setNotice(null);
+    try {
+      const existing = fabric?.near_tee?.slots?.vision;
+      const resp = await bridge.apiFetch("/api/settings/model-fabric", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          expected_policy_revision: revision,
+          near_tee: {
+            schema_version: "seraph.near.tee.setup.v1",
+            api_base: NEAR_TEE_API_BASE,
+            slots: {
+              vision: {
+                model_id: nearVisionModel,
+                enabled: true,
+                max_input_tokens: existing?.max_input_tokens ?? 16384,
+                max_output_tokens: existing?.max_output_tokens ?? 2048,
+                timeout_seconds: existing?.timeout_seconds ?? 60,
+                catalog_ttl_hours: existing?.catalog_ttl_hours ?? 24,
+                ...(existing?.temperature != null ? { temperature: existing.temperature } : {}),
+                screenshot_plaintext_egress_acknowledged: nearVisionConsent,
+              },
+            },
+          },
+        }),
+      });
+      if (!resp.ok) {
+        setError(await readApiError(resp, "Failed to save NEAR AI vision slot"));
+        return;
+      }
+      const updated = (await resp.json()) as ModelFabricPayload;
+      setNearVisionConsent(false);
+      setFabric(updated);
+      hydrateFromFabric(updated);
+      setNotice(`Saved NEAR AI vision slot (${nearVisionModel}).`);
+      onUpdated?.();
+    } catch {
+      setError("Failed to save NEAR AI vision slot due to a network error.");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveNearEmbeddingSlot = async () => {
+    if (!canMutate || typeof revision !== "number") return;
+    if (!nearEmbeddingConsent) {
+      setError("Confirm NEAR plaintext egress disclosure before enabling the embedding slot.");
+      return;
+    }
+    setBusyAction("near:embedding");
+    setError(null);
+    setNotice(null);
+    try {
+      const existing = fabric?.near_tee?.slots?.embedding;
+      const resp = await bridge.apiFetch("/api/settings/model-fabric", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          expected_policy_revision: revision,
+          near_tee: {
+            schema_version: "seraph.near.tee.setup.v1",
+            api_base: NEAR_TEE_API_BASE,
+            slots: {
+              embedding: {
+                model_id: nearEmbeddingModel,
+                enabled: true,
+                max_input_tokens: existing?.max_input_tokens ?? 8192,
+                max_output_tokens: existing?.max_output_tokens ?? 1,
+                timeout_seconds: existing?.timeout_seconds ?? 30,
+                catalog_ttl_hours: existing?.catalog_ttl_hours ?? 24,
+                max_batch_size: existing?.max_batch_size ?? 16,
+                plaintext_provider_egress_acknowledged: nearEmbeddingConsent,
+              },
+            },
+          },
+        }),
+      });
+      if (!resp.ok) {
+        setError(await readApiError(resp, "Failed to save NEAR AI embedding slot"));
+        return;
+      }
+      const updated = (await resp.json()) as ModelFabricPayload;
+      setNearEmbeddingConsent(false);
+      setFabric(updated);
+      hydrateFromFabric(updated);
+      setNotice(`Saved NEAR AI embedding slot (${nearEmbeddingModel}).`);
+      onUpdated?.();
+    } catch {
+      setError("Failed to save NEAR AI embedding slot due to a network error.");
     } finally {
       setBusyAction(null);
     }
@@ -630,11 +805,18 @@ export function ModelConfigSection({
           data-testid="own-server-config-panel"
         >
           <div className="px-row-between">
-            <strong>Your Own Server (ADR-040)</strong>
+            <strong>Your Own Server</strong>
             <PixelBadge tone={statusBadgeTone(fabric?.own_server?.status)}>
               {fabric?.own_server?.status ?? "not_configured"}
             </PixelBadge>
           </div>
+          <details>
+            <summary className="px-muted" style={{ cursor: "pointer" }}>Technical details</summary>
+            <div className="px-muted">
+              Private OpenAI-compatible routing (ADR-040)
+              {typeof revision === "number" ? ` · policy rev ${revision}` : ""}
+            </div>
+          </details>
           <div className="px-muted">
             Connect an OpenAI-compatible server on this computer, LAN, or Tailscale. Zero provider fees.
           </div>
@@ -846,6 +1028,27 @@ export function ModelConfigSection({
             </PixelButton>
           </div>
 
+          {showOutdatedTcbBanner ? (
+            <PixelFrame
+              variant={FrameVariant.Alert}
+              className="px-editor-card"
+              role="status"
+              data-testid="near-outdated-tcb-banner"
+              style={{
+                borderColor: "var(--px-warn, #d97706)",
+                backgroundColor: "rgba(217, 119, 6, 0.12)",
+              }}
+            >
+              <div className="px-row-between">
+                <strong>Out-of-date security firmware (tee_verified=false)</strong>
+                <PixelBadge tone={BadgeTone.NeedsYou}>OutOfDate</PixelBadge>
+              </div>
+              <div className="px-muted">
+                {activeAmberDisclosure ?? DEFAULT_OUTDATED_TCB_BANNER}
+              </div>
+            </PixelFrame>
+          ) : null}
+
           <div className="px-sidebar-stack">
             <div className="px-label">NEAR AI Slot Summary</div>
             <ul className="px-list">
@@ -855,9 +1058,14 @@ export function ModelConfigSection({
                   <li key={slotKey} className="px-list-item">
                     <div className="px-row-between">
                       <strong>{slotKey.toUpperCase()}</strong>
-                      <PixelBadge tone={statusBadgeTone(slot?.status)}>
-                        {slot?.status ?? "disabled"}
-                      </PixelBadge>
+                      <div className="px-row-gap">
+                        {slot?.tcb_status === TcbStatus.OutOfDate ? (
+                          <PixelBadge tone={BadgeTone.NeedsYou}>{TcbStatus.OutOfDate}</PixelBadge>
+                        ) : null}
+                        <PixelBadge tone={statusBadgeTone(slot?.status)}>
+                          {slot?.status ?? "disabled"}
+                        </PixelBadge>
+                      </div>
                     </div>
                     <div className="px-muted">
                       Model: {slot?.model_id ?? "Not configured"}
@@ -869,42 +1077,138 @@ export function ModelConfigSection({
             </ul>
           </div>
 
-          <label className="px-form-row">
-            <span className="px-label">Chat (Text) Allowlisted Model</span>
-            <select
-              className="px-select"
-              aria-label="NEAR AI Text Model"
-              value={nearTextModel}
-              disabled={busyAction !== null}
-              onChange={(e) => setNearTextModel(e.target.value)}
-            >
-              {nearAllowlistText.map((id) => (
-                <option key={id} value={id}>{id}</option>
-              ))}
-            </select>
-          </label>
+          <div className="px-sidebar-stack">
+            <label className="px-form-row">
+              <span className="px-label">Chat (Text) Allowlisted Model</span>
+              <select
+                className="px-select"
+                aria-label="NEAR AI Text Model"
+                value={nearTextModel}
+                disabled={busyAction !== null}
+                onChange={(e) => setNearTextModel(e.target.value)}
+              >
+                {nearAllowlistText.map((id) => (
+                  <option key={id} value={id}>{id}</option>
+                ))}
+              </select>
+            </label>
 
-          <label className="px-row-gap">
-            <input
-              type="checkbox"
-              aria-label="Confirm NEAR plaintext disclosure"
-              checked={nearTextConsent}
-              disabled={busyAction !== null}
-              onChange={(e) => setNearTextConsent(e.target.checked)}
-            />
-            <span className="px-muted">
-              I understand NEAR sees chat requests as plain text over HTTPS (no end-to-end encryption).
-            </span>
-          </label>
+            <label className="px-row-gap">
+              <input
+                type="checkbox"
+                aria-label="Allow outdated TCB for non-sensitive chat"
+                data-testid="near-allow-outdated-tcb-toggle"
+                checked={nearAllowOutdatedTcb}
+                disabled={busyAction !== null}
+                onChange={(e) => setNearAllowOutdatedTcb(e.target.checked)}
+              />
+              <span className="px-muted">
+                Allow out-of-date security firmware for non-sensitive chat only (keeps <code>tee_verified=false</code>; never applies to vault, screenshots, embeddings, connectors, or code).
+              </span>
+            </label>
 
-          <div className="px-row-gap">
-            <PixelButton
-              variant={ButtonVariant.Secondary}
-              disabled={!canMutate || !nearTextConsent}
-              onClick={() => void handleSaveNearTextSlot()}
-            >
-              <span>{busyAction === "near:slot" ? "Saving Slot…" : "Save NEAR Text Slot"}</span>
-            </PixelButton>
+            <label className="px-row-gap">
+              <input
+                type="checkbox"
+                aria-label="Confirm NEAR plaintext disclosure"
+                checked={nearTextConsent}
+                disabled={busyAction !== null}
+                onChange={(e) => setNearTextConsent(e.target.checked)}
+              />
+              <span className="px-muted">
+                I understand NEAR sees chat requests as plain text over HTTPS (no end-to-end encryption).
+              </span>
+            </label>
+
+            <div className="px-row-gap">
+              <PixelButton
+                variant={ButtonVariant.Secondary}
+                disabled={!canMutate || !nearTextConsent}
+                onClick={() => void handleSaveNearTextSlot()}
+              >
+                <span>{busyAction === "near:slot" ? "Saving Slot…" : "Save NEAR Text Slot"}</span>
+              </PixelButton>
+            </div>
+          </div>
+
+          <div className="px-sidebar-stack" data-testid="near-vision-slot-form">
+            <label className="px-form-row">
+              <span className="px-label">Vision (Screenshots) Allowlisted Model</span>
+              <select
+                className="px-select"
+                aria-label="NEAR AI Vision Model"
+                value={nearVisionModel}
+                disabled={busyAction !== null}
+                onChange={(e) => setNearVisionModel(e.target.value)}
+              >
+                {nearAllowlistVision.map((id) => (
+                  <option key={id} value={id}>{id}</option>
+                ))}
+              </select>
+            </label>
+
+            <label className="px-row-gap">
+              <input
+                type="checkbox"
+                aria-label="Confirm NEAR screenshot plaintext disclosure"
+                checked={nearVisionConsent}
+                disabled={busyAction !== null}
+                onChange={(e) => setNearVisionConsent(e.target.checked)}
+              />
+              <span className="px-muted">
+                I understand NEAR sees screenshots as plain text over HTTPS (UpToDate attestation required; never overridden).
+              </span>
+            </label>
+
+            <div className="px-row-gap">
+              <PixelButton
+                variant={ButtonVariant.Secondary}
+                disabled={!canMutate || !nearVisionConsent}
+                onClick={() => void handleSaveNearVisionSlot()}
+              >
+                <span>{busyAction === "near:vision" ? "Saving Vision…" : "Save NEAR Vision Slot"}</span>
+              </PixelButton>
+            </div>
+          </div>
+
+          <div className="px-sidebar-stack" data-testid="near-embedding-slot-form">
+            <label className="px-form-row">
+              <span className="px-label">Embedding Allowlisted Model</span>
+              <select
+                className="px-select"
+                aria-label="NEAR AI Embedding Model"
+                value={nearEmbeddingModel}
+                disabled={busyAction !== null}
+                onChange={(e) => setNearEmbeddingModel(e.target.value)}
+              >
+                {nearAllowlistEmbedding.map((id) => (
+                  <option key={id} value={id}>{id}</option>
+                ))}
+              </select>
+            </label>
+
+            <label className="px-row-gap">
+              <input
+                type="checkbox"
+                aria-label="Confirm NEAR embedding plaintext disclosure"
+                checked={nearEmbeddingConsent}
+                disabled={busyAction !== null}
+                onChange={(e) => setNearEmbeddingConsent(e.target.checked)}
+              />
+              <span className="px-muted">
+                I understand NEAR sees embedding inputs as plain text over HTTPS (UpToDate attestation required; never overridden).
+              </span>
+            </label>
+
+            <div className="px-row-gap">
+              <PixelButton
+                variant={ButtonVariant.Secondary}
+                disabled={!canMutate || !nearEmbeddingConsent}
+                onClick={() => void handleSaveNearEmbeddingSlot()}
+              >
+                <span>{busyAction === "near:embedding" ? "Saving Embedding…" : "Save NEAR Embedding Slot"}</span>
+              </PixelButton>
+            </div>
           </div>
         </PixelFrame>
       )}

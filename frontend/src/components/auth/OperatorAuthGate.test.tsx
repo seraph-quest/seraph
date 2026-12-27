@@ -488,4 +488,44 @@ describe("OperatorAuthGate", () => {
       expect(screen.getByRole("button", { name: "Operator ownership and recovery" })).toBeInTheDocument();
     });
   });
+
+  it("bootstraps a local password on unconfigured installs and collapses login recovery controls", async () => {
+    fetchMock
+      .mockResolvedValueOnce(response({ detail: { code: "auth_not_configured" } }, 503))
+      .mockResolvedValueOnce(response(authenticatedSession, 200))
+      .mockResolvedValueOnce(response(authenticatedSession, 200));
+
+    render(
+      <OperatorAuthGate>
+        <ProtectedProbe />
+      </OperatorAuthGate>,
+    );
+
+    expect(await screen.findByText("Create your Seraph password")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("New password"), { target: { value: "short" } });
+    fireEvent.change(screen.getByLabelText("Confirm password"), { target: { value: "short" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create password" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("at least 12 characters");
+
+    fireEvent.change(screen.getByLabelText("New password"), { target: { value: "strong-local-password-123" } });
+    fireEvent.change(screen.getByLabelText("Confirm password"), { target: { value: "strong-local-password-123" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create password" }));
+
+    expect(await screen.findByTestId("principal")).toHaveTextContent("operator:single");
+    expect(fetchMock.mock.calls[1][0]).toContain("/api/auth/bootstrap-local-secret");
+  });
+
+  it("keeps recovery controls collapsed inside Recover or switch device on login", async () => {
+    fetchMock.mockResolvedValueOnce(response({ detail: { code: "authentication_required" } }, 401));
+
+    render(
+      <OperatorAuthGate>
+        <ProtectedProbe />
+      </OperatorAuthGate>,
+    );
+
+    const summary = await screen.findByText("Recover or switch device");
+    const details = summary.closest("details") as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+  });
 });

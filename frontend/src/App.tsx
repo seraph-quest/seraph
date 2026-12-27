@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  RpgView,
   SeraphPixelApp,
   SettingsDrawer,
   SettingsSection,
@@ -58,8 +59,24 @@ function AuthenticatedApp({ mode }: { mode: "console" | "hud" }) {
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(SettingsSection.General);
   const [settingsFocusTarget, setSettingsFocusTarget] = useState<string | null>(null);
   const [legacySettingsOpen, setLegacySettingsOpen] = useState(false);
+  const [requestedView, setRequestedView] = useState<{ view: RpgView; token: number } | null>(null);
+  const [requestedSetupOpenToken, setRequestedSetupOpenToken] = useState(0);
+  const navTokenRef = useRef(0);
   const pendingLegacySectionRef = useRef<SettingsSectionId | null>(null);
   const forwardingLegacyEventRef = useRef(false);
+
+  const handleOpenSetup = useCallback(() => {
+    setSettingsPanelOpen(false);
+    setLegacySettingsOpen(false);
+    setRequestedSetupOpenToken((n) => n + 1);
+  }, [setSettingsPanelOpen]);
+
+  const handleOpenArmory = useCallback(() => {
+    setSettingsPanelOpen(false);
+    setLegacySettingsOpen(false);
+    navTokenRef.current += 1;
+    setRequestedView({ view: RpgView.Armory, token: navTokenRef.current });
+  }, [setSettingsPanelOpen]);
 
   const openLegacySettings = useCallback((legacySection?: SettingsSectionId) => {
     pendingLegacySectionRef.current = legacySection ?? null;
@@ -189,7 +206,12 @@ function AuthenticatedApp({ mode }: { mode: "console" | "hud" }) {
   return (
     <>
       {mode === "console" ? <InterfaceDomainBlockBanner /> : null}
-      <SeraphPixelApp bridge={bridge} mode={mode} />
+      <SeraphPixelApp
+        bridge={bridge}
+        mode={mode}
+        requestedView={requestedView}
+        requestedSetupOpenToken={requestedSetupOpenToken}
+      />
       {mode === "console" && settingsPanelOpen && !legacySettingsOpen ? (
         <div className="px-root" style={{ backgroundColor: "transparent" }}>
           <SettingsDrawer
@@ -205,6 +227,8 @@ function AuthenticatedApp({ mode }: { mode: "console" | "hud" }) {
               setSettingsFocusTarget(null);
               setSettingsPanelOpen(false);
             }}
+            onOpenSetup={handleOpenSetup}
+            onOpenArmory={handleOpenArmory}
             onOpenProtectedReview={(approval) => {
               if (approval.tool_name === "connector.send") {
                 openLegacySettings("connectors");

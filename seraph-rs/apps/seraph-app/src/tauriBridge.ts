@@ -12,6 +12,7 @@ import {
   ThemeMode,
   VpnConnectivityState,
   humanizeReadinessReason,
+  type ActionApprovalCardPayload,
   type CapturePreview,
   type ChatSnapshot,
   type EdgeRuntimeStatus,
@@ -815,6 +816,11 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
         summary?: string;
         content?: string;
         required_permissions?: string[];
+        payload_digest?: string | null;
+        expected_payload_digest?: string | null;
+        require_exact_payload_digest?: boolean;
+        action_kind?: string;
+        action_approval_card?: ActionApprovalCardPayload | null;
       }>("seraph://approval-requested", (ev) => {
         const p = ev.payload;
         if (!p?.approval_id) return;
@@ -838,6 +844,11 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
               toolName: p.tool_name,
               riskLevel: p.risk_level,
               requiredPermissions: Array.isArray(p.required_permissions) ? p.required_permissions : undefined,
+              payloadDigest: typeof p.payload_digest === "string" ? p.payload_digest : null,
+              expectedPayloadDigest: typeof p.expected_payload_digest === "string" ? p.expected_payload_digest : null,
+              requireExactPayloadDigest: p.require_exact_payload_digest === true,
+              actionKind: typeof p.action_kind === "string" ? p.action_kind : undefined,
+              actionApprovalCard: p.action_approval_card ?? undefined,
             },
           ],
         });

@@ -426,6 +426,7 @@ OWNERS = (*OWNERS,
         "src.api.chat:_begin_rest_revocation_watch": "background_task",
         "src.api.evolution:_run_evolution_thread_cancel_safe": "background_task thread",
         "src.api.activity:get_activity_ledger": "thread",
+        "src.api.auth:bootstrap_local_secret": "thread",
         "src.api.capabilities:get_capability_overview": "thread",
         **{f"src.api.documents:{name}": "thread" for name in (
             "create_coedit_document", "decide_coedit_patch", "edit_coedit_document",

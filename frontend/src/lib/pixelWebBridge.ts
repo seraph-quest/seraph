@@ -1,11 +1,16 @@
 import {
   AudioOwnership,
   CompanionState,
+  DEFAULT_EDGE_STATUS,
   HostPlatform,
   MessageKind,
   SettingsSection,
+  StreamVerificationState,
   ThemeMode,
+  type ActionApprovalCardPayload,
   type ChatSnapshot,
+  type EdgeRuntimeStatus,
+  type HudConfig,
   type PixelMessage,
   type RuntimeStatusSummary,
   type SeraphHostBridge,
@@ -72,6 +77,14 @@ function mapThemeBack(mode: ThemeMode): ThemePreference {
   }
 }
 
+const STREAM_VERIFICATION_VALUES: ReadonlySet<string> = new Set(Object.values(StreamVerificationState));
+
+function parseVerificationState(raw: string | null | undefined): StreamVerificationState | null {
+  return typeof raw === "string" && STREAM_VERIFICATION_VALUES.has(raw)
+    ? (raw as StreamVerificationState)
+    : null;
+}
+
 function mapMessage(msg: ChatMessage): PixelMessage {
   if (msg.role === "step") {
     return {
@@ -105,13 +118,74 @@ function mapMessage(msg: ChatMessage): PixelMessage {
     content: msg.content,
     timestamp: msg.timestamp,
     sessionId: msg.sessionId,
+    toolName: msg.toolUsed,
+    actionKind: msg.actionKind,
+    payloadDigest: msg.payloadDigest ?? null,
+    expectedPayloadDigest: msg.expectedPayloadDigest ?? null,
+    requireExactPayloadDigest: msg.requireExactPayloadDigest,
+    actionApprovalCard: msg.actionApprovalCard
+      ? (msg.actionApprovalCard as unknown as ActionApprovalCardPayload)
+      : undefined,
     approvalId: msg.approvalId,
     riskLevel: msg.riskLevel,
     requiredPermissions: msg.requiredPermissions,
     code: msg.code,
     recoveryAction: msg.recoveryAction,
     settingsSection: msg.settingsSection,
+    verificationState: parseVerificationState(msg.verificationState),
   };
+}
+
+const WEB_SETUP_COMPLETED_STORAGE_KEY = "seraph.web.setup_completed";
+
+function readWebSetupCompleted(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(WEB_SETUP_COMPLETED_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function writeWebSetupCompleted(completed: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(WEB_SETUP_COMPLETED_STORAGE_KEY, completed ? "true" : "false");
+  } catch {
+    // Storage unavailable (private/restricted context).
+  }
+}
+
+function modelFabricHasConfiguredSlot(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object") return false;
+  const data = payload as {
+    own_server?: {
+      status?: string;
+      slots?: Record<string, { enabled?: boolean; status?: string } | null | undefined>;
+    } | null;
+    near_tee?: {
+      status?: string;
+      slots?: Record<string, { enabled?: boolean; status?: string } | null | undefined>;
+    } | null;
+  };
+  const checkSlots = (slots?: Record<string, { enabled?: boolean; status?: string } | null | undefined>) =>
+    Boolean(
+      slots
+      && Object.values(slots).some(
+        (slot) =>
+          slot
+          && slot.enabled === true
+          && slot.status !== "blocked"
+          && slot.status !== "error"
+          && slot.status !== "configuration_required",
+      ),
+    );
+  return (
+    data.own_server?.status === "ready"
+    || data.near_tee?.status === "ready"
+    || checkSlots(data.own_server?.slots)
+    || checkSlots(data.near_tee?.slots)
+  );
 }
 
 export function createPixelWebBridge(depsRef: { current: WebBridgeDeps }): {
@@ -341,6 +415,51 @@ export function createPixelWebBridge(depsRef: { current: WebBridgeDeps }): {
     openSettings: (section?: SettingsSection | string, focusTarget?: string) => {
       depsRef.current.onOpenSettings?.(section, focusTarget);
       useChatStore.getState().setSettingsPanelOpen(true);
+    },
+
+    getEdgeStatus: async (): Promise<EdgeRuntimeStatus> => {
+      let setupCompleted = readWebSetupCompleted();
+      if (!setupCompleted) {
+        try {
+          const resp = await apiFetch(`${API_URL}/api/settings/model-fabric`, {
+            cache: "no-store",
+          });
+          if (resp.ok) {
+            const payload = await resp.json().catch(() => null);
+            if (modelFabricHasConfiguredSlot(payload)) {
+              setupCompleted = true;
+            }
+          }
+        } catch {
+          // Leave setupCompleted false when readiness cannot be verified.
+        }
+      }
+      return {
+        ...DEFAULT_EDGE_STATUS,
+        platform: HostPlatform.Web,
+        audioOwnership: AudioOwnership.WebFallback,
+        backendOrigin: typeof window !== "undefined" ? window.location.origin : "",
+        setupCompleted,
+        hasOperatorSession: true,
+      };
+    },
+
+    updateHudConfig: async (config: Partial<HudConfig>): Promise<EdgeRuntimeStatus> => {
+      if (typeof config.setupCompleted === "boolean") {
+        writeWebSetupCompleted(config.setupCompleted);
+      }
+      const next: EdgeRuntimeStatus = {
+        ...DEFAULT_EDGE_STATUS,
+        platform: HostPlatform.Web,
+        audioOwnership: AudioOwnership.WebFallback,
+        backendOrigin: typeof window !== "undefined" ? window.location.origin : "",
+        setupCompleted: readWebSetupCompleted(),
+        hasOperatorSession: true,
+      };
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("seraph:config-changed"));
+      }
+      return next;
     },
   };
 

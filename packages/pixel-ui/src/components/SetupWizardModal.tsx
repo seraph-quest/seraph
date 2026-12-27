@@ -16,6 +16,7 @@ import { QrCodeSvg, encodePairingUrl } from "../lib/qrSvg";
 import { humanizeReadinessReason } from "../lib/humanErrors";
 import { describeVoiceItem, samplePhraseForLanguage } from "../lib/voiceCatalog";
 import { LocalModelPackCard } from "./LocalModelPackCard";
+import { ModelConfigSection } from "./ModelConfigSection";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "./primitives";
 
 export interface SetupWizardModalProps {
@@ -585,8 +586,15 @@ export function SetupWizardModal({
                   </div>
                 </PixelFrame>
               </div>
+              <ModelConfigSection
+                bridge={bridge}
+                mobileLocked={mobileLocked}
+                onUpdated={() => {
+                  void bridge.refreshRuntimeStatus();
+                }}
+              />
               <div className="px-row-gap">
-                <PixelButton variant={ButtonVariant.Primary} onClick={handleOpenModel}>
+                <PixelButton variant={ButtonVariant.Secondary} onClick={handleOpenModel}>
                   <PixelIcon name={PixelIconName.Settings} />
                   <span>Open Model Settings</span>
                 </PixelButton>
@@ -594,7 +602,14 @@ export function SetupWizardModal({
               <div className="px-muted">
                 Setup makes zero live inference calls — you test chat whenever you&apos;re ready.
               </div>
-              <LocalModelPackCard bridge={bridge} mobileLocked={mobileLocked} />
+              <details>
+                <summary className="px-label" style={{ cursor: "pointer" }}>
+                  Advanced: Local offline packs (awaiting reviewed SHA-256 manifest pins)
+                </summary>
+                <div style={{ marginTop: "0.75rem" }}>
+                  <LocalModelPackCard bridge={bridge} mobileLocked={mobileLocked} />
+                </div>
+              </details>
             </div>
           ) : null}
 

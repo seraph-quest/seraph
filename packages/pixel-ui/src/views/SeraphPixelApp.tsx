@@ -7,6 +7,7 @@ import {
   CockpitOverlayMode,
   CompanionState,
   FrameVariant,
+  HostPlatform,
   MessageKind,
   PixelIconName,
   RpgView,
@@ -31,6 +32,7 @@ import {
   type PixelTabItem,
 } from "../components/primitives";
 import { CommandSearchModal } from "../components/CommandSearchModal";
+import { CoachConsoleModal } from "../components/CoachConsoleModal";
 import { SystemMapCanvas, SystemMapVariant } from "../components/SystemMapCanvas";
 import { SetupWizardModal } from "../components/SetupWizardModal";
 import { humanizeToolName } from "../lib/humanErrors";
@@ -129,12 +131,16 @@ export interface SeraphPixelAppProps {
   bridge: SeraphHostBridge;
   mode?: "console" | "hud";
   initialView?: RpgView;
+  requestedView?: { view: RpgView; token: number } | null;
+  requestedSetupOpenToken?: number;
 }
 
 export function SeraphPixelApp({
   bridge,
   mode = "console",
   initialView = RpgView.Sanctum,
+  requestedView = null,
+  requestedSetupOpenToken = 0,
 }: SeraphPixelAppProps) {
   const [snapshot, setSnapshot] = useState<ChatSnapshot>(() => bridge.getSnapshot());
   const [activeView, setActiveView] = useState<RpgView>(initialView);
@@ -153,6 +159,10 @@ export function SeraphPixelApp({
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardDismissed, setWizardDismissed] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [coachOpen, setCoachOpen] = useState(false);
+  const [coachSeamActive, setCoachSeamActive] = useState(false);
+  const lastRequestedViewTokenRef = useRef<number | null>(null);
+  const lastSetupTokenRef = useRef<number>(requestedSetupOpenToken);
   const [requestedQuestTab, setRequestedQuestTab] = useState<{
     tab: QuestLogTab;
     token: number;
@@ -380,17 +390,66 @@ export function SeraphPixelApp({
   }, [bridge, mode]);
 
   useEffect(() => {
+    if (!requestedView || requestedView.token === lastRequestedViewTokenRef.current) return;
+    lastRequestedViewTokenRef.current = requestedView.token;
+    navigateToView(requestedView.view);
+  }, [requestedView, navigateToView]);
+
+  useEffect(() => {
+    if (requestedSetupOpenToken === lastSetupTokenRef.current) return;
+    lastSetupTokenRef.current = requestedSetupOpenToken;
+    setWizardOpen(true);
+  }, [requestedSetupOpenToken]);
+
+  useEffect(() => {
     if (
       mode === "console"
       && !mobilePaired
       && !wizardDismissed
       && edgeStatus?.setupCompleted === false
-      && edgeStatus?.hasOperatorSession !== true
-      && !snapshot.connected
+      && (
+        bridge.platform === HostPlatform.Web
+        || (edgeStatus?.hasOperatorSession !== true && !snapshot.connected)
+      )
     ) {
       setWizardOpen(true);
     }
-  }, [edgeStatus?.hasOperatorSession, edgeStatus?.setupCompleted, mobilePaired, mode, snapshot.connected, wizardDismissed]);
+  }, [bridge.platform, edgeStatus?.hasOperatorSession, edgeStatus?.setupCompleted, mobilePaired, mode, snapshot.connected, wizardDismissed]);
+
+  useEffect(() => {
+    if (mode !== "console" || mobilePaired || !snapshot.connected) {
+      setCoachSeamActive(false);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const resp = await bridge.apiFetch("/api/runtime/status", { cache: "no-store" });
+        if (cancelled) return;
+        if (!resp.ok) {
+          setCoachSeamActive(false);
+          return;
+        }
+        const data = (await resp.json().catch(() => null)) as {
+          capability_runtime?: {
+            seams?: Array<{ domain?: string; state?: string }>;
+          };
+        } | null;
+        if (cancelled) return;
+        const active = Boolean(
+          data?.capability_runtime?.seams?.some(
+            (seam) => seam.domain === "seraph.coach.v1" && seam.state === "active",
+          ),
+        );
+        setCoachSeamActive(active);
+      } catch {
+        if (!cancelled) setCoachSeamActive(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [bridge, mobilePaired, snapshot.connected]);
 
   useEffect(() => {
     if (mode !== "console" || !bridge.onPairingLink) return;
@@ -617,6 +676,15 @@ export function SeraphPixelApp({
           >
             <span>Search</span>
           </PixelButton>
+          {coachSeamActive ? (
+            <PixelButton
+              variant={ButtonVariant.Ghost}
+              data-testid="topbar-coach-button"
+              onClick={() => setCoachOpen(true)}
+            >
+              <span>Coach</span>
+            </PixelButton>
+          ) : null}
           {bridge.openSettings ? (
             <PixelButton
               variant={ButtonVariant.Secondary}
@@ -818,6 +886,14 @@ export function SeraphPixelApp({
         onClose={() => setSearchOpen(false)}
         onSelectEntry={handleSelectSearchEntry}
       />
+
+      {coachSeamActive ? (
+        <CoachConsoleModal
+          bridge={bridge}
+          open={coachOpen}
+          onClose={() => setCoachOpen(false)}
+        />
+      ) : null}
 
       <SetupWizardModal
         bridge={bridge}

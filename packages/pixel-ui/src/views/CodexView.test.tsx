@@ -273,7 +273,7 @@ describe("CodexView Memory, Dreaming, and Lessons controls", () => {
     const dreamingCard = await screen.findByTestId("memory-dreaming-card");
     fireEvent.click(within(dreamingCard).getByRole("button", { name: "Run Now" }));
     await waitFor(() => {
-      expect(within(dreamingCard).getByText(/Dreaming timed out \(llm_timeout\)/)).toBeInTheDocument();
+      expect(within(dreamingCard).getByText(/Learned rules timed out \(llm_timeout\)/)).toBeInTheDocument();
     });
     expect(within(dreamingCard).queryByText(/completed/i)).not.toBeInTheDocument();
 

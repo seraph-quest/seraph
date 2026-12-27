@@ -1426,6 +1426,10 @@ export function SanctumView({
                         <span>Cancel</span>
                       </PixelButton>
                     </form>
+                  ) : msg.kind === MessageKind.Agent && msg.verificationState === StreamVerificationState.ReceiptFailed ? (
+                    <div className="px-muted" role="alert" data-testid="retracted-stream-message">
+                      This streamed response failed receipt verification and was retracted.
+                    </div>
                   ) : (
                     <PixelMarkdown content={msg.content} className="px-msg-body" />
                   )}

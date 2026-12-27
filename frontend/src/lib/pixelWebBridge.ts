@@ -5,7 +5,9 @@ import {
   HostPlatform,
   MessageKind,
   SettingsSection,
+  StreamVerificationState,
   ThemeMode,
+  type ActionApprovalCardPayload,
   type ChatSnapshot,
   type EdgeRuntimeStatus,
   type HudConfig,
@@ -75,6 +77,14 @@ function mapThemeBack(mode: ThemeMode): ThemePreference {
   }
 }
 
+const STREAM_VERIFICATION_VALUES: ReadonlySet<string> = new Set(Object.values(StreamVerificationState));
+
+function parseVerificationState(raw: string | null | undefined): StreamVerificationState | null {
+  return typeof raw === "string" && STREAM_VERIFICATION_VALUES.has(raw)
+    ? (raw as StreamVerificationState)
+    : null;
+}
+
 function mapMessage(msg: ChatMessage): PixelMessage {
   if (msg.role === "step") {
     return {
@@ -108,13 +118,21 @@ function mapMessage(msg: ChatMessage): PixelMessage {
     content: msg.content,
     timestamp: msg.timestamp,
     sessionId: msg.sessionId,
+    toolName: msg.toolUsed,
+    actionKind: msg.actionKind,
+    payloadDigest: msg.payloadDigest ?? null,
+    expectedPayloadDigest: msg.expectedPayloadDigest ?? null,
+    requireExactPayloadDigest: msg.requireExactPayloadDigest,
+    actionApprovalCard: msg.actionApprovalCard
+      ? (msg.actionApprovalCard as unknown as ActionApprovalCardPayload)
+      : undefined,
     approvalId: msg.approvalId,
     riskLevel: msg.riskLevel,
     requiredPermissions: msg.requiredPermissions,
     code: msg.code,
     recoveryAction: msg.recoveryAction,
     settingsSection: msg.settingsSection,
-    verificationState: msg.verificationState ?? null,
+    verificationState: parseVerificationState(msg.verificationState),
   };
 }
 
@@ -154,7 +172,12 @@ function modelFabricHasConfiguredSlot(payload: unknown): boolean {
     Boolean(
       slots
       && Object.values(slots).some(
-        (slot) => slot && (slot.status === "ready" || slot.enabled === true),
+        (slot) =>
+          slot
+          && slot.enabled === true
+          && slot.status !== "blocked"
+          && slot.status !== "error"
+          && slot.status !== "configuration_required",
       ),
     );
   return (

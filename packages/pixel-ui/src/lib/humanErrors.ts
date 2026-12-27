@@ -88,6 +88,19 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   send_notification: "Send notification",
 };
 
+export const ROUTE_BLOCK_REASON_LABELS: Readonly<Record<string, string>> = {
+  near_tee_credential_required: "Add your NEAR AI API key in Settings → Model.",
+  near_tee_embedding_evidence_required: "NEAR embeddings require reviewed source evidence before dispatch; lexical fallback stays active.",
+  near_tee_purpose_consent_required: "Confirm NEAR plaintext egress consent for this slot in Settings → Model.",
+  near_tee_route_unsupported: "This route is not supported on the NEAR AI TEE allowlist.",
+  near_tee_slot_disabled: "This NEAR AI model slot is disabled. Enable it in Settings → Model.",
+  near_tee_slot_unconfigured: "This NEAR AI model slot is not configured yet. Choose a model in Settings → Model.",
+  no_active_provider: "No active AI provider is enabled. Configure one in Settings → Model.",
+  no_governed_route: "No compliant model route is available for this task. Check Settings → Model.",
+  openrouter_retired: "OpenRouter is retired by policy. Select NEAR AI or Your Own Server in Settings → Model.",
+  provider_policy_revoked: "Sending data to model providers is switched off (revoked). Allow it again for this slot in Settings → Model.",
+};
+
 const READINESS_REASON_LABELS: ReadonlyArray<[RegExp, string]> = [
   [/\b401\b|unauth|authentication_required|sign[\s-]in/i, "Sign in is required before checking model readiness."],
   [/\b403\b|forbidden|operator_console_required/i, "This action is blocked by access rules on the server."],
@@ -154,6 +167,10 @@ export function humanizeReadinessReason(reason: string): string {
   const trimmed = reason.trim();
   if (!trimmed) {
     return "The AI model is not ready yet.";
+  }
+  const exact = ROUTE_BLOCK_REASON_LABELS[trimmed];
+  if (exact) {
+    return exact;
   }
   for (const [pattern, label] of READINESS_REASON_LABELS) {
     if (pattern.test(trimmed)) {

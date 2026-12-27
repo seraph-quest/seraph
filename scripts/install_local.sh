@@ -480,6 +480,7 @@ build_frontend() {
     if [ ! -f "${frontend_dir}/package.json" ]; then
         return 0
     fi
+    assert_not_symlink "${frontend_dir}" "frontend directory"
     if [ "${DRY_RUN}" -eq 1 ]; then
         printf 'Dry run: would run npm --prefix %s ci && npm --prefix %s run build\n' "${frontend_dir}" "${frontend_dir}"
         return 0

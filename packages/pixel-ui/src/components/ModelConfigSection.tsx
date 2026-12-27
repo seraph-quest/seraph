@@ -13,6 +13,12 @@ export enum ModelProviderTab {
   NearTee = "near_tee",
 }
 
+export enum TcbStatus {
+  UpToDate = "UpToDate",
+  OutOfDate = "OutOfDate",
+  Unverified = "Unverified",
+}
+
 const NEAR_TEE_API_BASE = "https://cloud-api.near.ai/v1";
 const NEAR_TEE_TEXT_MODELS = [
   "z-ai/glm-5.3-flash",
@@ -345,8 +351,8 @@ export function ModelConfigSection({
     || nearSlotList.find((slot) => Boolean(slot?.amber_disclosure))?.amber_disclosure
     || null;
   const isOutdatedTcb =
-    fabric?.near_tee?.tcb_status === "OutOfDate"
-    || nearSlotList.some((slot) => slot?.tcb_status === "OutOfDate");
+    fabric?.near_tee?.tcb_status === TcbStatus.OutOfDate
+    || nearSlotList.some((slot) => slot?.tcb_status === TcbStatus.OutOfDate);
   const showOutdatedTcbBanner = Boolean(isOutdatedTcb || activeAmberDisclosure);
 
   const modelChoices = Array.from(
@@ -1053,8 +1059,8 @@ export function ModelConfigSection({
                     <div className="px-row-between">
                       <strong>{slotKey.toUpperCase()}</strong>
                       <div className="px-row-gap">
-                        {slot?.tcb_status === "OutOfDate" ? (
-                          <PixelBadge tone={BadgeTone.NeedsYou}>OutOfDate</PixelBadge>
+                        {slot?.tcb_status === TcbStatus.OutOfDate ? (
+                          <PixelBadge tone={BadgeTone.NeedsYou}>{TcbStatus.OutOfDate}</PixelBadge>
                         ) : null}
                         <PixelBadge tone={statusBadgeTone(slot?.status)}>
                           {slot?.status ?? "disabled"}

@@ -76,6 +76,18 @@ export function shouldAcceptActiveResponseSession(
 
 export type StreamingMessageState = { id: string; sessionId: string | null; content: string } | null;
 
+const VALID_STREAM_VERIFICATION_STATES: ReadonlySet<string> = new Set([
+  "unverified_stream",
+  "receipt_verified",
+  "receipt_failed",
+]);
+
+function normalizeVerificationState(value: unknown): string | null {
+  return typeof value === "string" && VALID_STREAM_VERIFICATION_STATES.has(value)
+    ? value
+    : null;
+}
+
 export function reduceAssistantDelta(
   messages: ChatMessage[],
   current: StreamingMessageState,
@@ -84,10 +96,8 @@ export function reduceAssistantDelta(
   timestamp: number,
 ): { messages: ChatMessage[]; streaming: NonNullable<StreamingMessageState> } {
   const sessionId = data.session_id || null;
-  const verificationPatch =
-    typeof data.verification_state === "string"
-      ? { verificationState: data.verification_state }
-      : {};
+  const normalizedVerification = normalizeVerificationState(data.verification_state);
+  const verificationPatch = normalizedVerification ? { verificationState: normalizedVerification } : {};
   if (!current || current.sessionId !== sessionId) {
     return {
       streaming: { id, sessionId, content: data.content },
@@ -125,10 +135,8 @@ export function reconcileStreamedFinalAnswer(
   if (!current || current.sessionId !== (data.session_id || null)) {
     return { messages, reconciled: false };
   }
-  const verificationPatch =
-    typeof data.verification_state === "string"
-      ? { verificationState: data.verification_state }
-      : {};
+  const normalizedVerification = normalizeVerificationState(data.verification_state);
+  const verificationPatch = normalizedVerification ? { verificationState: normalizedVerification } : {};
   return {
     reconciled: true,
     messages: messages.map((message) =>
@@ -632,15 +640,14 @@ export function useWebSocket() {
           }
 
           if (!reconcileFinalAnswer(data)) {
+            const normalizedVerification = normalizeVerificationState(data.verification_state);
             const agentMsg: ChatMessage = {
               id: makeId(),
               role: "agent",
               content: data.content,
               timestamp: Date.now(),
               sessionId: data.session_id,
-              ...(typeof data.verification_state === "string"
-                ? { verificationState: data.verification_state }
-                : {}),
+              ...(normalizedVerification ? { verificationState: normalizedVerification } : {}),
             };
             addMessage(agentMsg);
           }
@@ -682,6 +689,17 @@ export function useWebSocket() {
             riskLevel: data.risk_level,
             localHostExecutionRequired: data.local_host_execution_required === true,
             requiredPermissions: boundedApprovalPermissions(data.required_permissions),
+            ...(typeof data.payload_digest === "string" ? { payloadDigest: data.payload_digest } : {}),
+            ...(typeof data.expected_payload_digest === "string"
+              ? { expectedPayloadDigest: data.expected_payload_digest }
+              : {}),
+            ...(typeof data.require_exact_payload_digest === "boolean"
+              ? { requireExactPayloadDigest: data.require_exact_payload_digest }
+              : {}),
+            ...(typeof data.action_kind === "string" ? { actionKind: data.action_kind } : {}),
+            ...(data.action_approval_card && typeof data.action_approval_card === "object"
+              ? { actionApprovalCard: data.action_approval_card }
+              : {}),
             approvalStatus: "pending",
           };
           addMessage(approvalMsg);

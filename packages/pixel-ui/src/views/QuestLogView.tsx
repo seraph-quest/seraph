@@ -1404,20 +1404,32 @@ export function QuestLogView({
           </div>
           {rhythm ? (
             <div className="px-row-gap">
-              <PixelBadge tone={rhythm.paused ? BadgeTone.Off : BadgeTone.Ready}>
-                {rhythm.paused ? "Rhythm Paused" : "Rhythm Active"}
+              <PixelBadge
+                tone={
+                  rhythm.rules?.morning?.per === "off"
+                    ? BadgeTone.Off
+                    : rhythm.started
+                      ? BadgeTone.Ready
+                      : BadgeTone.Working
+                }
+              >
+                {rhythm.rules?.morning?.per === "off"
+                  ? "Morning Off"
+                  : rhythm.started
+                    ? `Rhythm since ${rhythm.started}`
+                    : "Rhythm Ready"}
               </PixelBadge>
-              {rhythm.morning_checkin_time ? (
-                <PixelBadge tone={BadgeTone.Working}>
-                  Morning: {rhythm.morning_checkin_time}
+              {Array.isArray(rhythm.rest_days) && rhythm.rest_days.length > 0 ? (
+                <PixelBadge tone={BadgeTone.Off}>
+                  {rhythm.rest_days.length} rest day{rhythm.rest_days.length === 1 ? "" : "s"}
                 </PixelBadge>
               ) : null}
             </div>
           ) : null}
-          {morningFocus?.headline || morningFocus?.focus || morningFocus?.summary ? (
+          {morningFocus?.title ? (
             <div className="px-list-item">
-              <span className="px-label">Morning Focus</span>
-              <div>{morningFocus.headline || morningFocus.focus || morningFocus.summary}</div>
+              <span className="px-label">Morning Focus ({morningFocus.kind})</span>
+              <div>{morningFocus.title}</div>
             </div>
           ) : null}
           <div className="px-row-gap">

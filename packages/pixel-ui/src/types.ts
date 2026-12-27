@@ -234,7 +234,7 @@ export interface PixelMessage {
   payloadDigest?: string | null;
   expectedPayloadDigest?: string | null;
   requireExactPayloadDigest?: boolean;
-  verificationState?: StreamVerificationState | string | null;
+  verificationState?: StreamVerificationState | null;
   question?: string;
   reason?: string | null;
   options?: string[];
@@ -297,16 +297,73 @@ export interface GuardianOpportunity {
   created_at?: string;
 }
 
+export type CoachExercise =
+  | "morning"
+  | "evening"
+  | "reflect"
+  | "review"
+  | "weekly"
+  | "capture"
+  | "decide"
+  | "principle"
+  | "diagnose"
+  | "quiet_room"
+  | "rehearse"
+  | "acted_as"
+  | "win"
+  | "dry_run"
+  | "self_image"
+  | "pause"
+  | "forgive"
+  | "happiness";
+
+export interface CoachRhythmRule {
+  per: "day" | "week" | "off";
+  times?: number | null;
+}
+
 export interface CoachRhythmSnapshot {
-  morning_checkin_time?: string | null;
-  evening_checkin_time?: string | null;
-  paused?: boolean;
+  rules: Partial<Record<CoachExercise, CoachRhythmRule>>;
+  rest_days: number[];
+  started?: string | null;
+  since: Partial<Record<CoachExercise, string>>;
 }
 
 export interface CoachMorningFocus {
-  headline?: string;
-  focus?: string;
-  summary?: string;
+  record_id: string;
+  kind: "principle" | "self_image";
+  title: string;
+}
+
+export interface CoachConversationStatus {
+  available: boolean;
+  reason: string | null;
+  privacy: "own_server" | "unverified";
+}
+
+export interface CoachThreadSummary {
+  id: string;
+  title: string;
+  created_at: number;
+  updated_at: number;
+  mode: string | null;
+  about_record: string | null;
+}
+
+export interface CoachTurnInput {
+  thread_id: string;
+  message_id: string;
+  expected_revision: number;
+  text: string;
+}
+
+export interface CoachTurnResult {
+  thread_id: string;
+  message_id: string;
+  revision: number;
+  mode: string;
+  reply: string;
+  record_id?: string | null;
 }
 
 export interface MemoryRecordItem {

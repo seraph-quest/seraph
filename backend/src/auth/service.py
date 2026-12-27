@@ -318,7 +318,10 @@ def _is_valid_pbkdf2_hash(value: str) -> bool:
 def load_local_auth_secret_hash() -> bool:
     """Load the persisted local auth secret hash if no explicit env secret is set.
 
-    Fails closed on symlinks, non-regular files, oversized files, or malformed hashes.
+    Returns ``False`` only when the file does not exist (or an explicit env
+    secret/hash is already configured). Fails closed by raising ``RuntimeError``
+    if the file exists as a symlink, non-regular file, oversized file, wrong
+    owner, group/world-accessible permissions, or malformed PBKDF2 hash.
     """
     import os
     import stat
@@ -332,47 +335,92 @@ def load_local_auth_secret_hash() -> bool:
     except FileNotFoundError:
         return False
     except OSError as exc:
-        logger.warning("Refusing to load local auth secret file %s: %s", path, exc)
-        return False
+        raise RuntimeError(f"Unsafe local auth secret file {path}: {exc}") from exc
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > _LOCAL_AUTH_SECRET_MAX_BYTES:
-            logger.warning("Refusing invalid local auth secret file %s", path)
-            return False
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"Local auth secret path is not a regular file: {path}")
+        if st.st_size > _LOCAL_AUTH_SECRET_MAX_BYTES:
+            raise RuntimeError(f"Local auth secret file exceeds size limit: {path}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise RuntimeError(f"Local auth secret file is not owned by the current user: {path}")
+        if (st.st_mode & 0o077) != 0:
+            raise RuntimeError(f"Local auth secret file permissions must be 0600 (no group/other bits): {path}")
         raw = os.read(fd, _LOCAL_AUTH_SECRET_MAX_BYTES + 1)
     finally:
         os.close(fd)
     if len(raw) > _LOCAL_AUTH_SECRET_MAX_BYTES:
-        return False
+        raise RuntimeError(f"Local auth secret file exceeds size limit: {path}")
     try:
         encoded = raw.decode("ascii").strip()
-    except UnicodeDecodeError:
-        return False
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(f"Local auth secret file is not valid ASCII: {path}") from exc
     if not _is_valid_pbkdf2_hash(encoded):
-        logger.warning("Ignoring malformed local auth secret hash file %s", path)
-        return False
+        raise RuntimeError(f"Local auth secret hash file is malformed: {path}")
     settings.operator_auth_secret_hash = encoded
     return True
 
 
 _BOOTSTRAP_WRITE_LOCK = threading.Lock()
+_BOOTSTRAP_ENCODE_SEMAPHORE = threading.BoundedSemaphore(2)
+
+
+def _fsync_dir_nofollow(parent) -> None:
+    import os
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(parent, dir_flags)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
 
 
 def write_local_auth_secret_hash(password: str) -> str:
-    """Encode, atomically persist (0600, O_NOFOLLOW temp + replace), and hot-load the hash."""
+    """Encode, atomically persist (0600, O_NOFOLLOW temp + hard-link), and hot-load the hash.
+
+    Never overwrites an existing hash file: uses non-replacing ``os.link`` and
+    maps ``FileExistsError`` to ``AuthFailure("auth_already_configured")``.
+    """
     import os
 
-    encoded = encode_secret(password)
+    if auth_enabled():
+        raise AuthFailure("auth_already_configured")
+    target = local_auth_secret_file_path()
+    try:
+        os.lstat(target)
+    except FileNotFoundError:
+        pass
+    else:
+        raise AuthFailure("auth_already_configured")
+
+    if not _BOOTSTRAP_ENCODE_SEMAPHORE.acquire(blocking=False):
+        raise AuthFailure("bootstrap_busy")
+    try:
+        encoded = encode_secret(password)
+    finally:
+        _BOOTSTRAP_ENCODE_SEMAPHORE.release()
+
     with _BOOTSTRAP_WRITE_LOCK:
         if auth_enabled():
             raise AuthFailure("auth_already_configured")
-        target = local_auth_secret_file_path()
         parent = target.parent
         if parent.is_symlink():
             raise AuthFailure("bootstrap_storage_unsafe")
         parent.mkdir(parents=True, exist_ok=True)
-        if parent.is_symlink() or target.is_symlink():
+        if parent.is_symlink():
             raise AuthFailure("bootstrap_storage_unsafe")
+        try:
+            os.lstat(target)
+        except FileNotFoundError:
+            pass
+        else:
+            raise AuthFailure("auth_already_configured")
 
         tmp_path = parent / f".{LOCAL_AUTH_SECRET_FILENAME}.tmp.{secrets.token_hex(8)}"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -397,21 +445,15 @@ def write_local_auth_secret_hash(password: str) -> str:
             os.close(fd)
         try:
             os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, target)
-        except Exception:
+            os.link(tmp_path, target)
+        except FileExistsError as exc:
+            raise AuthFailure("auth_already_configured") from exc
+        finally:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            raise
-        try:
-            dir_fd = os.open(parent, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        except OSError:
-            pass
+        _fsync_dir_nofollow(parent)
         settings.operator_auth_secret_hash = encoded
     return encoded
 

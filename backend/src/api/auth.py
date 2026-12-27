@@ -84,7 +84,14 @@ _BOOTSTRAP_PROXY_HEADERS: tuple[str, ...] = (
     "forwarded",
     "x-forwarded-for",
     "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
     "x-real-ip",
+    "via",
+    "true-client-ip",
+    "cf-connecting-ip",
+    "tailscale-user-login",
+    "tailscale-funnel-request",
 )
 
 
@@ -160,21 +167,39 @@ async def bootstrap_local_secret(
         raise HTTPException(status_code=409, detail={"code": "auth_already_configured"})
     peer_host = request.client.host if request.client else None
     has_proxy_header = any(header in request.headers for header in _BOOTSTRAP_PROXY_HEADERS)
-    if not _is_strict_loopback_peer(peer_host) or has_proxy_header:
+    is_cross_site = request.headers.get("sec-fetch-site", "").strip().lower() == "cross-site"
+    if not _is_strict_loopback_peer(peer_host) or has_proxy_header or is_cross_site:
         raise HTTPException(status_code=403, detail={"code": "bootstrap_loopback_only"})
     try:
         await asyncio.to_thread(write_local_auth_secret_hash, payload.password)
     except AuthFailure as exc:
-        status = 409 if exc.code == "auth_already_configured" else 500
+        if exc.code == "auth_already_configured":
+            status = 409
+        elif exc.code == "bootstrap_busy":
+            status = 429
+        else:
+            status = 500
         raise HTTPException(status_code=status, detail={"code": exc.code}) from exc
     except OSError as exc:
         raise HTTPException(status_code=503, detail={"code": "bootstrap_storage_unavailable"}) from exc
     try:
         token, operator = await create_session()
     except SQLAlchemyError as exc:
-        raise HTTPException(status_code=503, detail={"code": "ownership_storage_unavailable"}) from exc
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "ownership_storage_unavailable",
+                "message": "Your password was saved. Please sign in once storage is available.",
+            },
+        ) from exc
     except AuthFailure as exc:
-        raise HTTPException(status_code=500, detail={"code": exc.code}) from exc
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "code": exc.code,
+                "message": "Your password was saved, but starting the session failed. Please sign in.",
+            },
+        ) from exc
     if operator._continuity_token:
         _set_continuity_cookie(response, operator._continuity_token)
     _set_cookie(response, token, absolute_expires_at=operator.absolute_expires_at)

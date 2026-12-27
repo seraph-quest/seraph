@@ -9,6 +9,7 @@ import {
   MessageKind,
   RpgView,
   SettingsSection,
+  StreamVerificationState,
   SttBackendMode,
   ThemeMode,
   VpnConnectivityState,
@@ -157,10 +158,16 @@ function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
       return new Response(JSON.stringify([]), { status: 200 });
     }
     if (path.startsWith("/api/coach/journal/rhythm")) {
-      return new Response(JSON.stringify({ paused: false, morning_checkin_time: "09:00" }), { status: 200 });
+      return new Response(
+        JSON.stringify({ rules: { morning: { per: "day", times: null } }, rest_days: [], started: "2026-12-01", since: {} }),
+        { status: 200 },
+      );
     }
     if (path.startsWith("/api/coach/journal/checkins/morning/focus")) {
-      return new Response(JSON.stringify({ headline: "Finish Tauri NSPanel HUD" }), { status: 200 });
+      return new Response(
+        JSON.stringify({ record_id: "prin-hud", kind: "principle", title: "Finish Tauri NSPanel HUD" }),
+        { status: 200 },
+      );
     }
     if (path.startsWith("/api/user/profile")) {
       return new Response(
@@ -563,10 +570,16 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
       apiFetch: vi.fn(async (path: string) => {
         calledPaths.push(path);
         if (path.startsWith("/api/coach/journal/rhythm")) {
-          return new Response(JSON.stringify({ paused: false, morning_checkin_time: "08:30" }), { status: 200 });
+          return new Response(
+            JSON.stringify({ rules: { morning: { per: "day", times: null } }, rest_days: [], started: "2026-12-01", since: {} }),
+            { status: 200 },
+          );
         }
         if (path.startsWith("/api/coach/journal/checkins/morning/focus")) {
-          return new Response(JSON.stringify({ headline: "Mobile focus ready" }), { status: 200 });
+          return new Response(
+            JSON.stringify({ record_id: "prin-mob", kind: "principle", title: "Mobile focus ready" }),
+            { status: 200 },
+          );
         }
         if (path.startsWith("/api/coach/journal/records")) {
           return new Response(
@@ -1527,5 +1540,40 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     const packResult = await screen.findByTestId("search-result-pack:research-pack");
     fireEvent.click(within(packResult).getByRole("button"));
     expect(openSettings).toHaveBeenCalledWith(SettingsSection.Extensions, "pack:research-pack");
+  });
+
+  it("hides retracted plaintext when StreamVerificationState is ReceiptFailed and gates missing-toolName HUD approvals", async () => {
+    const { bridge, snapshot } = createMockBridge();
+    snapshot.messages = [
+      {
+        id: "msg-retracted",
+        kind: MessageKind.Agent,
+        content: "SECRET_UNVERIFIED_PLAINTEXT_MUST_NOT_RENDER",
+        timestamp: 1_700_000_010_000,
+        verificationState: StreamVerificationState.ReceiptFailed,
+      },
+    ];
+    const { unmount } = render(<SeraphPixelApp bridge={bridge} />);
+    expect(await screen.findByTestId("stream-verification-badge")).toHaveTextContent(
+      "Verification failed — retracted",
+    );
+    expect(screen.getByTestId("retracted-stream-message")).toBeInTheDocument();
+    expect(screen.queryByText(/SECRET_UNVERIFIED_PLAINTEXT_MUST_NOT_RENDER/)).not.toBeInTheDocument();
+    unmount();
+
+    // Missing toolName approval in HUD must fail closed to Review in Settings
+    snapshot.messages = [
+      {
+        id: "apr-missing-tool",
+        kind: MessageKind.Approval,
+        content: "Unknown action",
+        timestamp: 1_700_000_011_000,
+        approvalId: "apr-unk-1",
+        riskLevel: "high",
+      },
+    ];
+    render(<SeraphPixelApp bridge={bridge} mode="hud" />);
+    expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Review in Settings" })).toBeInTheDocument();
   });
 });

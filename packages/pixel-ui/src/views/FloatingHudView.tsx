@@ -153,11 +153,13 @@ function isProtectedActionKind(actionKind?: string | null): boolean {
     latestApproval
     && (
       mobilePaired
+      || !latestApproval.toolName
+      || !latestApproval.toolName.trim()
       || Boolean(latestApproval.actionApprovalCard)
       || Boolean(latestApproval.payloadDigest)
       || Boolean(latestApproval.expectedPayloadDigest)
       || latestApproval.requireExactPayloadDigest === true
-      || (latestApproval.toolName ? PROTECTED_HUD_TOOLS.has(latestApproval.toolName) : false)
+      || PROTECTED_HUD_TOOLS.has(latestApproval.toolName)
       || isProtectedActionKind(latestApproval.actionKind)
     ),
   );

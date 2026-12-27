@@ -425,7 +425,11 @@ export function SeraphPixelApp({
     void (async () => {
       try {
         const resp = await bridge.apiFetch("/api/runtime/status", { cache: "no-store" });
-        if (!resp.ok || cancelled) return;
+        if (cancelled) return;
+        if (!resp.ok) {
+          setCoachSeamActive(false);
+          return;
+        }
         const data = (await resp.json().catch(() => null)) as {
           capability_runtime?: {
             seams?: Array<{ domain?: string; state?: string }>;

@@ -154,3 +154,107 @@ async def test_bootstrap_refuses_short_password(bootstrap_env: Path):
         )
     assert resp.status_code == 422
     assert not local_auth_secret_file_path().exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header_name,header_value",
+    [
+        ("X-Forwarded-Proto", "https"),
+        ("X-Forwarded-Port", "443"),
+        ("Via", "1.1 proxy"),
+        ("True-Client-IP", "127.0.0.1"),
+        ("CF-Connecting-IP", "127.0.0.1"),
+        ("Tailscale-User-Login", "user@example.com"),
+        ("Tailscale-Funnel-Request", "?1"),
+        ("Sec-Fetch-Site", "cross-site"),
+    ],
+)
+async def test_bootstrap_refuses_extended_proxy_and_cross_site_headers(
+    bootstrap_env: Path, header_name: str, header_value: str
+):
+    app = _make_app()
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 51234))
+    headers = {**ORIGIN_HEADERS, header_name: header_value}
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8004") as client:
+        resp = await client.post(
+            "/api/auth/bootstrap-local-secret",
+            json={"password": VALID_PASSWORD},
+            headers=headers,
+        )
+    assert resp.status_code == 403
+    assert resp.json()["detail"]["code"] == "bootstrap_loopback_only"
+    assert not local_auth_secret_file_path().exists()
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_refuses_ipv4_mapped_and_missing_client_and_local_no_login(
+    bootstrap_env: Path, monkeypatch
+):
+    app = _make_app()
+    mapped = httpx.ASGITransport(app=app, client=("::ffff:127.0.0.1", 51234))
+    async with httpx.AsyncClient(transport=mapped, base_url="http://127.0.0.1:8004") as client:
+        resp = await client.post(
+            "/api/auth/bootstrap-local-secret",
+            json={"password": VALID_PASSWORD},
+            headers=ORIGIN_HEADERS,
+        )
+    assert resp.status_code == 403
+    assert resp.json()["detail"]["code"] == "bootstrap_loopback_only"
+
+    # Simulate local_no_login_active() -> 409
+    monkeypatch.setattr("src.api.auth.local_no_login_active", lambda: True)
+    monkeypatch.setattr("src.auth.middleware.local_no_login_active", lambda: True)
+    loopback = httpx.ASGITransport(app=app, client=("127.0.0.1", 51234))
+    async with httpx.AsyncClient(transport=loopback, base_url="http://127.0.0.1:8004") as client:
+        resp = await client.post(
+            "/api/auth/bootstrap-local-secret",
+            json={"password": VALID_PASSWORD},
+            headers=ORIGIN_HEADERS,
+        )
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "local_no_login_active"
+
+    # Missing client -> 403 (direct handler check)
+    from src.api.auth import BootstrapLocalSecretRequest, bootstrap_local_secret
+    from starlette.requests import Request
+    from starlette.responses import Response
+    monkeypatch.setattr("src.api.auth.local_no_login_active", lambda: False)
+    req = Request({"type": "http", "method": "POST", "path": "/api/auth/bootstrap-local-secret", "headers": [], "client": None})
+    with pytest.raises(Exception) as exc_info:
+        await bootstrap_local_secret(BootstrapLocalSecretRequest(password=VALID_PASSWORD), Response(), req)
+    assert getattr(exc_info.value, "status_code", None) == 403
+
+
+def test_load_local_auth_secret_hash_fails_closed_on_unsafe_files(bootstrap_env: Path, monkeypatch):
+    import os
+
+    target = local_auth_secret_file_path()
+    # Symlink -> RuntimeError
+    other = bootstrap_env / "other.hash"
+    other.write_text("pbkdf2_sha256$600000$aaaaaaaaaaaaaaaaaaaaaa==$bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb=\n", encoding="ascii")
+    os.chmod(other, 0o600)
+    target.symlink_to(other)
+    with pytest.raises(RuntimeError):
+        load_local_auth_secret_hash()
+    target.unlink()
+
+    # Corrupted contents -> RuntimeError
+    target.write_text("not-a-valid-hash\n", encoding="ascii")
+    os.chmod(target, 0o600)
+    with pytest.raises(RuntimeError):
+        load_local_auth_secret_hash()
+
+    # World-readable -> RuntimeError
+    target.write_text("pbkdf2_sha256$600000$aaaaaaaaaaaaaaaaaaaaaa==$bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb=\n", encoding="ascii")
+    os.chmod(target, 0o644)
+    with pytest.raises(RuntimeError):
+        load_local_auth_secret_hash()
+
+    # Non-overwrite protection: existing target prevents write_local_auth_secret_hash
+    from src.auth.service import AuthFailure, write_local_auth_secret_hash
+    os.chmod(target, 0o600)
+    monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
+    with pytest.raises(AuthFailure) as exc_info:
+        write_local_auth_secret_hash(VALID_PASSWORD)
+    assert exc_info.value.code == "auth_already_configured"

@@ -2364,8 +2364,7 @@ which creates new WorkBoard triage intent, is an HTTP-domain route.
 `InterfaceDomainBlockBanner` renders each blocked interface with the server's
 state, reason and fix until dismissed. A blocked WebSocket close is never
 retried on a timer (#1352; the block says `automatic_retry: false`), neither by
-live chat (`useWebSocket`) nor by the work-board event stream
-(`WorkBoardPanel`): the banner's Reconnect, and its Dismiss, ask for exactly
+live chat (`useWebSocket`) (the legacy `WorkBoardPanel` was removed in #1607): the banner's Reconnect, and its Dismiss, ask for exactly
 one new connection each (the work board reconnects from a fresh snapshot), so
 dismissing never leaves chat disconnected; a still blocked interface closes the
 new connection again and shows the banner again. Any other close keeps its
@@ -6401,7 +6400,7 @@ readback. [API recovery tests](../../backend/tests/test_general_task_native_disp
 cover paused full-Plan edits, original-child restart, held-callback cancellation,
 original returned-readback cleanup after a workspace settings change,
 full reserved history and corrupt-evidence recovery;
-UI tests (`GeneralTaskPanel.test.tsx`, retired in #1627)
+UI tests (`GeneralTaskPanel.test.tsx`, retired in #1627; legacy `GeneralTaskPanel.tsx` and `GeneralTaskPanel.partial.test.tsx` removed in #1607)
 cover exact control bindings and truthful cancellation states. These isolated
 Linux receipts make no external provider call or quality claim. The contract is
 OS-agnostic; native macOS execution remains unverified.
@@ -6602,7 +6601,7 @@ bindings require inspection and recovery.
 [authenticated partial-review tests](../../backend/tests/test_specialist_partial.py)
 exercise actual production owners and private physical outputs with only the
 final approved model/MCP transports scripted. The
-[partial UI tests](../../frontend/src/components/cockpit/GeneralTaskPanel.partial.test.tsx)
+partial UI tests (`GeneralTaskPanel.partial.test.tsx`, removed with the legacy `WorkBoardPanel` in #1607)
 cover inspection, exact replay, owner changes and truthful historical/current
 debt display. These isolated Linux receipts make no external provider call,
 quality or general callback-recovery claim. Native macOS execution remains

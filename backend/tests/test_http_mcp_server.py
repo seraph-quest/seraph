@@ -1,8 +1,10 @@
 """Tests for the HTTP Request MCP server."""
 
+import importlib.util
 import sys
-import os
 import types
+from pathlib import Path
+from types import ModuleType
 from unittest.mock import patch, MagicMock
 
 import pytest
@@ -24,14 +26,32 @@ class _FakeMCP:
     def run(self, *a, **kw):
         pass
 
-_fastmcp_stub = types.ModuleType("fastmcp")
-_fastmcp_stub.FastMCP = _FakeMCP
-sys.modules["fastmcp"] = _fastmcp_stub
 
-# Add MCP server to path so we can import it
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../../mcp-servers/http-request"))
+_HTTP_MCP_DIR = Path(__file__).resolve().parents[2] / "mcp-servers" / "http-request"
 
-from server import _is_internal_url, http_request
+
+def _load_http_mcp_server() -> ModuleType:
+    fastmcp_stub = types.ModuleType("fastmcp")
+    fastmcp_stub.FastMCP = _FakeMCP  # type: ignore[attr-defined]
+    spec = importlib.util.spec_from_file_location("_http_request_mcp_server", _HTTP_MCP_DIR / "server.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    prior_fastmcp = sys.modules.get("fastmcp")
+    sys.modules["fastmcp"] = fastmcp_stub
+    sys.modules["_http_request_mcp_server"] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        if prior_fastmcp is None:
+            sys.modules.pop("fastmcp", None)
+        else:
+            sys.modules["fastmcp"] = prior_fastmcp
+    return module
+
+
+_http_server = _load_http_mcp_server()
+_is_internal_url = _http_server._is_internal_url
+http_request = _http_server.http_request
 
 
 class TestIsInternalUrl:
@@ -68,7 +88,7 @@ class TestIsInternalUrl:
     def test_blocks_ipv6_loopback(self):
         assert _is_internal_url("http://[::1]:8080/") is True
 
-    @patch("server.socket.getaddrinfo", return_value=[(None, None, None, None, ("10.0.0.9", 0))])
+    @patch.object(_http_server.socket, "getaddrinfo", return_value=[(None, None, None, None, ("10.0.0.9", 0))])
     def test_blocks_private_dns_resolution_preflight(self, _mock_getaddrinfo):
         assert _is_internal_url("https://public-looking.example", resolve_dns=True) is True
         assert _is_internal_url("https://public-looking.example") is False
@@ -85,7 +105,7 @@ class TestHttpRequest:
         assert "error" in result
         assert "internal" in result["error"].lower()
 
-    @patch("server.httpx.Client")
+    @patch.object(_http_server.httpx, "Client")
     def test_successful_get(self, mock_client_cls):
         mock_response = MagicMock()
         mock_response.status_code = 200
@@ -104,7 +124,7 @@ class TestHttpRequest:
         assert result["body"] == '{"ok": true}'
         assert "headers" in result
 
-    @patch("server.httpx.Client")
+    @patch.object(_http_server.httpx, "Client")
     def test_blocks_redirect_to_internal_url(self, mock_client_cls):
         mock_response = MagicMock()
         mock_response.status_code = 302
@@ -123,7 +143,7 @@ class TestHttpRequest:
         assert "redirect" in result["error"].lower()
         assert mock_client.request.call_count == 1
 
-    @patch("server.httpx.Client")
+    @patch.object(_http_server.httpx, "Client")
     def test_timeout_handling(self, mock_client_cls):
         import httpx
 

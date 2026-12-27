@@ -10,6 +10,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi import Response
+from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 from pydantic import BaseModel, Field
 
@@ -43,71 +44,18 @@ from src.approval.repository import approval_repository
 from src.approval.surfaces import approval_surface_metadata
 from src.audit.repository import audit_repository
 from src.auth.cancellation import RuntimeRevokedError
-from src.browser.benchmark import build_computer_use_benchmark_report
-from src.cockpit.benchmark import build_m7_operator_cockpit_benchmark_report
 from src.cockpit.efficiency_benchmark import (
-    build_cockpit_efficiency_benchmark_report,
     cockpit_efficiency_policy_payload,
     cockpit_efficiency_scorecard,
     cockpit_efficiency_scripted_tasks,
 )
-from src.cockpit.production_operator_control import build_production_operator_control_report
-from src.cockpit.dense_operator_recovery import build_dense_operator_recovery_report
-from src.cockpit.operator_mission_control import build_operator_mission_control_report
-from src.cockpit.operator_control_certification import build_operator_control_certification_report
-from src.cockpit.operator_control_production_certification import (
-    build_operator_control_production_certification_report,
-)
-from src.cockpit.post_dp_operator_debugging_recovery import (
-    build_post_dp_operator_debugging_recovery_report,
-)
 from src.db.engine import OPERATOR_REQUIRED_TABLES, check_required_tables
-from src.execution.benchmark import build_m2_execution_benchmark_report
-from src.evolution.benchmark import build_governed_improvement_benchmark_report
-from src.extensions.benchmark import (
-    build_governed_capability_pack_hardening_report,
-    build_m9_governed_ecosystem_benchmark_report,
-)
-from src.extensions.browser_provider_usability import build_browser_provider_usability_report
-from src.extensions.live_marketplace_attestation import build_live_marketplace_attestation_report
-from src.extensions.marketplace_lifecycle import build_marketplace_lifecycle_report
-from src.extensions.marketplace_security_corpus import build_marketplace_security_corpus_report
-from src.extensions.marketplace_production_security import build_marketplace_production_security_report
-from src.extensions.post_dp_marketplace_lifecycle_gap_closure import build_post_dp_marketplace_lifecycle_report
-from src.extensions.production_secure_marketplace import build_production_secure_marketplace_report
-from src.extensions.production_marketplace_security import build_production_marketplace_security_report
-from src.extensions.safe_browser_computer_use import build_safe_browser_computer_use_report
-from src.extensions.browser_computer_use_parity_depth import build_browser_computer_use_parity_depth_report
-from src.extensions.full_browser_parity import build_full_browser_parity_report
-from src.extensions.browser_computer_use_production import build_browser_computer_use_production_report
-from src.extensions.post_dp_browser_computer_use_reliability import (
-    build_post_dp_browser_computer_use_reliability_report,
-)
-from src.extensions.field_reach_operations import build_broad_reach_field_ops_report
-from src.extensions.always_available_reach_media import build_always_available_reach_media_report
-from src.extensions.live_reach_media import build_live_reach_media_report
-from src.extensions.production_reach_hardening import build_production_reach_browser_voice_report
-from src.extensions.production_reach_voice_mobile import build_production_reach_voice_mobile_report
-from src.extensions.reach_voice_production_ops import build_reach_voice_production_ops_report
-from src.extensions.post_dp_reach_channel_gap_closure import build_post_dp_reach_channel_report
-from src.extensions.post_dx_reach_voice_media_parity import build_post_dx_reach_voice_media_report
-from src.extensions.reach_channel_canary import build_one_reach_channel_canary_report
-from src.guardian.benchmark import build_m8_guardian_brain_benchmark_report
 from src.guardian.brain import (
     GuardianBrainContext,
     build_guardian_brain_decision,
     build_m8_guardian_brain_receipts,
 )
 from src.guardian.feedback import guardian_feedback_repository
-from src.guardian.learning_arbitration_benchmark import build_guardian_learning_arbitration_report
-from src.guardian.generalized_guardian_outcomes import build_generalized_guardian_outcomes_report
-from src.guardian.live_guardian_memory_field_program import build_live_guardian_memory_field_program_report
-from src.guardian.post_dp_guardian_memory_gap_closure import build_post_dp_guardian_memory_report
-from src.guardian.independent_learning_memory_parity import build_independent_learning_memory_parity_report
-from src.guardian.longitudinal_guardian_outcomes import build_longitudinal_guardian_outcomes_report
-from src.guardian.live_human_outcome_learning import build_live_human_outcome_learning_report
-from src.guardian.live_learning_quality import build_live_guardian_learning_quality_report
-from src.guardian.multimodal_voice import build_guardian_safe_multimodal_voice_report
 from src.guardian.state import build_guardian_state
 from src.memory.benchmark import build_guardian_memory_benchmark_report
 from src.memory.control import (
@@ -120,38 +68,19 @@ from src.api.memory import (
     _require_memory_owner,
     authenticated_memory_context,
 )
-from src.memory.provider_quality_gate import build_memory_provider_quality_gate_report
 from src.memory.superiority import build_m6_memory_superiority_payload
-from src.memory.superiority_benchmark import build_m6_memory_superiority_benchmark_report
-from src.replay.benchmark import build_live_replay_benchmark_report
-from src.security.benchmark import build_trust_boundary_benchmark_report
-from src.security.certified_secure_host import build_certified_secure_host_report
-from src.security.container_grade_host import build_container_grade_secure_host_report
-from src.security.independent_review import build_independent_secure_host_review_report
-from src.security.production_grade_secure_host import build_production_grade_secure_host_report
-from src.security.post_dp_secure_host_gap_closure import build_post_dp_secure_host_report
-from src.security.post_dx_formal_secure_runtime_isolation import (
-    build_post_dx_formal_secure_runtime_report,
+from src.operator.retired_benchmark_harness import (
+    DEFAULT_RETIRED_MESSAGE,
+    RetiredBenchmarkReason,
 )
-from src.security.production_hardening import build_production_secure_host_hardening_report
-from src.security.production_isolation import build_production_isolation_security_report
-from src.security.secure_host_benchmark import build_secure_capability_host_benchmark_report
 from src.observer.insight_queue import insight_queue
 from src.observer.native_notification_queue import native_notification_queue
 from src.scheduler.scheduled_jobs import scheduled_job_repository
 from src.tools.process_tools import process_runtime_manager
-from src.workflows.benchmark import build_m5_operating_layer_benchmark_report, build_workflow_endurance_benchmark_report
-from src.workflows.durable_state import build_durable_workflow_state_report, build_durable_workflow_v2_report
-from src.workflows.endurance_canary import build_live_workflow_endurance_canary_report
-from src.workflows.live_orchestration import build_live_external_orchestration_report
 from src.workflows.operating_layer import build_m5_operating_layer_payload
-from src.workflows.production_sla_orchestration import build_production_sla_orchestration_report
-from src.workflows.continuous_orchestration_slo import build_continuous_orchestration_slo_report
-from src.workflows.production_workflow_guarantees import build_production_workflow_guarantees_report
 from src.workflows.production_orchestration_hard_guarantees import (
     build_production_orchestration_hard_guarantees_report,
 )
-from src.workflows.post_dp_durable_orchestration import build_post_dp_durable_orchestration_report
 from src.workflows.post_dx_live_durable_orchestration import (
     build_post_dx_live_durable_orchestration_report,
 )
@@ -3889,44 +3818,98 @@ async def get_operator_memory_benchmark():
     return await build_guardian_memory_benchmark_report()
 
 
-@router.get("/operator/workflow-endurance-benchmark")
-async def get_operator_workflow_endurance_benchmark():
-    return await build_workflow_endurance_benchmark_report()
+# #1521: Retired benchmark/canary/certification/superiority endpoints fail closed
+# with HTTP 410 instead of delegating to deleted harness wrappers.
+RETIRED_EVAL_ROUTES: tuple[tuple[str, str], ...] = (
+    ("GET", "/operator/workflow-endurance-benchmark"),
+    ("GET", "/operator/live-workflow-endurance-canary"),
+    ("GET", "/operator/durable-workflow-engine"),
+    ("GET", "/operator/durable-workflow-engine-v2"),
+    ("GET", "/operator/live-external-orchestration"),
+    ("GET", "/operator/production-sla-orchestration"),
+    ("GET", "/operator/continuous-orchestration-slo"),
+    ("GET", "/operator/production-workflow-guarantees"),
+    ("GET", "/operator/post-dp-durable-orchestration"),
+    ("GET", "/operator/m5-operating-layer-benchmark"),
+    ("GET", "/operator/guardian-safe-multimodal-voice"),
+    ("GET", "/operator/guardian-learning-arbitration"),
+    ("GET", "/operator/live-guardian-learning-quality"),
+    ("GET", "/operator/live-human-outcome-learning-proof"),
+    ("GET", "/operator/independent-learning-memory-parity"),
+    ("GET", "/operator/longitudinal-guardian-outcomes"),
+    ("GET", "/operator/generalized-guardian-outcomes"),
+    ("GET", "/operator/live-guardian-memory-field-program"),
+    ("GET", "/operator/post-dp-guardian-learning-memory-gap-closure"),
+    ("GET", "/operator/m6-memory-superiority-benchmark"),
+    ("GET", "/operator/memory-provider-quality-gate"),
+    ("GET", "/operator/live-long-horizon-replay-benchmark"),
+    ("GET", "/operator/one-reach-channel-canary"),
+    ("GET", "/operator/trust-boundary-benchmark"),
+    ("GET", "/operator/secure-capability-host-benchmark"),
+    ("GET", "/operator/secure-capability-host-hardening"),
+    ("GET", "/operator/production-isolation-hardening"),
+    ("GET", "/operator/independent-secure-host-review"),
+    ("GET", "/operator/container-grade-secure-host"),
+    ("GET", "/operator/certified-secure-host"),
+    ("GET", "/operator/production-grade-secure-capability-host"),
+    ("GET", "/operator/post-dp-secure-capability-host"),
+    ("GET", "/operator/post-dx-formal-secure-runtime-isolation"),
+    ("GET", "/operator/production-reach-browser-voice"),
+    ("GET", "/operator/live-reach-media-proof"),
+    ("GET", "/operator/production-reach-voice-mobile"),
+    ("GET", "/operator/broad-reach-field-ops"),
+    ("GET", "/operator/always-available-reach-media"),
+    ("GET", "/operator/reach-voice-production-ops"),
+    ("GET", "/operator/post-dp-reach-channel-gap-closure"),
+    ("GET", "/operator/post-dx-reach-voice-media-parity-proof"),
+    ("GET", "/operator/computer-use-benchmark"),
+    ("GET", "/operator/m2-execution-benchmark"),
+    ("GET", "/operator/m7-cockpit-legibility-benchmark"),
+    ("GET", "/operator/cockpit-efficiency-benchmark"),
+    ("GET", "/operator/m8-guardian-intervention-benchmark"),
+    ("GET", "/operator/m9-governed-ecosystem-benchmark"),
+    ("GET", "/operator/governed-capability-pack-hardening"),
+    ("GET", "/operator/marketplace-lifecycle-maturity"),
+    ("GET", "/operator/live-marketplace-attestation-proof"),
+    ("GET", "/operator/production-marketplace-security"),
+    ("GET", "/operator/marketplace-security-corpus"),
+    ("GET", "/operator/production-secure-marketplace"),
+    ("GET", "/operator/marketplace-production-security"),
+    ("GET", "/operator/post-dp-marketplace-lifecycle-gap-closure"),
+    ("GET", "/operator/browser-provider-usability-proof"),
+    ("GET", "/operator/safe-autonomous-browser-computer-use"),
+    ("GET", "/operator/browser-computer-use-parity-depth"),
+    ("GET", "/operator/full-browser-parity"),
+    ("GET", "/operator/browser-computer-use-production"),
+    ("GET", "/operator/post-dp-browser-computer-use-reliability"),
+    ("GET", "/operator/production-operator-control-parity"),
+    ("GET", "/operator/dense-operator-recovery-control"),
+    ("GET", "/operator/operator-control-population-study"),
+    ("GET", "/operator/operator-control-certification"),
+    ("GET", "/operator/operator-control-production-certification"),
+    ("GET", "/operator/post-dp-operator-debugging-recovery-control"),
+    ("GET", "/operator/governed-improvement-benchmark"),
+)
 
 
-@router.get("/operator/live-workflow-endurance-canary")
-async def get_operator_live_workflow_endurance_canary():
-    return await build_live_workflow_endurance_canary_report()
+async def _retired_eval_route_handler() -> JSONResponse:
+    return JSONResponse(
+        status_code=410,
+        content={
+            "code": RetiredBenchmarkReason.EVAL_HARNESS_RETIRED.value,
+            "detail": DEFAULT_RETIRED_MESSAGE,
+            "retired": True,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
-@router.get("/operator/durable-workflow-engine")
-async def get_operator_durable_workflow_engine():
-    return await build_durable_workflow_state_report()
-
-
-@router.get("/operator/durable-workflow-engine-v2")
-async def get_operator_durable_workflow_engine_v2():
-    return await build_durable_workflow_v2_report()
-
-
-@router.get("/operator/live-external-orchestration")
-async def get_operator_live_external_orchestration():
-    return await build_live_external_orchestration_report()
-
-
-@router.get("/operator/production-sla-orchestration")
-async def get_operator_production_sla_orchestration():
-    return await build_production_sla_orchestration_report()
-
-
-@router.get("/operator/continuous-orchestration-slo")
-async def get_operator_continuous_orchestration_slo():
-    return await build_continuous_orchestration_slo_report()
-
-
-@router.get("/operator/production-workflow-guarantees")
-async def get_operator_production_workflow_guarantees():
-    return await build_production_workflow_guarantees_report()
+for _retired_method, _retired_path in RETIRED_EVAL_ROUTES:
+    router.add_api_route(
+        _retired_path,
+        _retired_eval_route_handler,
+        methods=[_retired_method],
+    )
 
 
 @router.get("/operator/production-orchestration-hard-guarantees")
@@ -3934,59 +3917,9 @@ async def get_operator_production_orchestration_hard_guarantees():
     return await build_production_orchestration_hard_guarantees_report()
 
 
-@router.get("/operator/post-dp-durable-orchestration")
-async def get_operator_post_dp_durable_orchestration():
-    return await build_post_dp_durable_orchestration_report()
-
-
 @router.get("/operator/post-dx-live-durable-orchestration")
 async def get_operator_post_dx_live_durable_orchestration():
     return await build_post_dx_live_durable_orchestration_report()
-
-
-@router.get("/operator/m5-operating-layer-benchmark")
-async def get_operator_m5_operating_layer_benchmark():
-    return await build_m5_operating_layer_benchmark_report()
-
-
-@router.get("/operator/guardian-safe-multimodal-voice")
-async def get_operator_guardian_safe_multimodal_voice():
-    return await build_guardian_safe_multimodal_voice_report()
-
-
-@router.get("/operator/guardian-learning-arbitration")
-async def get_operator_guardian_learning_arbitration():
-    return await build_guardian_learning_arbitration_report()
-
-
-@router.get("/operator/live-guardian-learning-quality")
-async def get_operator_live_guardian_learning_quality():
-    return await build_live_guardian_learning_quality_report()
-
-
-@router.get("/operator/live-human-outcome-learning-proof")
-async def get_operator_live_human_outcome_learning_proof():
-    return await build_live_human_outcome_learning_report()
-
-
-@router.get("/operator/independent-learning-memory-parity")
-async def get_operator_independent_learning_memory_parity():
-    return await build_independent_learning_memory_parity_report()
-
-
-@router.get("/operator/longitudinal-guardian-outcomes")
-async def get_operator_longitudinal_guardian_outcomes():
-    return await build_longitudinal_guardian_outcomes_report()
-
-
-@router.get("/operator/generalized-guardian-outcomes")
-async def get_operator_generalized_guardian_outcomes():
-    return await build_generalized_guardian_outcomes_report()
-
-
-@router.get("/operator/live-guardian-memory-field-program")
-async def get_operator_live_guardian_memory_field_program():
-    return await build_live_guardian_memory_field_program_report()
 
 
 @router.get("/operator/memory-live-controls")
@@ -4066,31 +3999,6 @@ async def post_operator_guardian_memory_live_control_action(
     return await post_operator_memory_live_control_action(http_request, request)
 
 
-@router.get("/operator/post-dp-guardian-learning-memory-gap-closure")
-async def get_operator_post_dp_guardian_learning_memory_gap_closure():
-    return await build_post_dp_guardian_memory_report()
-
-
-@router.get("/operator/m6-memory-superiority-benchmark")
-async def get_operator_m6_memory_superiority_benchmark():
-    return await build_m6_memory_superiority_benchmark_report()
-
-
-@router.get("/operator/memory-provider-quality-gate")
-async def get_operator_memory_provider_quality_gate():
-    return await build_memory_provider_quality_gate_report()
-
-
-@router.get("/operator/live-long-horizon-replay-benchmark")
-async def get_operator_live_long_horizon_replay_benchmark():
-    return await build_live_replay_benchmark_report()
-
-
-@router.get("/operator/one-reach-channel-canary")
-async def get_operator_one_reach_channel_canary():
-    return await build_one_reach_channel_canary_report()
-
-
 @router.get("/operator/m6-memory-superiority")
 async def get_operator_m6_memory_superiority(
     request: Request,
@@ -4129,231 +4037,6 @@ async def post_operator_memory_control(
         raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/operator/trust-boundary-benchmark")
-async def get_operator_trust_boundary_benchmark():
-    return await build_trust_boundary_benchmark_report()
-
-
-@router.get("/operator/secure-capability-host-benchmark")
-async def get_operator_secure_capability_host_benchmark():
-    return await build_secure_capability_host_benchmark_report()
-
-
-@router.get("/operator/secure-capability-host-hardening")
-async def get_operator_secure_capability_host_hardening():
-    return await build_production_secure_host_hardening_report()
-
-
-@router.get("/operator/production-isolation-hardening")
-async def get_operator_production_isolation_hardening():
-    return await build_production_isolation_security_report()
-
-
-@router.get("/operator/independent-secure-host-review")
-async def get_operator_independent_secure_host_review():
-    return await build_independent_secure_host_review_report()
-
-
-@router.get("/operator/container-grade-secure-host")
-async def get_operator_container_grade_secure_host():
-    return await build_container_grade_secure_host_report()
-
-
-@router.get("/operator/certified-secure-host")
-async def get_operator_certified_secure_host():
-    return await build_certified_secure_host_report()
-
-
-@router.get("/operator/production-grade-secure-capability-host")
-async def get_operator_production_grade_secure_capability_host():
-    return await build_production_grade_secure_host_report()
-
-
-@router.get("/operator/post-dp-secure-capability-host")
-async def get_operator_post_dp_secure_capability_host():
-    return await build_post_dp_secure_host_report()
-
-
-@router.get("/operator/post-dx-formal-secure-runtime-isolation")
-async def get_operator_post_dx_formal_secure_runtime_isolation():
-    return await build_post_dx_formal_secure_runtime_report()
-
-
-@router.get("/operator/production-reach-browser-voice")
-async def get_operator_production_reach_browser_voice():
-    return await build_production_reach_browser_voice_report()
-
-
-@router.get("/operator/live-reach-media-proof")
-async def get_operator_live_reach_media_proof():
-    return await build_live_reach_media_report()
-
-
-@router.get("/operator/production-reach-voice-mobile")
-async def get_operator_production_reach_voice_mobile():
-    return await build_production_reach_voice_mobile_report()
-
-
-@router.get("/operator/broad-reach-field-ops")
-async def get_operator_broad_reach_field_ops():
-    return await build_broad_reach_field_ops_report()
-
-
-@router.get("/operator/always-available-reach-media")
-async def get_operator_always_available_reach_media():
-    return await build_always_available_reach_media_report()
-
-
-@router.get("/operator/reach-voice-production-ops")
-async def get_operator_reach_voice_production_ops():
-    return await build_reach_voice_production_ops_report()
-
-
-@router.get("/operator/post-dp-reach-channel-gap-closure")
-async def get_operator_post_dp_reach_channel_gap_closure():
-    return await build_post_dp_reach_channel_report()
-
-
-@router.get("/operator/post-dx-reach-voice-media-parity-proof")
-async def get_operator_post_dx_reach_voice_media_parity_proof():
-    return await build_post_dx_reach_voice_media_report()
-
-
-@router.get("/operator/computer-use-benchmark")
-async def get_operator_computer_use_benchmark():
-    return await build_computer_use_benchmark_report()
-
-
-@router.get("/operator/m2-execution-benchmark")
-async def get_operator_m2_execution_benchmark():
-    return await build_m2_execution_benchmark_report()
-
-
-@router.get("/operator/m7-cockpit-legibility-benchmark")
-async def get_operator_m7_cockpit_legibility_benchmark():
-    return await build_m7_operator_cockpit_benchmark_report()
-
-
-@router.get("/operator/cockpit-efficiency-benchmark")
-async def get_operator_cockpit_efficiency_benchmark():
-    return await build_cockpit_efficiency_benchmark_report()
-
-
-@router.get("/operator/m8-guardian-intervention-benchmark")
-async def get_operator_m8_guardian_intervention_benchmark():
-    return await build_m8_guardian_brain_benchmark_report()
-
-
-@router.get("/operator/m9-governed-ecosystem-benchmark")
-async def get_operator_m9_governed_ecosystem_benchmark():
-    return await build_m9_governed_ecosystem_benchmark_report()
-
-
-@router.get("/operator/governed-capability-pack-hardening")
-async def get_operator_governed_capability_pack_hardening():
-    return await build_governed_capability_pack_hardening_report()
-
-
-@router.get("/operator/marketplace-lifecycle-maturity")
-async def get_operator_marketplace_lifecycle_maturity():
-    return await build_marketplace_lifecycle_report()
-
-
-@router.get("/operator/live-marketplace-attestation-proof")
-async def get_operator_live_marketplace_attestation_proof():
-    return await build_live_marketplace_attestation_report()
-
-
-@router.get("/operator/production-marketplace-security")
-async def get_operator_production_marketplace_security():
-    return await build_production_marketplace_security_report()
-
-
-@router.get("/operator/marketplace-security-corpus")
-async def get_operator_marketplace_security_corpus():
-    return await build_marketplace_security_corpus_report()
-
-
-@router.get("/operator/production-secure-marketplace")
-async def get_operator_production_secure_marketplace():
-    return await build_production_secure_marketplace_report()
-
-
-@router.get("/operator/marketplace-production-security")
-async def get_operator_marketplace_production_security():
-    return await build_marketplace_production_security_report()
-
-
-@router.get("/operator/post-dp-marketplace-lifecycle-gap-closure")
-async def get_operator_post_dp_marketplace_lifecycle_gap_closure():
-    return await build_post_dp_marketplace_lifecycle_report()
-
-
-@router.get("/operator/browser-provider-usability-proof")
-async def get_operator_browser_provider_usability_proof():
-    return await build_browser_provider_usability_report()
-
-
-@router.get("/operator/safe-autonomous-browser-computer-use")
-async def get_operator_safe_autonomous_browser_computer_use():
-    return await build_safe_browser_computer_use_report()
-
-
-@router.get("/operator/browser-computer-use-parity-depth")
-async def get_operator_browser_computer_use_parity_depth():
-    return await build_browser_computer_use_parity_depth_report()
-
-
-@router.get("/operator/full-browser-parity")
-async def get_operator_full_browser_parity():
-    return await build_full_browser_parity_report()
-
-
-@router.get("/operator/browser-computer-use-production")
-async def get_operator_browser_computer_use_production():
-    return await build_browser_computer_use_production_report()
-
-
-@router.get("/operator/post-dp-browser-computer-use-reliability")
-async def get_operator_post_dp_browser_computer_use_reliability():
-    return await build_post_dp_browser_computer_use_reliability_report()
-
-
-@router.get("/operator/production-operator-control-parity")
-async def get_operator_production_operator_control_parity():
-    return await build_production_operator_control_report()
-
-
-@router.get("/operator/dense-operator-recovery-control")
-async def get_operator_dense_operator_recovery_control():
-    return await build_dense_operator_recovery_report()
-
-
-@router.get("/operator/operator-control-population-study")
-async def get_operator_control_population_study():
-    return await build_operator_mission_control_report()
-
-
-@router.get("/operator/operator-control-certification")
-async def get_operator_control_certification():
-    return await build_operator_control_certification_report()
-
-
-@router.get("/operator/operator-control-production-certification")
-async def get_operator_control_production_certification():
-    return await build_operator_control_production_certification_report()
-
-
-@router.get("/operator/post-dp-operator-debugging-recovery-control")
-async def get_operator_post_dp_operator_debugging_recovery_control():
-    return await build_post_dp_operator_debugging_recovery_report()
-
-
-@router.get("/operator/governed-improvement-benchmark")
-async def get_operator_governed_improvement_benchmark():
-    return await build_governed_improvement_benchmark_report()
 
 
 @router.get("/operator/guardian-state")

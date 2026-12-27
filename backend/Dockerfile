@@ -13,14 +13,33 @@ COPY --from=cordis connectors ./connectors
 RUN test "$(node --version)" = "v24.13.1" && test "$(npm --version)" = "11.8.0" \
     && npm ci --ignore-scripts --no-audit --no-fund && npm run build
 
-# Use a Python image with uv pre-installed
+# Build stage: compile any Python sdists without shipping gcc/g++ in the runtime image.
+# uv is pinned to the verified local toolchain version (0.10.9; replace with an
+# OCI digest pin once resolved against ghcr.io).
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS python-build
+COPY --from=ghcr.io/astral-sh/uv:0.10.9 /uv /uvx /bin/
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc g++ \
+    && rm -rf /var/lib/apt/lists/*
+
+ADD . /app
+WORKDIR /app
+# The environment belongs to the runtime user (dev's `uv sync --inexact` updates it),
+# changed in the same layer so the image does not carry it twice.
+RUN uv sync --frozen && chown -R 10001:10001 /app/.venv
+
+# Use a Python image with uv pre-installed (no compilers in the final runtime stage).
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.10.9 /uv /uvx /bin/
 
 RUN apt update
 # bubblewrap is the agent command sandbox (#1135, ADR-038). The backend probes it
 # before the first command and blocks commands with a typed reason when it cannot run.
-RUN apt install gcc g++ git curl bubblewrap -y
+# iproute2 provides `ip` for agent network isolation (#1130 slice 2).
+# Debian bookworm ships `passt` only in bookworm-backports (not main), so do not
+# install it unconditionally here; hosts without pasta degrade with pasta_missing.
+RUN apt install -y --no-install-recommends git curl bubblewrap iproute2
 
 # Playwright/Chromium system dependencies
 RUN apt install -y --no-install-recommends \
@@ -43,11 +62,9 @@ ADD . /app
 RUN mkdir -p /app/data /app/logs /app/workspace-lifecycle \
     && chown 10001:10001 /app/data /app/logs /app/workspace-lifecycle
 
-# Sync the project into a new environment, using the frozen lockfile
+# Copy the pre-synced environment from the build stage (owned by 10001:10001).
 WORKDIR /app
-# The environment belongs to the runtime user (dev's `uv sync --inexact` updates it),
-# changed in the same layer so the image does not carry it twice.
-RUN uv sync --frozen && chown -R 10001:10001 /app/.venv
+COPY --from=python-build --chown=10001:10001 /app/.venv /app/.venv
 
 # Install Playwright Chromium browser where the non-root runtime user can read it.
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright

@@ -22,7 +22,6 @@ Importing this module starts nothing.
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -502,7 +501,8 @@ class NativeCompositionHost:
         self.service_dispatch: Any = service_dispatch
         self._native_services: bool = native_services
         self._native_inflight: set[str] = set()
-        self._native_callback_counts: OrderedDict[str, int] = OrderedDict()
+        self._native_callback_counts: dict[str, tuple[int, int]] = {}
+        self._boot_gen: int = 0
         self._out_seq: int = 0
         self._unresolved: int = 0
         self.node_path: Path | None = None
@@ -686,6 +686,7 @@ class NativeCompositionHost:
             from .dispatch import NativeServiceDispatcher
 
             self.service_dispatch = NativeServiceDispatcher()
+        self._boot_gen += 1
         self._native_inflight.clear()
         self._native_callback_counts.clear()
         self._out_seq = 0
@@ -742,6 +743,7 @@ class NativeCompositionHost:
     async def _stop_locked(self) -> None:
         self.state = NativeHostState.QUIESCING.value
         self.boot_nonce = None
+        self._boot_gen += 1
         self._native_inflight.clear()
         self._native_callback_counts.clear()
         self._out_seq = 0
@@ -783,16 +785,21 @@ class NativeCompositionHost:
             or not original_scope.binding.allows(method)
         ):
             raise HostBlocked("native_original_scope_missing_or_method_changed")
+        witness = original_scope.witness
+        if not isinstance(witness, Mapping):
+            raise HostBlocked("native_original_scope_missing_or_method_changed")
+        key = witness.get("invocation_ref")
+        if not isinstance(key, str) or not key:
+            raise HostBlocked("native_original_scope_missing_or_method_changed")
         if (
             original_scope.host_boot_nonce != self.boot_nonce
-            or original_scope.witness["host_boot_nonce"] != self.boot_nonce
-            or original_scope.witness["package_digest"] != self.reviewed.package_digest
-            or original_scope.witness["host_composition_digest"] != self.reviewed.composition_digest
+            or witness.get("host_boot_nonce") != self.boot_nonce
+            or witness.get("package_digest") != self.reviewed.package_digest
+            or witness.get("host_composition_digest") != self.reviewed.composition_digest
         ):
             raise HostBlocked("native_original_host_changed")
         if self._unresolved >= MAX_PENDING:
             raise HostBlocked("rpc_capacity_exhausted")
-        key = original_scope.witness["invocation_ref"]
         if key in self._native_inflight:
             raise HostBlocked("native_original_scope_already_pending")
         now = int(get_clock().time() * 1000)
@@ -802,22 +809,35 @@ class NativeCompositionHost:
             deadline = rpc_deadline(method, now=now, original_deadline=original_scope.deadline_at)
         except ProtocolError as error:
             raise HostBlocked(str(error)) from error
+        if method in BLOCKED_METHODS:
+            # Do not consume or evict callback budget for unexecuted blocked short-circuits.
+            return validate_result(method, blocked(BLOCKED_METHODS[method]))
+        expired = [
+            tracked_key
+            for tracked_key, (_count, tracked_deadline) in self._native_callback_counts.items()
+            if tracked_deadline <= now and tracked_key not in self._native_inflight
+        ]
+        for tracked_key in expired:
+            del self._native_callback_counts[tracked_key]
         budget = _callback_budget(original_scope)
-        prior_callbacks = self._native_callback_counts.get(key, 0)
+        prior_callbacks, _prior_deadline = self._native_callback_counts.get(
+            key, (0, original_scope.deadline_at)
+        )
         if prior_callbacks >= budget:
             raise HostBlocked("native_callback_budget_exceeded")
+        if (
+            key not in self._native_callback_counts
+            and len(self._native_callback_counts) >= _MAX_CALLBACK_TRACKED_INVOCATIONS
+        ):
+            raise HostBlocked("rpc_capacity_exhausted")
 
         original_boot = self.boot_nonce
+        boot_gen = self._boot_gen
         composition_epoch = original_scope.binding.epoch_for(method)
         self._native_inflight.add(key)
-        self._native_callback_counts[key] = prior_callbacks + 1
-        self._native_callback_counts.move_to_end(key)
-        while len(self._native_callback_counts) > _MAX_CALLBACK_TRACKED_INVOCATIONS:
-            self._native_callback_counts.popitem(last=False)
+        self._native_callback_counts[key] = (prior_callbacks + 1, original_scope.deadline_at)
         self._unresolved += 1
         try:
-            if method in BLOCKED_METHODS:
-                return validate_result(method, blocked(BLOCKED_METHODS[method]))
             self._out_seq += 1
             seq = self._out_seq
             request_id = f"native-{seq}"
@@ -855,8 +875,9 @@ class NativeCompositionHost:
                 raise HostBlocked("deadline_expired")
             return validate_result(method, result)
         finally:
-            self._unresolved -= 1
-            self._native_inflight.discard(key)
+            if self._boot_gen == boot_gen:
+                self._unresolved -= 1
+                self._native_inflight.discard(key)
 
     async def activate_facade(self, request: dict[str, Any]) -> dict[str, Any]:
         """Acknowledge facade activation for a composed domain on this native boot."""

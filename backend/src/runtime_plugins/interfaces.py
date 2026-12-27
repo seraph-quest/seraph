@@ -191,8 +191,9 @@ def interface_recovery(reason: str) -> tuple[str, str]:
                 "Node.js runtime/cordis: restart Seraph on the native host, or roll the domain back to the "
                 "Python owner with POST /api/runtime/composition/domains/<domain>/owner {\"target\": \"legacy\"} "
                 "(websocket before http before settings; available until legacy owner retirement #1211). "
-                "Only if you explicitly opted into SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy, rebuild and "
-                "start runtime/cordis (npm ci --prefix runtime/cordis --ignore-scripts and ./manage.sh -e dev "
+                "If this workspace already recorded legacy retirement (PRAGMA user_version >= LEGACY_RETIRED_SCHEMA) "
+                "or you explicitly opted into SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy, rebuild and start "
+                "runtime/cordis (npm ci --prefix runtime/cordis --ignore-scripts and ./manage.sh -e dev "
                 "cordis build).")
     if reason.startswith("interface_owner_"):
         return ("finish_owner_transition",

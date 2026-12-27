@@ -209,10 +209,11 @@ async def serve_application(record: LaunchRecord, *, open_session, stop: asyncio
     _listener = (record.host, record.port)
     from .bridge import cordis_host, select_composition_host
     active_host = select_composition_host(override=cordis_host)
+    on_session_lost = lambda reason: request_stop("plugin_tree_lost", reason)
     # #1211: the plugin tree is a mandatory dependency. Losing an admitted session on the supervisor's tree
     # stops this worker in order with a typed exit, so the whole tree restarts instead of serving blocked.
     if hasattr(active_host, "on_session_lost"):
-        active_host.on_session_lost = lambda reason: request_stop("plugin_tree_lost", reason)
+        active_host.on_session_lost = on_session_lost
     try:
         try:
             from src.app import create_app
@@ -223,6 +224,13 @@ async def serve_application(record: LaunchRecord, *, open_session, stop: asyncio
             await composition.__aenter__()
         except Exception as exc:
             raise _startup_failure(exc) from exc
+        composed_host = getattr(getattr(app, "state", None), "composition_host", None)
+        if composed_host is not None and composed_host is not active_host:
+            if hasattr(active_host, "on_session_lost"):
+                active_host.on_session_lost = None
+            active_host = composed_host
+            if hasattr(active_host, "on_session_lost"):
+                active_host.on_session_lost = on_session_lost
         report["workspace_lock"] = "held"
         outcome, failure = None, None
         serving = asyncio.create_task(server.serve(sockets=[listener]), name="worker-entry-server")

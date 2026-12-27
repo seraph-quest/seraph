@@ -32,12 +32,12 @@ from src.guardian.discovery_search import DiscoverySearch, DiscoverySearchBlocke
 # Media types Python admits for Cordis source extraction (#1008).
 SOURCE_MEDIA_TYPES = ("text/plain", "text/html", "application/rss+xml", "application/atom+xml",
                       "application/xml", "text/xml")
-RESEARCH_RECOVERY = ("Restart Seraph on the default native Python + Rust composition host "
-    "(SERAPH_RUNTIME_COMPOSITION_MODE=native). If you explicitly opted into "
-    "SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy, restore the legacy runtime/cordis build "
+RESEARCH_RECOVERY = ("Goal-discovery planning and source extraction require the explicit "
+    "SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy opt-in with a built runtime/cordis "
     "(npm ci --prefix runtime/cordis --ignore-scripts and './manage.sh -e dev cordis build', "
-    "then restart the backend); the original occurrence is never replayed and a new occurrence "
-    "is admitted on the next eligible day.")
+    "then restart the backend) until native Python research owners are bound. Restarting "
+    "on default SERAPH_RUNTIME_COMPOSITION_MODE=native will keep research.* methods blocked; "
+    "the original occurrence is never replayed and a new occurrence is admitted on the next eligible day.")
 
 
 RECOVERY_BY_REASON = {
@@ -908,12 +908,12 @@ def research_runtime_state(host):
         "seraph.source-extraction.v1": "source_extraction_provider_unavailable"}
     if not host.admitting or host.reviewed is None:
         from src.runtime_plugins.bridge import cordis_recovery
+        from src.runtime_plugins.native_host import CompositionHostKind
         # Name the host's own reason and its exact fix (Node, build or restart).
         if host.state in {"blocked", "cleanup_unknown"} and host.reason:
-            snapshot = host.snapshot() if hasattr(host, "snapshot") else {}
             recovery = (
-                snapshot.get("recovery") or RESEARCH_RECOVERY
-                if getattr(host, "host_mode", None) == "native_python_rust"
+                RESEARCH_RECOVERY
+                if getattr(host, "host_mode", None) == CompositionHostKind.NATIVE_PYTHON_RUST.value
                 else cordis_recovery(host.state, host.reason)
             )
             return {"state": "blocked", "reason": host.reason, "recovery": recovery}

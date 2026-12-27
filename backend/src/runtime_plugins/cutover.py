@@ -361,24 +361,9 @@ async def transition_domain(domain: str, target: str, *, host, actor: str, expec
 
 def _is_native_composition_host(host) -> bool:
     """Whether ``host`` is the ADR-026 D3 native Python + Rust host (#1622)."""
-    return getattr(host, "host_mode", None) == "native_python_rust"
+    from .native_host import CompositionHostKind
 
-
-def _native_coach_boot_proved(host) -> bool:
-    """Return True only when a native host supplies a verified boot_proof for ``COACH_DOMAIN``."""
-    boot_proof = getattr(host, "boot_proof", None)
-    if not callable(boot_proof):
-        return False
-    proof = boot_proof(COACH_DOMAIN)
-    expected_digest = _host_digest(host, COACH_DOMAIN)
-    return (
-        isinstance(proof, dict)
-        and expected_digest is not None
-        and proof.get("runtime_domain") == COACH_DOMAIN
-        and proof.get("host_mode") == "native_python_rust"
-        and proof.get("boot_nonce") == getattr(host, "boot_nonce", None)
-        and proof.get("digest") == expected_digest
-    )
+    return getattr(host, "host_mode", None) == CompositionHostKind.NATIVE_PYTHON_RUST.value
 
 
 async def migrate_cordis_rows_for_native_host(host) -> list[dict]:
@@ -386,11 +371,11 @@ async def migrate_cordis_rows_for_native_host(host) -> list[dict]:
 
     Walks ``reversed(_MANIFEST)`` (dependents before prerequisites) so dependency
     ordering is respected, never touches pinned ``seraph-trust`` domains, defers
-    retired workspaces (``PRAGMA user_version >= LEGACY_RETIRED_SCHEMA``) without
-    mutating rows, migrates ``COACH_DOMAIN`` only when the native host supplies a
-    verified ``boot_proof`` for it (otherwise defers honestly), checks
-    ``_check_dependencies`` on refreshed rows before every move, advances epochs
-    monotonically through ``_move(..., 'legacy', host)``, and records a
+    retired workspaces (``PRAGMA user_version >= LEGACY_RETIRED_SCHEMA``) and
+    ``COACH_DOMAIN`` without mutating rows (``CoachSeam._decide()`` and
+    ``transition_domain`` do not yet support non-``cordis`` ownership for Coach),
+    checks ``_check_dependencies`` on refreshed rows before every move, advances
+    epochs monotonically through ``_move(..., 'legacy', host)``, and records a
     ``runtime_composition_native_migration`` audit event per migrated or
     retired-deferred domain.
     """
@@ -438,7 +423,10 @@ async def migrate_cordis_rows_for_native_host(host) -> list[dict]:
                                 "reason": "legacy_owner_retired_requires_cordis_legacy",
                             })
                             continue
-                        if entry.domain == COACH_DOMAIN and not _native_coach_boot_proved(host):
+                        if entry.domain == COACH_DOMAIN:
+                            # CoachSeam._decide() and transition_domain currently require
+                            # owner_kind == "cordis"; keep COACH_DOMAIN honestly deferred
+                            # until native Coach ownership lands.
                             logger.warning(
                                 "Native migration for %s deferred: coach_requires_cordis",
                                 entry.domain,

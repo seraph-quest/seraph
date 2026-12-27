@@ -527,7 +527,7 @@ async def test_native_host_enforces_callback_budget_inflight_and_deadline(native
     assert deadline_exc.value.args[0] == "deadline_expired"
 
 
-async def test_native_migration_migrates_coach_only_with_verified_boot_proof(native_db):
+async def test_native_migration_defers_coach_even_with_native_boot_proof(native_db):
     async with get_session() as session:
         await session.execute(
             update(RuntimeCompositionState)
@@ -545,16 +545,18 @@ async def test_native_migration_migrates_coach_only_with_verified_boot_proof(nat
         await coach_host.stop()
 
     by_domain = {item["runtime_domain"]: item for item in receipts}
-    assert by_domain[COACH_DOMAIN]["action"] == "migrated_to_native_python"
-    assert by_domain[COACH_DOMAIN]["owner_kind"] == "legacy"
-    assert by_domain[COACH_DOMAIN]["epoch"] == 3
-    assert by_domain[COACH_DOMAIN]["state"] == "ready"
+    assert by_domain[COACH_DOMAIN] == {
+        "runtime_domain": COACH_DOMAIN,
+        "action": "deferred",
+        "reason": "coach_requires_cordis",
+    }
 
     async with get_session() as session:
         row = await session.get(RuntimeCompositionState, COACH_DOMAIN)
         assert row is not None
-        assert row.owner_kind == "legacy"
-        assert row.epoch == 3
+        assert row.owner_kind == "cordis"
+        assert row.epoch == 2
+        assert row.state == "ready"
         events = (
             await session.execute(
                 select(AuditEvent.details_json).where(
@@ -562,16 +564,179 @@ async def test_native_migration_migrates_coach_only_with_verified_boot_proof(nat
                 )
             )
         ).scalars().all()
-        assert any(json.loads(raw).get("runtime_domain") == COACH_DOMAIN for raw in events)
+        assert not any(json.loads(raw).get("runtime_domain") == COACH_DOMAIN for raw in events)
+
+
+async def test_native_host_callback_budget_not_reset_by_blocked_or_capacity(native_db, fake_clock):
+    from src.runtime_plugins.native_host import _MAX_CALLBACK_TRACKED_INVOCATIONS
+
+    host, _workspace = native_db
+    operator = await _operator()
+    jobs = DurableJobRepository()
+    job, replayed = await admit_service_job(
+        operator=operator,
+        origin_method="tasks.admit",
+        native_branch="workflow",
+        candidate={"schema_version": 1, "checkpoint_refs": ["step-1"]},
+        idempotency_key="native-budget-no-evict-1026",
+        reviewed_composition=host.reviewed,
+        jobs=jobs,
+    )
+    owner, fence = await claim_service_job(job, host=host, jobs=jobs)
+    scope = await open_invocation(
+        job_id=job["job_id"],
+        owner=owner,
+        fence=fence,
+        host=host,
+        admission_replayed=replayed,
+        candidate={"schema_version": 1, "checkpoint_refs": ["step-1"]},
+        jobs=jobs,
+    )
+
+    # Consume 1 callback on the real invocation.
+    first = await host.request_service(
+        "tasks.inspect", {"job_ref": job["job_id"]}, original_scope=scope
+    )
+    assert first["status"] == "succeeded"
+    assert host._native_callback_counts[job["job_id"]][0] == 1
+
+    # 4096 BLOCKED_METHODS calls must not increment or evict tracked callback state.
+    async with get_session() as session:
+        blocked_binding = await bind_invocation(
+            session,
+            method="research.buildPlan",
+            native_branch="programme_planning",
+            goal_bound=False,
+            reviewed_composition=host.reviewed,
+        )
+    future_ms = int(fake_clock.time() * 1000) + 60_000
+    for idx in range(_MAX_CALLBACK_TRACKED_INVOCATIONS):
+        blocked_scope = OriginalServiceInvocation(
+            witness={
+                "invocation_ref": f"inv:blocked-{idx}",
+                "original_deadline_at": future_ms,
+                "package_digest": host.reviewed.package_digest,
+                "host_composition_digest": host.reviewed.composition_digest,
+                "host_boot_nonce": host.boot_nonce,
+            },
+            binding=blocked_binding,
+            host_boot_nonce=host.boot_nonce,
+        )
+        res = await host.request_service(
+            "research.buildPlan", {"task_ref": f"plan-{idx}"}, original_scope=blocked_scope
+        )
+        assert res["status"] == "blocked"
+        assert res["reason_code"] == "native_research_plan_not_bound"
+
+    assert len(host._native_callback_counts) == 1
+    assert host._native_callback_counts[job["job_id"]][0] == 1
+
+    # Fill remaining slots with active (unexpired) entries -> new keys fail closed,
+    # existing active invocation keeps its exact budget count.
+    for idx in range(_MAX_CALLBACK_TRACKED_INVOCATIONS - 1):
+        host._native_callback_counts[f"inv:active-{idx}"] = (1, future_ms)
+    other_scope = OriginalServiceInvocation(
+        witness={**scope.witness, "invocation_ref": "inv:overflow-1026"},
+        binding=scope.binding,
+        host_boot_nonce=host.boot_nonce,
+    )
+    with pytest.raises(HostBlocked) as cap_exc:
+        await host.request_service(
+            "tasks.inspect", {"job_ref": job["job_id"]}, original_scope=other_scope
+        )
+    assert cap_exc.value.args[0] == "rpc_capacity_exhausted"
+    assert host._native_callback_counts[job["job_id"]][0] == 1
+
+    # Existing invocation still increments from 1 -> 2 (not reset).
+    second = await host.request_service(
+        "tasks.inspect", {"job_ref": job["job_id"]}, original_scope=scope
+    )
+    assert second["status"] == "succeeded"
+    assert host._native_callback_counts[job["job_id"]][0] == 2
+
+
+async def test_native_host_boot_gen_prevents_stale_finally_decrement(native_db):
+    host, _workspace = native_db
+    assert host.reviewed is not None
+    async with get_session() as session:
+        binding = await bind_invocation(
+            session,
+            method="tasks.inspect",
+            native_branch="base",
+            goal_bound=False,
+            reviewed_composition=host.reviewed,
+        )
+    future_ms = 9_999_999_999_000
+    scope = OriginalServiceInvocation(
+        witness={
+            "invocation_ref": "inv:boot-gen-1026",
+            "original_deadline_at": future_ms,
+            "package_digest": host.reviewed.package_digest,
+            "host_composition_digest": host.reviewed.composition_digest,
+            "host_boot_nonce": host.boot_nonce,
+        },
+        binding=binding,
+        host_boot_nonce=host.boot_nonce,
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _slow_dispatch(_frame, *, called_scope):
+        entered.set()
+        await release.wait()
+        return {"status": "blocked", "reason_code": "native_original_job_cas_changed", "memory_status": "no_learning"}
+
+    host.service_dispatch.dispatch = _slow_dispatch
+    in_flight = asyncio.create_task(
+        host.request_service("tasks.inspect", {"job_ref": "job-1"}, original_scope=scope)
+    )
+    await entered.wait()
+    await host.stop()
+    await host.start()
+    host._unresolved = 1
+    host._native_inflight.add("inv:boot-gen-1026")
+    release.set()
+    with pytest.raises(HostBlocked) as exc:
+        await in_flight
+    assert exc.value.args[0] == "boot_changed_or_admission_closed"
+    assert host._unresolved == 1
+    assert "inv:boot-gen-1026" in host._native_inflight
+    host._unresolved = 0
+    host._native_inflight.discard("inv:boot-gen-1026")
+
+
+async def test_native_host_missing_witness_key_raises_host_blocked(native_db):
+    host, _workspace = native_db
+    assert host.reviewed is not None
+    async with get_session() as session:
+        binding = await bind_invocation(
+            session,
+            method="tasks.inspect",
+            native_branch="base",
+            goal_bound=False,
+            reviewed_composition=host.reviewed,
+        )
+    scope = OriginalServiceInvocation(
+        witness={"original_deadline_at": 9_999_999_999_000},
+        binding=binding,
+        host_boot_nonce=host.boot_nonce,
+    )
+    with pytest.raises(HostBlocked) as exc:
+        await host.request_service("tasks.inspect", {"job_ref": "job-1"}, original_scope=scope)
+    assert exc.value.args[0] == "native_original_scope_missing_or_method_changed"
 
 
 def test_recovery_copy_leads_with_native_mode():
     action, text = interfaces.interface_recovery("cordis_boot_proof_missing")
     assert action == "start_cordis_or_roll_back"
     assert "SERAPH_RUNTIME_COMPOSITION_MODE=native" in text
+    assert "LEGACY_RETIRED_SCHEMA" in text
     assert "cordis_legacy" in text
 
     from src.guardian.goal_discovery import RESEARCH_RECOVERY
+    from src.runtime_plugins.research_dispatch import OPERATOR_REASONS
 
-    assert "SERAPH_RUNTIME_COMPOSITION_MODE=native" in RESEARCH_RECOVERY
-    assert "cordis_legacy" in RESEARCH_RECOVERY
+    assert "SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy" in RESEARCH_RECOVERY
+    assert "runtime/cordis" in RESEARCH_RECOVERY
+    assert "native_research_plan_not_bound" in OPERATOR_REASONS
+    assert "native_research_execution_not_bound" in OPERATOR_REASONS

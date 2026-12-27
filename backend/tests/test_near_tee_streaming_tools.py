@@ -336,16 +336,21 @@ async def test_stream_precontact_denials_are_sealed_and_never_contact(client, mo
     near, operator = await _ready(client, monkeypatch, prove=("streaming",))
     tokens = _bind(operator)
     original = near_tee.prepare_near_tee_call
+    running = ExitStack()
 
     async def late(**kwargs):
         call = await original(**kwargs)
         # Under one second left for the request itself (#1284: no billing reserve).
-        return replace(call, context=replace(call.context, deadline_at=time.time() + 0.5))
+        # Hold the clock seam ahead of real wall time so inference_accounting's
+        # datetime.now() checks cannot expire the 0.5s window under CPU load.
+        clock = running.enter_context(use_fake_clock(start=time.time() + 600))
+        return replace(call, context=replace(call.context, deadline_at=clock.time() + 0.5))
     try:
         monkeypatch.setattr(near_tee, "prepare_near_tee_call", late)
         before = len(near.requests)
-        parts, error = await _collect(stream_completion_with_fallback(MESSAGES, 0.3, 64, "chat_agent",
-            _chat_stream_context(operator, MESSAGES)))
+        with running:
+            parts, error = await _collect(stream_completion_with_fallback(MESSAGES, 0.3, 64, "chat_agent",
+                _chat_stream_context(operator, MESSAGES)))
         assert parts == [] and error is not None
         assert "near_tee_deadline_insufficient" in repr(error) + repr(error.__cause__)
         assert len(near.requests) == before

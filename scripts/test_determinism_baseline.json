@@ -105,9 +105,6 @@
     "backend/tests/test_selected_context_native.py": {
       "sleep": 1
     },
-    "backend/tests/test_specialist_stop.py": {
-      "sleep": 1
-    },
     "backend/tests/test_task_lessons.py": {
       "popen": 1
     },

@@ -7,16 +7,14 @@ standard input and prints GitHub Actions step outputs, ``name=true|false``:
 ``backend``
     The backend suites (16 shards, changed-test stress, quarantine lane,
     container sandbox, determinism check). True when any path is outside
-    ``frontend/``, ``packages/pixel-ui/``, and ``docs/``.
+    ``frontend/`` and ``docs/``.
 ``frontend``
     ``frontend-tests`` and ``pixel-ui-tests``. True when a path is under
-    ``frontend/`` or ``packages/pixel-ui/``, or is outside the areas the
-    frontend tests are known not to read (``backend/``, ``docs/``, ``daemon/``,
-    ``seraph-rs/``).
+    ``frontend/``, or is outside the areas the frontend tests are known not
+    to read (``backend/``, ``docs/``, ``daemon/``, ``seraph-rs/``).
 ``daemon``
     ``daemon-tests``. True when a path is under ``daemon/`` or ``seraph-rs/``,
-    or is outside ``backend/``, ``frontend/``, ``packages/pixel-ui/``, and
-    ``docs/``.
+    or is outside ``backend/``, ``frontend/``, and ``docs/``.
 ``cross_read``
     The backend test files listed in ``backend/tests/cross_area_reads.txt``
     (those that read ``frontend/`` or ``docs/``). True when the backend suites
@@ -48,11 +46,13 @@ SHARED_NAMES = frozenset({
 })
 # Directories whose changes are confined to their own suites.
 AREAS = ("backend", "frontend", "docs", "daemon")
-# Subtrees outside frontend/ whose TypeScript/React UI code is tested by
-# pixel-ui-tests and frontend-tests (zero backend tests read them).
-FRONTEND_SUBTREES = (
-    "packages/pixel-ui/",
-)
+# Subtrees outside frontend/ whose TypeScript/React UI code is isolated from
+# backend tests. ``packages/pixel-ui/`` is intentionally excluded (treated as
+# shared) because backend contract tests (for example,
+# ``test_near_tee_vertical_journeys.py::test_every_route_block_reason_has_work_board_text``)
+# read ``packages/pixel-ui/src/lib/humanErrors.ts`` while
+# ``backend/tests/support/cross_area_reads.py`` only tracks ``frontend/`` and ``docs/``.
+FRONTEND_SUBTREES: tuple[str, ...] = ()
 # Native Rust/Tauri workspace subtree tested by daemon-tests (and backend suites).
 DAEMON_SUBTREES = (
     "seraph-rs/",

@@ -53,8 +53,8 @@ pub fn run() {
 
             #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             {
-                let _ = (&vocab, &voice_language, open_main_on_start);
-                platform_linux::init_linux_bridge(&handle, state_clone, &hotkey);
+                let _ = (&vocab, open_main_on_start);
+                platform_linux::init_linux_bridge(&handle, state_clone, &hotkey, &voice_language);
             }
 
             tauri::async_runtime::block_on(start_voice_ws_manager(

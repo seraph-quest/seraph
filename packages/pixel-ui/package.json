@@ -1,6 +1,6 @@
 {
   "name": "@seraph/pixel-ui",
-  "version": "2026.12.13",
+  "version": "2026.12.14",
   "private": true,
   "type": "module",
   "main": "./src/index.ts",

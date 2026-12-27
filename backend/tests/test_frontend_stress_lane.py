@@ -31,7 +31,7 @@ def make_frontend(tmp_path: Path, files: dict[str, int], config: str = "test: { 
     return frontend
 
 
-def test_changed_frontend_test_files_lists_added_and_changed_src_tests_only(tmp_path: Path) -> None:
+def test_changed_frontend_test_files_lists_added_and_changed_src_and_root_tests(tmp_path: Path) -> None:
     git(tmp_path, "init", "-q", "-b", "main")
     git(tmp_path, "config", "user.email", "ci@example.invalid")
     git(tmp_path, "config", "user.name", "ci")
@@ -47,14 +47,14 @@ def test_changed_frontend_test_files_lists_added_and_changed_src_tests_only(tmp_
     (src / "New.test.ts").write_text("a\n")
     (src / "Widget.tsx").write_text("a\n")            # not a test
     (src / "Widget.spec.ts").write_text("a\n")        # not the .test naming
-    (tmp_path / "frontend/vite.proxy.test.ts").write_text("a\n")  # outside src/
+    (tmp_path / "frontend/vite.proxy.test.ts").write_text("a\n")  # root-level frontend test
     (tmp_path / "backend/tests").mkdir(parents=True)
     (tmp_path / "backend/tests/test_x.py").write_text("x = 1\n")
     (src / "Removed.test.ts").unlink()
     git(tmp_path, "add", "-A")
     git(tmp_path, "commit", "-qm", "change")
     assert lanes.changed_frontend_test_files("main", repo_root=tmp_path) == [
-        "src/components/Kept.test.tsx", "src/components/New.test.ts"]
+        "src/components/Kept.test.tsx", "src/components/New.test.ts", "vite.proxy.test.ts"]
     # The backend lane's selection is unchanged by the shared helper.
     assert lanes.changed_test_files("main", repo_root=tmp_path) == ["tests/test_x.py"]
 
@@ -98,10 +98,15 @@ def test_vitest_command_is_one_worker_no_retries_and_scaled_timeouts(tmp_path: P
     assert command[0] == str(tmp_path / "node_modules" / ".bin" / "vitest")
     assert command[1:] == ["run", "--maxWorkers=1", "--retry=0", "--testTimeout=60000", "--hookTimeout=30000",
                            "src/a.test.ts"]
+    seeded = lanes.vitest_command(["src/a.test.ts"], frontend=tmp_path, test_timeout_ms=20000,
+                                  hook_timeout_ms=10000, scale=3, seed=42)
+    assert seeded[1:] == ["run", "--maxWorkers=1", "--retry=0", "--testTimeout=60000", "--hookTimeout=30000",
+                          "--sequence.shuffle", "--sequence.seed=42", "src/a.test.ts"]
 
 
 def test_lane_with_no_changed_frontend_test_passes_and_says_so(monkeypatch, capsys) -> None:
     monkeypatch.setattr(lanes, "changed_frontend_test_files", lambda base: [])
+    monkeypatch.setattr(lanes, "changed_frontend_source_files", lambda base: [])
     monkeypatch.setattr(lanes, "run_vitest", lambda *args, **kwargs: pytest.fail("nothing should run"))
     assert lanes.main(["stress-frontend", "--base", "origin/develop"]) == 0
     assert "no frontend test file changed since origin/develop; nothing to stress" in capsys.readouterr().out
@@ -113,14 +118,23 @@ def test_lane_runs_every_run_as_a_fresh_vitest_process_and_passes(tmp_path: Path
     monkeypatch.setattr(lanes, "run_vitest",
                         lambda command, *, cwd, timeout: calls.append((list(command), cwd)) or 0)
     code = lanes.main(["stress-frontend", "--frontend-dir", str(frontend), "--files", "src/a.test.ts",
-                       "src/b.test.tsx", "--contention", "0"])
+                       "src/b.test.tsx", "--contention", "0", "--seed", "100"])
     output = capsys.readouterr().out
     assert code == 0
     assert len(calls) == 20
     assert all(cwd == frontend for _, cwd in calls)
-    assert all(command == calls[0][0] for command, _ in calls)
+    assert [next(arg for arg in cmd if arg.startswith("--sequence.seed=")) for cmd, _ in calls] == [
+        f"--sequence.seed={100 + run}" for run in range(1, 21)
+    ]
+    assert all("--sequence.shuffle" in cmd for cmd, _ in calls)
+    assert all(
+        [arg for arg in cmd if not arg.startswith("--sequence.seed=")]
+        == [arg for arg in calls[0][0] if not arg.startswith("--sequence.seed=")]
+        for cmd, _ in calls
+    )
     assert calls[0][0][-2:] == ["src/a.test.ts", "src/b.test.tsx"]
     assert "--retry=0" in calls[0][0] and "--testTimeout=20000" in calls[0][0]
+    assert "base seed 100" in output
     assert "frontend stress ok: 2 file(s) passed 20 of 20 runs" in output
 
 
@@ -144,11 +158,12 @@ def test_lane_stops_at_the_first_failing_run_and_names_it(tmp_path: Path, monkey
     summary_file = tmp_path / "summary.md"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
     code = lanes.main(["stress-frontend", "--frontend-dir", str(frontend), "--files", "src/a.test.ts",
-                       "--contention", "0"])
+                       "--contention", "0", "--seed", "50"])
     output = capsys.readouterr().out
     assert code == 1
     assert len(calls) == 3
     assert "FRONTEND STRESS FAILED on run 3 of 20 (vitest exit 1), after 2 passing run(s)" in output
+    assert "replay: --sequence.shuffle --sequence.seed=53" in output
     assert "FRONTEND STRESS FAILED on run 3 of 20" in summary_file.read_text()
 
 

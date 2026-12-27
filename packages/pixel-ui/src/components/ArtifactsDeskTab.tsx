@@ -14,7 +14,13 @@ import {
   type ScreenArtifactItem,
 } from "../types";
 import { humanizeError } from "../lib/humanErrors";
+import { CoEditedDocumentEditor } from "./CoEditedDocumentEditor";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "./primitives";
+
+enum DocumentsDeskSubTab {
+  Builds = "builds",
+  CoEdit = "coedit",
+}
 
 export interface ArtifactsDeskTabProps {
   bridge: SeraphHostBridge;
@@ -107,6 +113,7 @@ function browserStatusTone(status: string): BadgeTone {
 
 export function ArtifactsDeskTab({ bridge, mobileLocked }: ArtifactsDeskTabProps) {
   const [section, setSection] = useState<ArtifactsDeskSection>(ArtifactsDeskSection.Screen);
+  const [documentsSubTab, setDocumentsSubTab] = useState<DocumentsDeskSubTab>(DocumentsDeskSubTab.Builds);
   const [loading, setLoading] = useState(false);
 
   const [screenArtifacts, setScreenArtifacts] = useState<ScreenArtifactItem[]>([]);
@@ -703,6 +710,28 @@ export function ArtifactsDeskTab({ bridge, mobileLocked }: ArtifactsDeskTabProps
       ) : null}
 
       {section === ArtifactsDeskSection.Documents ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+          <div className="px-row-gap" role="tablist" aria-label="Documents Sub-Sections">
+            <PixelButton
+              variant={documentsSubTab === DocumentsDeskSubTab.Builds ? ButtonVariant.Secondary : ButtonVariant.Ghost}
+              role="tab"
+              aria-selected={documentsSubTab === DocumentsDeskSubTab.Builds}
+              onClick={() => setDocumentsSubTab(DocumentsDeskSubTab.Builds)}
+            >
+              <span>Builds</span>
+            </PixelButton>
+            <PixelButton
+              variant={documentsSubTab === DocumentsDeskSubTab.CoEdit ? ButtonVariant.Secondary : ButtonVariant.Ghost}
+              role="tab"
+              aria-selected={documentsSubTab === DocumentsDeskSubTab.CoEdit}
+              onClick={() => setDocumentsSubTab(DocumentsDeskSubTab.CoEdit)}
+            >
+              <span>Co-Edited Documents</span>
+            </PixelButton>
+          </div>
+          {documentsSubTab === DocumentsDeskSubTab.CoEdit ? (
+            <CoEditedDocumentEditor bridge={bridge} />
+          ) : (
         <PixelFrame variant={FrameVariant.Gold} className="px-card" data-testid="document-builds-panel">
           <h2 className="px-title">Document Builds</h2>
           {buildsError ? (
@@ -785,6 +814,8 @@ export function ArtifactsDeskTab({ bridge, mobileLocked }: ArtifactsDeskTabProps
             </PixelFrame>
           ) : null}
         </PixelFrame>
+          )}
+        </div>
       ) : null}
 
       {section === ArtifactsDeskSection.Browser ? (

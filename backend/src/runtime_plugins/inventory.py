@@ -427,6 +427,10 @@ OWNERS = (*OWNERS,
         "src.api.evolution:_run_evolution_thread_cancel_safe": "background_task thread",
         "src.api.activity:get_activity_ledger": "thread",
         "src.api.capabilities:get_capability_overview": "thread",
+        **{f"src.api.documents:{name}": "thread" for name in (
+            "create_coedit_document", "decide_coedit_patch", "edit_coedit_document",
+            "export_coedit_document", "get_coedit_document", "list_coedit_documents",
+            "propose_coedit_patch", "revert_coedit_document")},
         "src.api.desktop_control:get_ledger": "thread",
         "src.api.desktop_control:get_status": "thread",
         "src.api.desktop_control:post_reset": "thread",
@@ -641,6 +645,7 @@ OWNERS = (*OWNERS,
         "src.tools.execute_code_rpc:ExecuteCodeRpcBroker.execute": "subprocess",
         "src.execution.process_isolation:bwrap_flags": "subprocess",
         "src.execution.process_isolation:_run_probe_launch": "subprocess",
+        "src.execution.process_isolation:run_under_macos_seatbelt_rss_watchdog": "subprocess thread",
         # #1130 (ADR-039): the agent network's anchor, a bwrap with a fixed
         # pause program and no agent input, forked on the launcher thread
         # (the probe's own anchor on the probe's thread); ``stop`` ends it by

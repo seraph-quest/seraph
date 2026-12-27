@@ -1816,7 +1816,7 @@ _RUNTIME_ATOMIC_STAGING_TARGETS = (
 # mail artifacts, which are readable only through mail read consent.
 # composition.patch.json is the operator patch layer (ADR-036 §6, #1204): never agent-writable.
 _AGENT_DENIED_RUNTIME_PATHS = frozenset({"mcp-servers.json", "seraph.plugins.yaml", "stdio-proxies.json", "composition.patch.json",
-                                         MAIL_PRIVATE_ARTIFACT_ROOT})
+                                         MAIL_PRIVATE_ARTIFACT_ROOT, "artifacts/coedit-documents"})
 # Canonical runtime state owned by a settings or install API.  Agents may
 # inspect it, but a direct file edit would bypass that owner's validation and
 # consent path (extension enablement, starter packs, model routes, screen

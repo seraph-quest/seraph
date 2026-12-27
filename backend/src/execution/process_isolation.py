@@ -58,11 +58,13 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass, field
+from enum import StrEnum
 import errno
 import fcntl
 import hashlib
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import posixpath
@@ -2353,3 +2355,444 @@ def approval_lines(tool: Literal["run_command", "start_process"], view_counts: M
     if tool == "start_process":
         lines.append(BROWSER_NOTE)
     return lines
+
+
+# -------------------------------------------- macOS document RSS watchdog
+
+MACOS_SEATBELT_RSS_WATCHDOG = "macos_seatbelt_rss_watchdog"
+DOCUMENT_MEMORY_LIMIT_EXCEEDED = "document_memory_limit_exceeded"
+DOCUMENT_WALL_CLOCK_EXCEEDED = "document_wall_clock_exceeded"
+DOCUMENT_MEMORY_LIMIT_UNSUPPORTED = "document_memory_limit_unsupported"
+DEFAULT_DOCUMENT_MAX_RSS_BYTES = 512 * 1024 * 1024
+DEFAULT_DOCUMENT_WALL_SECONDS = 30.0
+_DOCUMENT_SAFE_READ_SUBPATHS = (
+    "/usr/bin", "/usr/lib", "/usr/libexec", "/usr/sbin", "/usr/share",
+    "/System", "/bin", "/sbin", "/private/etc",
+)
+DEFAULT_DOCUMENT_SEATBELT_PROFILE = (
+    "(version 1)"
+    "(deny default)"
+    "(deny network*)"
+    "(deny process-fork)"
+    "(allow process-exec "
+    + " ".join(f'(subpath "{path}")' for path in _DOCUMENT_SAFE_READ_SUBPATHS)
+    + ")"
+    "(allow file-read* "
+    + " ".join(f'(subpath "{path}")' for path in _DOCUMENT_SAFE_READ_SUBPATHS)
+    + ' (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random")'
+    ' (literal "/dev/urandom") (literal "/dev/stdin") (literal "/dev/stdout")'
+    ' (literal "/dev/stderr") (subpath "/dev/fd"))'
+    '(allow file-write-data (literal "/dev/null") (literal "/dev/zero")'
+    ' (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd"))'
+)
+_PROC_PIDTASKINFO = 4
+_PROC_TASKINFO_SIZE = 96
+_PTI_RESIDENT_SIZE_OFFSET = 8
+_WATCHDOG_WAIT_TIMEOUT_SECONDS = 5.0
+_WATCHDOG_THREAD_JOIN_SECONDS = 1.0
+
+
+class DocumentSandboxVariant(StrEnum):
+    """Truthful isolation mechanism enforced for a document worker launch."""
+
+    RLIMIT_AS_SECCOMP = "rlimit_as_seccomp"
+    MACOS_SEATBELT_RSS_WATCHDOG = MACOS_SEATBELT_RSS_WATCHDOG
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True)
+class DocumentSandboxPosture:
+    """Declared document worker isolation posture (never overclaims RLIMIT_AS)."""
+
+    isolation_variant: DocumentSandboxVariant
+    mechanism: str
+    memory_limit_bytes: int
+    wall_clock_seconds: float
+    network_denied: bool
+    rlimit_as_enforced: bool
+    sandbox_exec_path: str | None = None
+    reason: str | None = None
+
+    @property
+    def available(self) -> bool:
+        return self.isolation_variant != DocumentSandboxVariant.UNAVAILABLE
+
+    def as_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "isolation_variant": self.isolation_variant.value,
+            "mechanism": self.mechanism,
+            "memory_limit_bytes": self.memory_limit_bytes,
+            "wall_clock_seconds": self.wall_clock_seconds,
+            "network_denied": self.network_denied,
+            "rlimit_as_enforced": self.rlimit_as_enforced,
+        }
+        if self.sandbox_exec_path is not None:
+            payload["sandbox_exec_path"] = self.sandbox_exec_path
+        if self.reason is not None:
+            payload["reason"] = self.reason
+        return payload
+
+
+@dataclass(frozen=True)
+class MacosRssWatchdogResult:
+    """Outcome of executing a document worker under Seatbelt + RSS watchdog."""
+
+    returncode: int | None
+    stdout: bytes
+    stderr: bytes
+    peak_rss_bytes: int | None
+    killed_reason: str | None
+    isolation_variant: DocumentSandboxVariant
+    rlimit_as_enforced: bool
+    wall_elapsed_seconds: float
+    sandbox_exec_path: str
+
+    def posture_dict(self) -> dict[str, object]:
+        return {
+            "isolation_variant": self.isolation_variant.value,
+            "rlimit_as_enforced": self.rlimit_as_enforced,
+            "network_denied": True,
+            "peak_rss_bytes": self.peak_rss_bytes,
+            "killed_reason": self.killed_reason,
+            "wall_elapsed_seconds": self.wall_elapsed_seconds,
+        }
+
+
+def _validate_document_seatbelt_profile(profile: str) -> str:
+    """Fail closed if a Seatbelt profile is missing deny-by-default/network/fork guards."""
+    if not isinstance(profile, str) or not profile.strip() or "\x00" in profile:
+        raise ValueError("seatbelt profile must be a non-empty string without NUL bytes")
+    normalized = " ".join(profile.lower().split())
+    if "(allow default" in normalized:
+        raise ValueError("seatbelt profile must not contain (allow default)")
+    if "(deny default)" not in normalized:
+        raise ValueError("seatbelt profile must contain (deny default)")
+    if "(deny network*)" not in normalized and "(deny network)" not in normalized:
+        raise ValueError("seatbelt profile must deny network access")
+    if "(deny process-fork)" not in normalized:
+        raise ValueError("seatbelt profile must contain (deny process-fork)")
+    return profile
+
+
+def _linux_rlimit_seccomp_available() -> tuple[bool, str | None]:
+    """Verify Linux exposes RLIMIT_AS and libseccomp without mutating process limits."""
+    if not hasattr(resource, "RLIMIT_AS"):
+        return False, "rlimit_as_unavailable"
+    try:
+        ctypes.CDLL("libseccomp.so.2")
+    except OSError:
+        return False, "libseccomp_unavailable"
+    return True, None
+
+
+def probe_document_sandbox_posture(
+    *,
+    platform: str | None = None,
+    sandbox_exec_path: str | None = None,
+    max_rss_bytes: int = DEFAULT_DOCUMENT_MAX_RSS_BYTES,
+    wall_clock_seconds: float = DEFAULT_DOCUMENT_WALL_SECONDS,
+) -> DocumentSandboxPosture:
+    """Report the truthful document sandbox posture for this host, failing closed."""
+    if max_rss_bytes <= 0:
+        raise ValueError("max_rss_bytes must be positive")
+    if not math.isfinite(wall_clock_seconds) or wall_clock_seconds <= 0:
+        raise ValueError("wall_clock_seconds must be a finite positive number")
+    target_platform = sys.platform if platform is None else platform
+    if target_platform == "darwin":
+        candidate = sandbox_exec_path or _seatbelt.SANDBOX_EXEC
+        if not candidate or not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
+            return DocumentSandboxPosture(
+                isolation_variant=DocumentSandboxVariant.UNAVAILABLE,
+                mechanism="seatbelt",
+                memory_limit_bytes=max_rss_bytes,
+                wall_clock_seconds=wall_clock_seconds,
+                network_denied=False,
+                rlimit_as_enforced=False,
+                sandbox_exec_path=None,
+                reason="sandbox_exec_missing",
+            )
+        return DocumentSandboxPosture(
+            isolation_variant=DocumentSandboxVariant.MACOS_SEATBELT_RSS_WATCHDOG,
+            mechanism="seatbelt",
+            memory_limit_bytes=max_rss_bytes,
+            wall_clock_seconds=wall_clock_seconds,
+            network_denied=True,
+            rlimit_as_enforced=False,
+            sandbox_exec_path=candidate,
+        )
+    if target_platform == "linux":
+        ready, reason = _linux_rlimit_seccomp_available()
+        if not ready:
+            return DocumentSandboxPosture(
+                isolation_variant=DocumentSandboxVariant.UNAVAILABLE,
+                mechanism="rlimit_as_seccomp",
+                memory_limit_bytes=max_rss_bytes,
+                wall_clock_seconds=wall_clock_seconds,
+                network_denied=False,
+                rlimit_as_enforced=False,
+                reason=reason,
+            )
+        return DocumentSandboxPosture(
+            isolation_variant=DocumentSandboxVariant.RLIMIT_AS_SECCOMP,
+            mechanism="rlimit_as_seccomp",
+            memory_limit_bytes=max_rss_bytes,
+            wall_clock_seconds=wall_clock_seconds,
+            network_denied=True,
+            rlimit_as_enforced=True,
+        )
+    return DocumentSandboxPosture(
+        isolation_variant=DocumentSandboxVariant.UNAVAILABLE,
+        mechanism="none",
+        memory_limit_bytes=max_rss_bytes,
+        wall_clock_seconds=wall_clock_seconds,
+        network_denied=False,
+        rlimit_as_enforced=False,
+        reason="platform_unsupported",
+    )
+
+
+def _darwin_libproc_rss_bytes(pid: int) -> int | None:
+    """Read resident bytes on macOS via ``proc_pidinfo(PROC_PIDTASKINFO)`` (no subprocess)."""
+    if sys.platform != "darwin" or pid <= 0:
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.proc_pidinfo.restype = ctypes.c_int
+        libc.proc_pidinfo.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        buffer = ctypes.create_string_buffer(_PROC_TASKINFO_SIZE)
+        copied = libc.proc_pidinfo(pid, _PROC_PIDTASKINFO, 0, buffer, _PROC_TASKINFO_SIZE)
+        if copied != _PROC_TASKINFO_SIZE:
+            return None
+        return int(int.from_bytes(buffer.raw[_PTI_RESIDENT_SIZE_OFFSET:_PTI_RESIDENT_SIZE_OFFSET + 8], sys.byteorder))
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def read_process_rss_bytes(pid: int) -> int | None:
+    """Best-effort live RSS read without spawning subprocesses; ``None`` if unavailable."""
+    if pid <= 0:
+        return None
+    if sys.platform == "darwin":
+        return _darwin_libproc_rss_bytes(pid)
+    if sys.platform == "linux":
+        try:
+            fields = Path(f"/proc/{pid}/statm").read_text(encoding="ascii").split()
+            if len(fields) >= 2:
+                return int(fields[1]) * os.sysconf("SC_PAGE_SIZE")
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def _kill_process_group(process: subprocess.Popen) -> None:
+    """Send SIGKILL to the launched session process group, falling back to direct kill."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+        return
+    except ProcessLookupError:
+        return
+    except OSError:
+        pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+
+
+def _close_stream_quietly(stream) -> None:
+    if stream is None:
+        return
+    try:
+        stream.close()
+    except OSError:
+        pass
+
+
+def _drain_stream(stream, sink: list[bytes], *, limit: int) -> None:
+    if stream is None:
+        return
+    total = 0
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            remaining = limit - total
+            if remaining > 0:
+                piece = chunk[:remaining]
+                sink.append(piece)
+                total += len(piece)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def run_under_macos_seatbelt_rss_watchdog(
+    target: Sequence[str],
+    *,
+    profile: str | None = None,
+    max_rss_bytes: int = DEFAULT_DOCUMENT_MAX_RSS_BYTES,
+    wall_clock_seconds: float = DEFAULT_DOCUMENT_WALL_SECONDS,
+    input_bytes: bytes = b"",
+    env: Mapping[str, str] | None = None,
+    sandbox_exec_path: str | None = None,
+    poll_interval_seconds: float = 0.02,
+    max_output_bytes: int = 16 * 1024 * 1024,
+    rss_reader: Callable[[int], int | None] | None = None,
+    popen_factory: Callable[..., subprocess.Popen] | None = None,
+    clock: object | None = None,
+) -> MacosRssWatchdogResult:
+    """Execute ``target`` under macOS ``sandbox-exec`` with RSS and wall-clock kill.
+
+    Never falls back to unprotected execution: if ``sandbox-exec`` is missing
+    or not executable, raises ``ProcessIsolationBlocked``. Truthfully reports
+    ``isolation_variant=macos_seatbelt_rss_watchdog`` and ``rlimit_as_enforced=False``.
+    """
+    from src.utils.clock import get_clock
+
+    if not target or any(type(item) is not str or "\x00" in item for item in target):
+        raise ValueError("target argv must be non-empty strings without NUL bytes")
+    if max_rss_bytes <= 0:
+        raise ValueError("max_rss_bytes must be positive")
+    if not math.isfinite(wall_clock_seconds) or wall_clock_seconds <= 0:
+        raise ValueError("wall_clock_seconds must be a finite positive number")
+    if not math.isfinite(poll_interval_seconds) or poll_interval_seconds <= 0:
+        raise ValueError("poll_interval_seconds must be a finite positive number")
+    posture = probe_document_sandbox_posture(
+        platform="darwin",
+        sandbox_exec_path=sandbox_exec_path,
+        max_rss_bytes=max_rss_bytes,
+        wall_clock_seconds=wall_clock_seconds,
+    )
+    if not posture.available or posture.sandbox_exec_path is None:
+        raise blocked(posture.reason or "sandbox_exec_missing")
+    active_profile = _validate_document_seatbelt_profile(
+        DEFAULT_DOCUMENT_SEATBELT_PROFILE if profile is None else profile
+    )
+    active_clock = get_clock() if clock is None else clock
+    monotonic = getattr(active_clock, "monotonic")
+    reader = read_process_rss_bytes if rss_reader is None else rss_reader
+    argv = [posture.sandbox_exec_path, "-p", active_profile, *target]
+    started = float(monotonic())
+    child_env = {} if env is None else dict(env)
+    if popen_factory is None:
+        process = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=child_env,
+            close_fds=True,
+            start_new_session=True,
+        )
+    else:
+        process = popen_factory(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=child_env,
+            close_fds=True,
+            start_new_session=True,
+        )
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    stdout_thread = threading.Thread(
+        target=_drain_stream,
+        args=(process.stdout, stdout_chunks),
+        kwargs={"limit": max_output_bytes},
+        daemon=True,
+    )
+    stderr_thread = threading.Thread(
+        target=_drain_stream,
+        args=(process.stderr, stderr_chunks),
+        kwargs={"limit": max_output_bytes},
+        daemon=True,
+    )
+    stdout_thread.start()
+    stderr_thread.start()
+
+    def _feed_stdin() -> None:
+        stdin_stream = process.stdin
+        if stdin_stream is None:
+            return
+        try:
+            if input_bytes:
+                stdin_stream.write(input_bytes)
+                stdin_stream.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                stdin_stream.close()
+            except OSError:
+                pass
+
+    stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
+    stdin_thread.start()
+
+    stop_event = threading.Event()
+    peak_rss: int | None = None
+    killed_reason: str | None = None
+    forced_abort = False
+    returncode: int | None = None
+    try:
+        while process.poll() is None:
+            rss = reader(process.pid)
+            if rss is not None and rss >= 0:
+                peak_rss = rss if peak_rss is None else max(peak_rss, rss)
+                if rss > max_rss_bytes:
+                    killed_reason = DOCUMENT_MEMORY_LIMIT_EXCEEDED
+                    forced_abort = True
+                    _kill_process_group(process)
+                    break
+            elapsed = float(monotonic()) - started
+            if elapsed >= wall_clock_seconds:
+                killed_reason = DOCUMENT_WALL_CLOCK_EXCEEDED
+                forced_abort = True
+                _kill_process_group(process)
+                break
+            stop_event.wait(poll_interval_seconds)
+    except BaseException:
+        forced_abort = True
+        raise
+    finally:
+        if process.poll() is None:
+            forced_abort = True
+            _kill_process_group(process)
+        if forced_abort:
+            _close_stream_quietly(process.stdin)
+            _close_stream_quietly(process.stdout)
+            _close_stream_quietly(process.stderr)
+        try:
+            returncode = process.wait(timeout=_WATCHDOG_WAIT_TIMEOUT_SECONDS)
+        except TypeError:
+            returncode = process.wait()
+        except subprocess.TimeoutExpired:
+            _kill_process_group(process)
+            returncode = process.poll()
+        stdin_thread.join(timeout=_WATCHDOG_THREAD_JOIN_SECONDS)
+        stdout_thread.join(timeout=_WATCHDOG_THREAD_JOIN_SECONDS)
+        stderr_thread.join(timeout=_WATCHDOG_THREAD_JOIN_SECONDS)
+    elapsed_total = max(0.0, float(monotonic()) - started)
+    return MacosRssWatchdogResult(
+        returncode=returncode,
+        stdout=b"".join(stdout_chunks),
+        stderr=b"".join(stderr_chunks),
+        peak_rss_bytes=peak_rss,
+        killed_reason=killed_reason,
+        isolation_variant=DocumentSandboxVariant.MACOS_SEATBELT_RSS_WATCHDOG,
+        rlimit_as_enforced=False,
+        wall_elapsed_seconds=elapsed_total,
+        sandbox_exec_path=posture.sandbox_exec_path,
+    )

@@ -83,8 +83,12 @@ ROUTE_PREFIXES = ("/api/documents/",)
 # build or deleting a source, and reconciling a reader or upload. None of them
 # launches a document child.
 _SOURCE = r"/api/documents/sources/[^/]+"
+_COEDIT = r"/api/documents/coedit"
 EXEMPT_ROUTES = (
     ("GET", r"/api/documents/.+"),
+    ("POST", _COEDIT),
+    ("POST", _COEDIT + r"/.+"),
+    ("PUT", _COEDIT + r"/.+"),
     ("DELETE", r"/api/documents/builds/[^/]+"),
     ("DELETE", _SOURCE),
     ("POST", _SOURCE + "/reconcile"),

@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
 import weakref
 import asyncio
@@ -1172,23 +1174,162 @@ def repository_patch_approval_summary(executor_posture) -> str:
     return approval_summary_prefix(fields) + REPOSITORY_PATCH_APPROVAL_SUMMARY
 
 
-def _repository_lane_busy():
+def canonical_repo_root_sha256(
+    repository_ref: str | os.PathLike[str],
+    *,
+    workspace_root: str | os.PathLike[str] | None = None,
+) -> str:
+    """SHA-256 of the canonical resolved repository path (symlink-alias safe)."""
+    raw = os.fspath(repository_ref).strip()
+    if not raw or "\x00" in raw:
+        raise ValueError("repository_ref must be a non-empty path without NUL bytes")
+    candidate = Path(raw)
+    if not candidate.is_absolute() and workspace_root is not None:
+        base = Path(os.path.realpath(os.fspath(workspace_root)))
+        candidate = base / candidate
+    canonical = os.path.realpath(str(candidate))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def repository_lane_key(workspace_owner: str, repo_root_sha256: str) -> tuple[str, str]:
+    """Per-repository execution lease key scoped by workspace owner and canonical repo root."""
+    owner_key = str(workspace_owner).strip()
+    repo_key = str(repo_root_sha256).strip().lower()
+    if not owner_key:
+        raise ValueError("workspace_owner must be non-empty")
+    if not _SHA.fullmatch(repo_key):
+        raise ValueError("repo_root_sha256 must be a 64-character lowercase hex digest")
+    return (owner_key, repo_key)
+
+
+def _repository_lane_busy(*, repo_root_sha256: str | None = None):
     from src.work_board.repository import BoardError
-    return BoardError("repository_execution_busy",
+    extra = {"repo_root_sha256": repo_root_sha256} if repo_root_sha256 is not None else {}
+    return BoardError(
+        "repository_execution_busy",
         "Another repository task holds the repository lane; stop it or wait for its original limit",
-        status_code=409)
+        status_code=409,
+        **extra,
+    )
 
 
-async def _assert_repository_lane_available(*, db_factory):
-    from sqlalchemy import func, select
+async def _active_task_repo_root_sha256(
+    db,
+    task,
+    *,
+    workspace_root: str | os.PathLike[str] | None = None,
+) -> str | None:
+    """Resolve a running repository task's canonical repo digest; ``None`` if legacy/unknown."""
+    from sqlalchemy import select
+    from sqlmodel import col
+    from src.db.models import WorkBoardAttempt, WorkflowRunState
+    from src.workflows.general_task_guard import _history
+    from src.workflows.job_runtime import _digest
+
+    attempt = await db.scalar(
+        select(WorkBoardAttempt)
+        .where(
+            col(WorkBoardAttempt.task_id) == task.task_id,
+            col(WorkBoardAttempt.workflow_run_id).is_not(None),
+        )
+        .order_by(
+            col(WorkBoardAttempt.ended_at).is_(None).desc(),
+            col(WorkBoardAttempt.fencing_token).desc(),
+        )
+        .limit(1)
+    )
+    if attempt is None or not attempt.workflow_run_id:
+        return None
+    run = await db.scalar(
+        select(WorkflowRunState).where(col(WorkflowRunState.run_identity) == attempt.workflow_run_id)
+    )
+    if run is None:
+        return None
+    try:
+        records = [
+            record
+            for record in _history(run)
+            if record.get("checkpoint_id") == "repository:original:v1"
+        ]
+    except Exception:
+        return None
+    if len(records) != 1:
+        return None
+    record = records[0]
+    payload = record.get("payload")
+    if (
+        record.get("safe") is not True
+        or not isinstance(payload, dict)
+        or record.get("state_digest") != _digest(payload)
+    ):
+        return None
+    recorded_sha = payload.get("repo_root_sha256")
+    if isinstance(recorded_sha, str) and _SHA.fullmatch(recorded_sha.strip().lower()):
+        return recorded_sha.strip().lower()
+    original_input = payload.get("original_input")
+    if not isinstance(original_input, dict):
+        return None
+    ref = original_input.get("repository_ref")
+    if not isinstance(ref, str) or not ref.strip():
+        return None
+    try:
+        return canonical_repo_root_sha256(ref, workspace_root=workspace_root)
+    except ValueError:
+        return None
+
+
+async def _assert_repository_lane_available(
+    *,
+    db_factory,
+    workspace_owner: str | None = None,
+    workspace_root: str | os.PathLike[str] | None = None,
+    repo_root_sha256: str | None = None,
+):
+    """Fail closed if the same ``(workspace_owner, canonical_repo_root_sha256)`` lane is busy.
+
+    Distinct repositories owned by the same or different operators do not block
+    each other here. Legacy running rows without a recoverable
+    ``repo_root_sha256`` (or callers that omit the target key) fail closed
+    conservatively.
+
+    Note: end-to-end concurrent distinct-repo execution also awaits updating
+    the workspace-wide ``.repo-repair-execution.lock`` in
+    ``src.workflows.repair_capacity`` and the global reservation check in
+    ``src.workflows.job_runtime_execution.reserve_repo_repair_execution``.
+    """
+    from sqlalchemy import select
+    from sqlmodel import col
     from src.db.models import WorkBoardTask
     from src.work_board.contracts import WorkBoardStatus
+
+    target_key: tuple[str, str] | None = None
+    if workspace_owner is not None and repo_root_sha256 is not None:
+        target_key = repository_lane_key(workspace_owner, repo_root_sha256)
     async with db_factory() as db:
-        active = await db.scalar(select(func.count()).select_from(WorkBoardTask).where(
-            WorkBoardTask.capability_id == "engineering.repo-repair.v1",
-            WorkBoardTask.status == WorkBoardStatus.running))
-    if active:
-        raise _repository_lane_busy()
+        active_tasks = list(
+            (
+                await db.scalars(
+                    select(WorkBoardTask).where(
+                        col(WorkBoardTask.capability_id) == "engineering.repo-repair.v1",
+                        col(WorkBoardTask.status) == WorkBoardStatus.running,
+                    )
+                )
+            ).all()
+        )
+        if not active_tasks:
+            return
+        if target_key is None:
+            raise _repository_lane_busy(repo_root_sha256=repo_root_sha256)
+        for task in active_tasks:
+            row_owner = str(getattr(task, "owner_principal_id", "") or "").strip()
+            row_repo_sha = await _active_task_repo_root_sha256(
+                db, task, workspace_root=workspace_root
+            )
+            if not row_owner or row_repo_sha is None:
+                # Legacy/unknown running row: fail closed conservatively.
+                raise _repository_lane_busy(repo_root_sha256=repo_root_sha256)
+            if repository_lane_key(row_owner, row_repo_sha) == target_key:
+                raise _repository_lane_busy(repo_root_sha256=repo_root_sha256)
 
 
 def _require_repository_capability() -> None:
@@ -1260,7 +1401,24 @@ async def prepare_repository_native_source(general_task_service, jobs, binding, 
     fresh_lane = admission_lane._quarantine_job_id is None
     handed = False
     try:
-        await _assert_repository_lane_available(db_factory=jobs._session)
+        planned_repo_sha256: str | None = None
+        try:
+            from src.work_board.general_task_runtime_artifacts import read_bound_native_tool_input
+            async with jobs._session() as db:
+                preview_child = await jobs._fetch(db, binding.invocation_id)
+                preview_private = read_bound_native_tool_input(preview_child, binding)
+                preview_work = RepoWorkInput.model_validate(preview_private.inputs)
+                planned_repo_sha256 = canonical_repo_root_sha256(
+                    preview_work.repository_ref, workspace_root=source._workspace()
+                )
+        except Exception:
+            planned_repo_sha256 = None
+        await _assert_repository_lane_available(
+            db_factory=jobs._session,
+            workspace_owner=binding.owner_principal_id,
+            workspace_root=source._workspace(),
+            repo_root_sha256=planned_repo_sha256,
+        )
         pending = await jobs.get_job(binding.invocation_id)
         if (pending is None or pending["status"] not in {"accepted", "queued"}
                 or pending["attempt_count"] or pending["lease"]["fencing_token"]
@@ -4268,8 +4426,15 @@ def read_repository_original(run):
     required = {"schema_version", "repository_job_id", "repository_task_id", "repository_attempt_id",
         "repository_input_artifact_digest", "original_input", "compiled_input", "original_deadline_at",
         "original_max_cost_microusd", "group", "native_binding", "source_binding"}
-    if set(payload) != required or payload["schema_version"] != "repository.original.v1":
+    keys = set(payload)
+    if (keys not in (required, required | {"repo_root_sha256"})
+            or payload["schema_version"] != "repository.original.v1"):
         raise DurableJobLeaseError("original fixed repository source shape changed")
+    if "repo_root_sha256" in payload and (
+        not isinstance(payload["repo_root_sha256"], str)
+        or not _SHA.fullmatch(payload["repo_root_sha256"])
+    ):
+        raise DurableJobLeaseError("original fixed repository root digest changed")
     try:
         work = RepoWorkInput.model_validate(payload["original_input"])
         compiled = RepoRepairInput.model_validate(payload["compiled_input"])
@@ -4492,6 +4657,9 @@ async def prepare_repository_original_admission(service, db, *, native_invocatio
         payload = {"schema_version": "repository.original.v1", "repository_job_id": run.run_identity,
             "repository_task_id": task.task_id, "repository_attempt_id": attempt.attempt_id,
             "repository_input_artifact_digest": input_artifact.payload_sha256,
+            "repo_root_sha256": canonical_repo_root_sha256(
+                work.repository_ref, workspace_root=service._workspace()
+            ),
             "original_input": work.model_dump(mode="json"), "compiled_input": compiled.model_dump(mode="json"),
             "original_deadline_at": cutoff.isoformat(), "original_max_cost_microusd": work.limits.max_cost_microusd,
             "group": group.model_dump(mode="json"), "native_binding": binding.model_dump(mode="json"),

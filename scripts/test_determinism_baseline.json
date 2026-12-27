@@ -3,6 +3,7 @@
   "categories": [
     "sleep",
     "clock-compare",
+    "short-deadline",
     "timeout-skip",
     "settings-assign",
     "environ-assign",
@@ -23,6 +24,12 @@
     "backend/tests/support/sync.py": {
       "sleep": 2
     },
+    "backend/tests/test_attention_recovery_journey.py": {
+      "short-deadline": 1
+    },
+    "backend/tests/test_authored_package_lifecycle.py": {
+      "short-deadline": 1
+    },
     "backend/tests/test_authored_package_native.py": {
       "sleep": 2
     },
@@ -31,6 +38,9 @@
     },
     "backend/tests/test_browser_task_lifecycle.py": {
       "popen": 1
+    },
+    "backend/tests/test_browser_task_runtime.py": {
+      "short-deadline": 1
     },
     "backend/tests/test_calendar_api_contract.py": {
       "sleep": 2
@@ -57,14 +67,24 @@
     "backend/tests/test_document_pairs.py": {
       "sleep": 1
     },
+    "backend/tests/test_durable_job_runtime.py": {
+      "short-deadline": 5
+    },
+    "backend/tests/test_evidence_dependency_tokens.py": {
+      "short-deadline": 1
+    },
     "backend/tests/test_guardian_opportunity_vertical.py": {
       "sleep": 1
+    },
+    "backend/tests/test_model_route_adoption.py": {
+      "short-deadline": 1
     },
     "backend/tests/test_near_text_work_journey.py": {
       "sleep": 1
     },
     "backend/tests/test_operator_auth.py": {
-      "sleep": 3
+      "sleep": 3,
+      "short-deadline": 1
     },
     "backend/tests/test_operator_identity_boundaries.py": {
       "sleep": 1
@@ -75,17 +95,31 @@
     "backend/tests/test_read_path_write_locks.py": {
       "sleep": 1
     },
+    "backend/tests/test_remote_admission_restart.py": {
+      "short-deadline": 4
+    },
+    "backend/tests/test_repo_change_workflow.py": {
+      "short-deadline": 2
+    },
     "backend/tests/test_repo_iteration_process.py": {
+      "short-deadline": 4,
       "popen": 4
     },
     "backend/tests/test_repo_node.py": {
       "popen": 1
     },
     "backend/tests/test_repo_original_producer.py": {
+      "short-deadline": 11,
       "popen": 1
+    },
+    "backend/tests/test_repo_publication.py": {
+      "short-deadline": 1
     },
     "backend/tests/test_repo_publication_process_vertical.py": {
       "sleep": 1
+    },
+    "backend/tests/test_repo_publication_runtime.py": {
+      "short-deadline": 2
     },
     "backend/tests/test_repo_publication_supervisor.py": {
       "popen": 1
@@ -95,6 +129,9 @@
     },
     "backend/tests/test_repo_source_public_live_pending.py": {
       "realtime": 1
+    },
+    "backend/tests/test_repo_work_original_producer_startup.py": {
+      "short-deadline": 1
     },
     "backend/tests/test_repo_work_task_publication.py": {
       "sleep": 1
@@ -107,6 +144,9 @@
     },
     "backend/tests/test_task_lessons.py": {
       "popen": 1
+    },
+    "backend/tests/test_telegram_ingress.py": {
+      "short-deadline": 2
     },
     "backend/tests/test_work_board_m3_browser.py": {
       "popen": 1

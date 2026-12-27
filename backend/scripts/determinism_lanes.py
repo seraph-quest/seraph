@@ -32,6 +32,7 @@ the daily workflow's report job can list them in its issue
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import json
 import multiprocessing
@@ -62,7 +63,13 @@ except ModuleNotFoundError:  # pragma: no cover - CI script entrypoint fallback
     from run_backend_test_shard import pytest_invocations_for_target
 
 TEST_FILE = re.compile(r"^backend/(tests/(?:.+/)?test_[^/]+\.py)$")
-FRONTEND_TEST_FILE = re.compile(r"^frontend/(src/(?:.+/)?[^/]+\.test\.tsx?)$")
+BACKEND_SOURCE_FILE = re.compile(r"^backend/(src/(?:.+/)?[^/]+\.py)$")
+FRONTEND_TEST_FILE = re.compile(r"^frontend/((?:src/(?:.+/)?)?[^/]+\.test\.tsx?)$")
+FRONTEND_SOURCE_FILE = re.compile(r"^frontend/((?:src/(?:.+/)?)?[^/]+\.tsx?)$")
+FRONTEND_IMPORT_SPECIFIER = re.compile(
+    r"""(?:(?:import|export)\s+(?:[^'"]*?\s+from\s+)?|import\s*\(\s*|vi\.mock\s*\(\s*)['"](\.[^'"]*)['"]"""
+)
+FRONTEND_SOURCE_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
 DEFAULT_RUN_TIMEOUT_SECONDS = 900
 # Placeholder cases the shard runner writes when pytest left no report.
 SYNTHETIC_CASES = frozenset({"shard-runner-timeout", "invocation-crashed"})
@@ -173,10 +180,157 @@ def changed_test_files(base: str, repo_root: Path = BACKEND.parent) -> list[str]
     return _changed_files(base, TEST_FILE, "backend", repo_root)
 
 
+def changed_source_modules(base: str, repo_root: Path = BACKEND.parent) -> list[str]:
+    """Dotted module names for ``backend/src/**/*.py`` files changed since ``base``."""
+    modules: list[str] = []
+    for rel_path in _changed_files(base, BACKEND_SOURCE_FILE, "backend", repo_root):
+        dotted = rel_path[:-3].replace("/", ".")
+        if dotted.endswith(".__init__"):
+            dotted = dotted[: -len(".__init__")]
+        modules.append(dotted)
+    return sorted(set(modules))
+
+
+def test_files_importing_modules(modules: list[str], tests_dir: Path = BACKEND / "tests") -> list[str]:
+    """Backend test files under ``tests_dir`` that directly import any module in ``modules``.
+
+    Exact module matching is intentional: changing a package ``__init__.py``
+    matches imports of that package directly rather than expanding the blast
+    radius to every unrelated submodule import.
+    Returns paths relative to ``tests_dir.parent`` (e.g. ``tests/test_foo.py``), sorted.
+    """
+    module_set = set(modules)
+    if not module_set or not tests_dir.is_dir():
+        return []
+    matched: list[str] = []
+    backend_dir = tests_dir.parent
+    for path in sorted(tests_dir.rglob("test_*.py")):
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except (OSError, SyntaxError):
+            continue
+        found = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                if any(alias.name in module_set for alias in node.names):
+                    found = True
+                    break
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                if node.module in module_set or any(
+                    alias.name != "*" and f"{node.module}.{alias.name}" in module_set for alias in node.names
+                ):
+                    found = True
+                    break
+        if found:
+            matched.append(path.relative_to(backend_dir).as_posix())
+    return matched
+
+
 def changed_frontend_test_files(base: str, repo_root: Path = BACKEND.parent) -> list[str]:
-    """Frontend ``src/**/*.test.ts(x)`` files added, modified or renamed since the
-    merge base with ``base``, relative to the frontend directory."""
+    """Frontend test files (``src/**/*.test.ts(x)`` and root ``*.test.ts(x)``) added,
+    modified or renamed since the merge base with ``base``, relative to ``frontend/``."""
     return _changed_files(base, FRONTEND_TEST_FILE, "frontend", repo_root)
+
+
+def changed_frontend_source_files(base: str, repo_root: Path = BACKEND.parent) -> list[str]:
+    """Frontend ``src/**/*.ts(x)`` and root ``*.ts(x)`` source files (excluding
+    ``*.test.ts(x)``) changed since the merge base with ``base``, relative to ``frontend/``."""
+    return [
+        path for path in _changed_files(base, FRONTEND_SOURCE_FILE, "frontend", repo_root)
+        if not path.endswith((".test.ts", ".test.tsx"))
+    ]
+
+
+def _resolve_relative_ts_import(test_path: Path, specifier: str, source_set: set[str], frontend_dir: Path) -> bool:
+    """True if a relative import ``specifier`` in ``test_path`` resolves to any path in ``source_set``."""
+    clean = specifier.split("#", 1)[0].split("?", 1)[0]
+    if not clean.startswith("."):
+        return False
+    base = Path(os.path.normpath(str(test_path.parent / clean)))
+    if clean in {".", ".."} or clean.endswith("/"):
+        candidates = [base / "index.ts", base / "index.tsx"]
+    else:
+        candidates = [base]
+        if base.suffix in {".js", ".jsx"}:
+            stem_path = str(base)[: -len(base.suffix)]
+            candidates.extend([Path(f"{stem_path}.ts"), Path(f"{stem_path}.tsx")])
+        elif base.suffix == ".mjs":
+            stem_path = str(base)[: -len(base.suffix)]
+            candidates.append(Path(f"{stem_path}.mts"))
+        elif base.suffix == ".cjs":
+            stem_path = str(base)[: -len(base.suffix)]
+            candidates.append(Path(f"{stem_path}.cts"))
+        elif base.suffix not in FRONTEND_SOURCE_EXTENSIONS:
+            candidates.extend(
+                [
+                    base.with_name(f"{base.name}.ts"),
+                    base.with_name(f"{base.name}.tsx"),
+                    base / "index.ts",
+                    base / "index.tsx",
+                ]
+            )
+    for candidate in candidates:
+        try:
+            rel = candidate.relative_to(frontend_dir).as_posix()
+        except ValueError:
+            continue
+        if rel in source_set:
+            return True
+    return False
+
+
+def _frontend_test_stem(filename: str) -> str:
+    if filename.endswith(".test.tsx"):
+        return filename[: -len(".test.tsx")]
+    if filename.endswith(".test.ts"):
+        return filename[: -len(".test.ts")]
+    return filename
+
+
+def frontend_test_files_importing_sources(sources: list[str], frontend_dir: Path = FRONTEND) -> list[str]:
+    """Frontend ``*.test.ts(x)`` files matching any source file in ``sources``.
+
+    Matches via resolved relative imports (including ``vi.mock`` and dynamic
+    ``import()``) or colocated stem match (``Foo.tsx`` -> ``Foo.test.tsx`` /
+    ``Foo.*.test.tsx``, including ``__tests__/``).
+    """
+    source_set = set(sources)
+    if not source_set or not frontend_dir.is_dir():
+        return []
+    stems_by_dir: dict[Path, set[str]] = {}
+    for rel in source_set:
+        src_path = Path(rel)
+        stems_by_dir.setdefault(src_path.parent, set()).add(src_path.stem)
+    matched: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(frontend_dir):
+        dirnames[:] = sorted(name for name in dirnames if name != "node_modules" and not name.startswith("."))
+        for filename in sorted(filenames):
+            if not filename.endswith((".test.ts", ".test.tsx")):
+                continue
+            test_path = Path(dirpath) / filename
+            rel_path = test_path.relative_to(frontend_dir)
+            test_stem = _frontend_test_stem(filename)
+            candidate_dirs = [rel_path.parent]
+            if rel_path.parent.name == "__tests__":
+                candidate_dirs.append(rel_path.parent.parent)
+            stem_hit = any(
+                test_stem == stem or test_stem.startswith(f"{stem}.")
+                for directory in candidate_dirs
+                for stem in stems_by_dir.get(directory, ())
+            )
+            if stem_hit:
+                matched.append(rel_path.as_posix())
+                continue
+            try:
+                content = test_path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if any(
+                _resolve_relative_ts_import(test_path, match.group(1), source_set, frontend_dir)
+                for match in FRONTEND_IMPORT_SPECIFIER.finditer(content)
+            ):
+                matched.append(rel_path.as_posix())
+    return sorted(matched)
 
 
 def invocations_for(files: list[str], *, quiet: bool = False) -> list[tuple[str, list[str]]]:
@@ -355,7 +509,8 @@ def lane_classify(args: argparse.Namespace) -> int:
 
 
 def plan_stress(files: list[str], *, runs: int, contention: int, budget_seconds: float,
-                durations: dict[str, float]) -> tuple[list[str], list[tuple[str, float]], float]:
+                durations: dict[str, float], plain_batched: bool = False
+                ) -> tuple[list[str], list[tuple[str, float]], float]:
     """Choose files cheapest first within the budget.
 
     Cost per file = runs x (measured duration x (contention + 1) + start-up per
@@ -382,12 +537,12 @@ def plan_stress(files: list[str], *, runs: int, contention: int, budget_seconds:
     selected: list[str] = []
     skipped: list[tuple[str, float]] = []
     estimate = 0.0
-    plain_batched = False
+    batched = plain_batched
     remaining = list(unique_files)
     while remaining:
-        remaining.sort(key=lambda item: (cost(item, plain_batched=plain_batched), item))
+        remaining.sort(key=lambda item: (cost(item, plain_batched=batched), item))
         path = remaining.pop(0)
-        item_cost = cost(path, plain_batched=plain_batched)
+        item_cost = cost(path, plain_batched=batched)
         if estimate + item_cost > budget_seconds:
             # Record standalone cost since the warning suggests rerunning this file alone.
             skipped.append((path, cost(path, plain_batched=False)))
@@ -395,8 +550,13 @@ def plan_stress(files: list[str], *, runs: int, contention: int, budget_seconds:
         selected.append(path)
         estimate += item_cost
         if is_plain(path):
-            plain_batched = True
+            batched = True
     return selected, skipped, estimate
+
+
+def _is_plain_backend_test(path: str) -> bool:
+    entries = invocations_for([path], quiet=True)
+    return len(entries) == 1 and entries[0] == (path, [path])
 
 
 def lane_stress(args: argparse.Namespace) -> int:
@@ -405,14 +565,38 @@ def lane_stress(args: argparse.Namespace) -> int:
     # of --deadline-minutes, which sits below the CI job timeout.
     deadline = started_at + args.deadline_minutes * 60
     runs_deadline = deadline - args.classify_reserve_minutes * 60
-    files = list(args.files) or changed_test_files(args.base)
-    if not files:
+    budget_seconds = args.budget_minutes * 60
+    durations = load_measured_durations()
+    if args.files:
+        direct_files = list(args.files)
+        source_files: list[str] = []
+    else:
+        direct_files = changed_test_files(args.base)
+        direct_set = set(direct_files)
+        source_modules = changed_source_modules(args.base)
+        source_files = [
+            path for path in test_files_importing_modules(source_modules) if path not in direct_set
+        ]
+        log(f"direct changed backend test file(s): {', '.join(direct_files) or 'none'}")
+        if source_modules:
+            log(f"changed backend source module(s): {', '.join(source_modules)}")
+            log(f"source-affected backend test file(s): {', '.join(source_files) or 'none'}")
+    if not direct_files and not source_files:
         log(f"no backend test file changed since {args.base}; nothing to stress")
         return 0
-    selected, skipped, estimate = plan_stress(
-        files, runs=args.runs, contention=args.contention, budget_seconds=args.budget_minutes * 60,
-        durations=load_measured_durations(),
+    direct_selected, direct_skipped, direct_estimate = plan_stress(
+        direct_files, runs=args.runs, contention=args.contention, budget_seconds=budget_seconds,
+        durations=durations,
     )
+    already_batched = any(_is_plain_backend_test(path) for path in direct_selected)
+    source_selected, source_skipped, source_estimate = plan_stress(
+        source_files, runs=args.runs, contention=args.contention,
+        budget_seconds=max(0.0, budget_seconds - direct_estimate),
+        durations=durations, plain_batched=already_batched,
+    )
+    selected = [*direct_selected, *source_selected]
+    skipped = [*direct_skipped, *source_skipped]
+    estimate = direct_estimate + source_estimate
     for path, cost in skipped:
         summary(f"NOT STRESSED {path}: estimated {cost / 60:.0f} min for {args.runs} runs, over the "
                 f"{args.budget_minutes}-minute stress budget; it still runs once in its shard. "
@@ -492,16 +676,18 @@ def frontend_file_seconds(path: str, frontend: Path = FRONTEND) -> float:
 
 
 def plan_frontend_stress(files: list[str], *, runs: int, contention: int, budget_seconds: float,
-                         seconds: dict[str, float]) -> tuple[list[str], list[tuple[str, float]], float]:
+                         seconds: dict[str, float], include_startup: bool = True
+                         ) -> tuple[list[str], list[tuple[str, float]], float]:
     """Choose frontend files cheapest first within the budget.
 
     Every run is one vitest process for all chosen files, so start-up is
-    charged once per run; each file costs runs x (estimate x (contention + 1)).
+    charged once per run (unless ``include_startup=False`` when extending an
+    already-funded batch); each file costs runs x (estimate x (contention + 1)).
     A file whose own cost does not fit is never admitted, even first.
     Returns (selected, [(skipped, cost)], estimated seconds).
     """
     slowdown = contention + 1
-    startup = CONTENDED_STARTUP_SECONDS * runs
+    startup = CONTENDED_STARTUP_SECONDS * runs if include_startup else 0.0
 
     def cost(path: str) -> float:
         return seconds[path] * slowdown * runs
@@ -528,13 +714,17 @@ def vitest_timeouts(config_text: str) -> tuple[int, int]:
 
 
 def vitest_command(files: list[str], *, frontend: Path, test_timeout_ms: int, hook_timeout_ms: int,
-                   scale: int) -> list[str]:
+                   scale: int, seed: int | None = None) -> list[str]:
     """One run: one vitest process, one worker as in CI, no retries, and the
     per-test timeouts scaled with contention so they stay liveness bounds.
+    When ``seed`` is given, Vitest runs tests in that seeded random order.
     Timeouts the tests set for themselves (``waitFor`` and the like) are not
     touched: those are what this lane is meant to catch."""
-    return [str(frontend / "node_modules" / ".bin" / "vitest"), "run", "--maxWorkers=1", "--retry=0",
-            f"--testTimeout={test_timeout_ms * scale}", f"--hookTimeout={hook_timeout_ms * scale}", *files]
+    command = [str(frontend / "node_modules" / ".bin" / "vitest"), "run", "--maxWorkers=1", "--retry=0",
+               f"--testTimeout={test_timeout_ms * scale}", f"--hookTimeout={hook_timeout_ms * scale}"]
+    if seed is not None:
+        command += ["--sequence.shuffle", f"--sequence.seed={seed}"]
+    return [*command, *files]
 
 
 def run_vitest(command: list[str], *, cwd: Path, timeout: float) -> int:
@@ -559,15 +749,40 @@ def run_vitest(command: list[str], *, cwd: Path, timeout: float) -> int:
 def lane_stress_frontend(args: argparse.Namespace) -> int:
     started_at = time.monotonic()
     deadline = started_at + args.deadline_minutes * 60
+    budget_seconds = args.budget_minutes * 60
     frontend = Path(args.frontend_dir)
-    files = list(args.files) or changed_frontend_test_files(args.base)
-    if not files:
+    if args.files:
+        direct_files = list(args.files)
+        source_files: list[str] = []
+    else:
+        direct_files = changed_frontend_test_files(args.base)
+        direct_set = set(direct_files)
+        changed_sources = changed_frontend_source_files(args.base)
+        source_files = [
+            path for path in frontend_test_files_importing_sources(changed_sources, frontend)
+            if path not in direct_set
+        ]
+        log(f"direct changed frontend test file(s): {', '.join(direct_files) or 'none'}")
+        if changed_sources:
+            log(f"changed frontend source file(s): {', '.join(changed_sources)}")
+            log(f"source-affected frontend test file(s): {', '.join(source_files) or 'none'}")
+    if not direct_files and not source_files:
         log(f"no frontend test file changed since {args.base}; nothing to stress")
         return 0
-    selected, skipped, estimate = plan_frontend_stress(
-        files, runs=args.runs, contention=args.contention, budget_seconds=args.budget_minutes * 60,
-        seconds={path: frontend_file_seconds(path, frontend) for path in files},
+    direct_seconds = {path: frontend_file_seconds(path, frontend) for path in direct_files}
+    direct_selected, direct_skipped, direct_estimate = plan_frontend_stress(
+        direct_files, runs=args.runs, contention=args.contention, budget_seconds=budget_seconds,
+        seconds=direct_seconds,
     )
+    source_seconds = {path: frontend_file_seconds(path, frontend) for path in source_files}
+    source_selected, source_skipped, source_estimate = plan_frontend_stress(
+        source_files, runs=args.runs, contention=args.contention,
+        budget_seconds=max(0.0, budget_seconds - direct_estimate),
+        seconds=source_seconds, include_startup=not direct_selected,
+    )
+    selected = [*direct_selected, *source_selected]
+    skipped = [*direct_skipped, *source_skipped]
+    estimate = direct_estimate + source_estimate
     for path, cost in skipped:
         summary(f"NOT STRESSED frontend/{path}: estimated {cost / 60:.0f} min for {args.runs} runs, over the "
                 f"{args.budget_minutes}-minute frontend stress budget; it still runs once in frontend-tests. "
@@ -578,15 +793,18 @@ def lane_stress_frontend(args: argparse.Namespace) -> int:
     config = frontend / "vite.config.ts"
     test_ms, hook_ms = vitest_timeouts(config.read_text(encoding="utf-8") if config.is_file() else "")
     scale = args.contention + 1
-    command = vitest_command(selected, frontend=frontend, test_timeout_ms=test_ms, hook_timeout_ms=hook_ms,
-                             scale=scale)
-    log(f"stressing {len(selected)} frontend file(s), {args.runs} runs, each a fresh vitest process with no "
+    base_seed = args.seed if args.seed is not None else random.SystemRandom().randrange(1, 2**31)
+    log(f"stressing {len(selected)} frontend file(s), {args.runs} runs, base seed {base_seed} "
+        f"(replay one run with --sequence.shuffle --sequence.seed=<base+run>), each a fresh vitest process with no "
         f"retries; per-test timeout {test_ms * scale} ms ({test_ms} x {scale}); estimated {estimate / 60:.0f} min: "
         f"{', '.join(selected)}")
     stopped = False
     completed_runs = 0
     with cpu_contention(args.contention):
         for run in range(1, args.runs + 1):
+            seed = base_seed + run
+            command = vitest_command(selected, frontend=frontend, test_timeout_ms=test_ms, hook_timeout_ms=hook_ms,
+                                     scale=scale, seed=seed)
             remaining = deadline - time.monotonic()
             if remaining < 60:
                 stopped = True
@@ -594,7 +812,7 @@ def lane_stress_frontend(args: argparse.Namespace) -> int:
             cut_by_deadline = remaining < args.run_timeout_seconds
             began = time.perf_counter()
             code = run_vitest(command, cwd=frontend, timeout=min(args.run_timeout_seconds, remaining))
-            log(f"run {run}/{args.runs} -> {code} ({time.perf_counter() - began:.1f}s)")
+            log(f"run {run}/{args.runs} seed {seed} -> {code} ({time.perf_counter() - began:.1f}s)")
             if code == 124 and cut_by_deadline:
                 # Killed by the lane's own deadline, not the run's bound: this
                 # run did not happen; it is not a failure.
@@ -605,8 +823,8 @@ def lane_stress_frontend(args: argparse.Namespace) -> int:
                 how = (f"killed after {args.run_timeout_seconds} s without finishing" if code == 124
                        else f"vitest exit {code}")
                 summary(f"FRONTEND STRESS FAILED on run {run} of {args.runs} ({how}), after {completed_runs} "
-                        f"passing run(s); the vitest output above that run's line shows the failing test. "
-                        f"Files: {', '.join(selected)}")
+                        f"passing run(s) (replay: --sequence.shuffle --sequence.seed={seed}); the vitest output "
+                        f"above that run's line shows the failing test. Files: {', '.join(selected)}")
                 return 1
             completed_runs = run
     if stopped:
@@ -727,6 +945,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     frontend.add_argument("--frontend-dir", default=str(FRONTEND))
     frontend.add_argument("--runs", type=int, default=20)
     frontend.add_argument("--contention", type=int, default=2, help="busy processes per core")
+    frontend.add_argument("--seed", type=int, default=None, help="base seed; run N uses base+N")
     frontend.add_argument("--budget-minutes", type=int, default=30,
                           help="estimated stress time the chosen files may use")
     frontend.add_argument("--deadline-minutes", type=int, default=45,

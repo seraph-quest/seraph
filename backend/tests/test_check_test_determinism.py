@@ -294,7 +294,8 @@ def test_clock_compare_follows_names_in_scope(tmp_path: Path) -> None:
             assert len([1]) == 1
     """})
     # record == {...} receives a clock value but is not a clock comparison.
-    assert found == {"backend/tests/test_a.py": {"clock-compare": 4}}
+    # The two deadline setups (monotonic() + 5, loop.time() + 1) also trigger short-deadline.
+    assert found == {"backend/tests/test_a.py": {"clock-compare": 4, "short-deadline": 2}}
 
 
 def test_isolation_and_process_rules(tmp_path: Path) -> None:
@@ -379,6 +380,103 @@ def test_realtime_marker_with_reason_is_the_only_exemption(tmp_path: Path) -> No
     # Each realtime marker is itself ratcheted.
     assert found == {"backend/tests/test_a.py": {"sleep": 1, "realtime": 2},
                      "backend/tests/test_b.py": {"realtime": 1}}
+
+
+def test_short_deadline_rules(tmp_path: Path) -> None:
+    found = counts(tmp_path, {"test_a.py": """
+        import time
+        from datetime import datetime, timedelta, timezone
+        from time import monotonic
+
+        module_now = time.time()
+
+        def test_flagged(fake_clock):
+            a = time.time() + 0.5
+            b = monotonic() + 3
+            c = 0.5 + time.monotonic()
+            d = time.time_ns() + 500_000_000
+            e = datetime.now(timezone.utc) + timedelta(seconds=1)
+            f = datetime.now(timezone.utc) + timedelta(milliseconds=20)
+            now = time.time()
+            g = now + 0.5
+            now_ns = time.perf_counter_ns()
+            h = now_ns + 500_000_000
+            return (a, b, c, d, e, f, g, h)
+
+        def test_not_flagged(fake_clock, clock, d):
+            a = fake_clock.time() + 0.5
+            b = clock.monotonic() + 1
+            c = time.time() + 60
+            e = time.time_ns() + 60_000_000_000
+            f = datetime.now() + timedelta(minutes=5)
+            g = datetime.now() - timedelta(seconds=1)
+            h = datetime.now() + timedelta(seconds=0)
+            i = datetime.now() + timedelta(seconds=-1)
+            j = time.time() + True
+            k = max(0, d - datetime.now()) + 0.05
+            now = time.time()
+            remaining = d - now
+            m = remaining + 0.5
+            return (a, b, c, e, f, g, h, i, j, k, m)
+
+        def test_param_shadows_module_now(module_now):
+            return module_now + 0.5
+
+        def test_other_func_tainted():
+            local_now = datetime.now(timezone.utc)
+            return local_now
+
+        def test_local_fake_clock_not_leaked_from_sibling(fake_clock):
+            local_now = fake_clock.now(timezone.utc)
+            return local_now + timedelta(milliseconds=250)
+
+        def test_shadow_module_now_with_fake_clock(fake_clock):
+            module_now = fake_clock.time()
+            return module_now + 0.5
+
+        def test_default_evaluated_in_enclosing_scope(module_now, d=module_now + 0.5):
+            return module_now + 0.5
+
+        def test_shadow_via_other_bindings(items, ctx, pair):
+            for module_now in items:
+                _ = module_now + 0.5
+            with ctx() as module_now:
+                _ = module_now + 0.5
+            module_now, _other = pair
+            _ = module_now + 0.5
+            try:
+                pass
+            except Exception as module_now:
+                _ = module_now + 0.5
+
+        def test_augassign_short_deadline():
+            deadline = time.time()
+            deadline += 0.5
+            return deadline
+
+        class ClassScope:
+            module_now = fake_clock.time()
+            class_val = module_now + 0.5
+
+            def method_sees_module_now(self):
+                return module_now + 0.5
+    """})
+    # 8 from test_flagged + 1 default arg (test_default_evaluated_in_enclosing_scope)
+    # + 1 AugAssign (test_augassign_short_deadline) + 1 method seeing module_now past ClassScope.
+    assert found == {"backend/tests/test_a.py": {"short-deadline": 11}}
+
+
+def test_short_deadline_is_exempt_under_realtime_marker(tmp_path: Path) -> None:
+    found = counts(tmp_path, {"test_a.py": """
+        import time
+        import pytest
+
+        @pytest.mark.realtime(reason="real timer behavior")
+        def test_exempt():
+            deadline = time.monotonic() + 0.5
+            return deadline
+    """})
+    assert found == {"backend/tests/test_a.py": {"realtime": 1}}
 
 
 def test_realtime_exempts_only_timing_categories(tmp_path: Path) -> None:

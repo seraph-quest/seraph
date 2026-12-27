@@ -17,6 +17,7 @@ tests/test_coach_conversation_route_1474.py
 tests/test_coach_phone_turn_1478.py
 tests/test_cordis_board_worker_turns.py
 tests/test_cross_area_reads.py
+tests/test_determinism_lanes.py
 tests/test_docs_contract.py
 tests/test_effective_grants.py
 tests/test_epic_736_health_receipt.py

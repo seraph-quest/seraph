@@ -27,6 +27,8 @@ export interface ChatMessage {
   recoveryAction?: string;
   /** Settings section the error's "Open Settings" button opens. */
   settingsSection?: SettingsSectionId;
+  /** ADR-042 plaintext stream receipt verification state. */
+  verificationState?: string | null;
 }
 
 export type ChatUISection =
@@ -73,6 +75,8 @@ export interface WSResponse {
   settings_section?: string | null;
   /** The agent loop serving the turn, on the receipt frame (#1280). */
   chat_loop?: string | null;
+  /** ADR-042 incremental plaintext SSE stream verification state. */
+  verification_state?: string | null;
   options?: string[];
   urgency?: number;
   intervention_type?: string;

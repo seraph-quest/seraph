@@ -368,8 +368,8 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     expect(screen.queryByText(/NaN%/)).not.toBeInTheDocument();
     expect(screen.getByText("Finish Tauri NSPanel HUD")).toBeInTheDocument();
 
-    // Clicking Start Check-In routes to Sanctum single chat rather than opening a second input.
-    fireEvent.click(screen.getByRole("button", { name: /Start Check-In in Sanctum/i }));
+    // Clicking Start Check-In routes to Chat single thread rather than opening a second input.
+    fireEvent.click(screen.getByRole("button", { name: /Start Check-In in Chat/i }));
     await waitFor(() => {
       expect(screen.getByTestId("sanctum-view")).toBeInTheDocument();
     });
@@ -486,7 +486,7 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
     expect(clearVoiceError).toHaveBeenCalledTimes(2);
 
-    const pwInput = screen.getByLabelText("Sanctum Operator Password");
+    const pwInput = screen.getByLabelText("Operator Password");
     fireEvent.change(pwInput, { target: { value: "secret-pass" } });
     fireEvent.submit(pwInput.closest("form")!);
     await waitFor(() => {
@@ -799,8 +799,26 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     rerender(<SeraphPixelApp bridge={bridge} mode="hud" />);
     fireEvent.click(screen.getByRole("button", { name: "Review in Settings" }));
     await waitFor(() => {
-      expect(expandToConsole).toHaveBeenCalledWith(RpgView.Armory);
+      expect(expandToConsole).toHaveBeenCalledWith(RpgView.Sanctum);
     });
+    expect(expandToConsole).not.toHaveBeenCalledWith(RpgView.Armory);
+
+    // Digest-bearing approval must never POST {} to /approve
+    snapshot.messages = [
+      {
+        id: "apr-msg-3",
+        kind: MessageKind.Approval,
+        content: "Write file?",
+        timestamp: 1_700_000_005_000,
+        approvalId: "apr-3",
+        toolName: "custom.write",
+        payloadDigest: "a".repeat(64),
+        riskLevel: "high",
+      },
+    ];
+    rerender(<SeraphPixelApp bridge={bridge} mode="hud" />);
+    expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Review in Settings" })).toBeInTheDocument();
   });
 
   it("renders Sanctum TTS banner, proactive/clarification cards, and user bubble edit-retry", async () => {
@@ -897,7 +915,7 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     expect(screen.queryByRole("button", { name: "Deny" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Review in Settings" }));
     await waitFor(() => {
-      expect(expandToConsole).toHaveBeenCalledWith(RpgView.Armory);
+      expect(expandToConsole).toHaveBeenCalledWith(RpgView.Sanctum);
     });
     unmountHud();
 

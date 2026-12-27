@@ -878,7 +878,7 @@ export function ArmoryView({
             setStarterPackMessage(
               cleanMessage
                 ? `Approval required before activating ${pack.label}: ${cleanMessage}`
-                : `Approval required before activating ${pack.label}. Review the pending request in Sanctum, then try again.`,
+                : `Approval required before activating ${pack.label}. Review the pending request in Chat, then try again.`,
             );
             return;
           }

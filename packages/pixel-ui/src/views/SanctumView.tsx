@@ -10,6 +10,7 @@ import {
   MessageKind,
   PixelIconName,
   SettingsSection,
+  StreamVerificationState,
   type ActionApprovalDecisionOptions,
   type CapturePreview,
   type OfflineVoiceDraft,
@@ -140,6 +141,19 @@ const QUICK_START_PROMPTS: ReadonlyArray<{ label: string; prompt: string }> = [
   { label: "What do you remember?", prompt: "Summarize what you currently remember about my priorities and preferences." },
   { label: "Plan my week", prompt: "Help me shape a realistic plan for this week based on my active goals." },
 ];
+
+function renderVerificationBadge(state?: StreamVerificationState | string | null) {
+  switch (state) {
+    case StreamVerificationState.UnverifiedStream:
+      return <PixelBadge tone={BadgeTone.NeedsYou}>Unverified stream</PixelBadge>;
+    case StreamVerificationState.ReceiptVerified:
+      return <PixelBadge tone={BadgeTone.Ready}>Receipt verified</PixelBadge>;
+    case StreamVerificationState.ReceiptFailed:
+      return <PixelBadge tone={BadgeTone.Blocked}>Verification failed — retracted</PixelBadge>;
+    default:
+      return null;
+  }
+}
 
 export function SanctumView({
   bridge,
@@ -897,7 +911,7 @@ export function SanctumView({
           <div className="px-composer-row">
             <PixelInput
               type="password"
-              aria-label="Sanctum Operator Password"
+              aria-label="Operator Password"
               placeholder="Operator password..."
               value={inlinePassword}
               onChange={(e) => setInlinePassword(e.target.value)}
@@ -1353,6 +1367,11 @@ export function SanctumView({
                   <header className="px-msg-meta px-label">
                     <span>{msg.kind === MessageKind.User ? "Operator" : msg.kind === MessageKind.Error ? "Blocked" : "Seraph"}</span>
                     <div className="px-row-gap">
+                      {msg.kind === MessageKind.Agent && msg.verificationState ? (
+                        <span data-testid="stream-verification-badge">
+                          {renderVerificationBadge(msg.verificationState)}
+                        </span>
+                      ) : null}
                       {msg.kind === MessageKind.User && !snapshot.busy && !isVoiceActive && !isEditingThis ? (
                         <PixelButton
                           variant={ButtonVariant.Ghost}

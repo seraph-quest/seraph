@@ -1,11 +1,14 @@
 import {
   AudioOwnership,
   CompanionState,
+  DEFAULT_EDGE_STATUS,
   HostPlatform,
   MessageKind,
   SettingsSection,
   ThemeMode,
   type ChatSnapshot,
+  type EdgeRuntimeStatus,
+  type HudConfig,
   type PixelMessage,
   type RuntimeStatusSummary,
   type SeraphHostBridge,
@@ -111,7 +114,55 @@ function mapMessage(msg: ChatMessage): PixelMessage {
     code: msg.code,
     recoveryAction: msg.recoveryAction,
     settingsSection: msg.settingsSection,
+    verificationState: msg.verificationState ?? null,
   };
+}
+
+const WEB_SETUP_COMPLETED_STORAGE_KEY = "seraph.web.setup_completed";
+
+function readWebSetupCompleted(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(WEB_SETUP_COMPLETED_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function writeWebSetupCompleted(completed: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(WEB_SETUP_COMPLETED_STORAGE_KEY, completed ? "true" : "false");
+  } catch {
+    // Storage unavailable (private/restricted context).
+  }
+}
+
+function modelFabricHasConfiguredSlot(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object") return false;
+  const data = payload as {
+    own_server?: {
+      status?: string;
+      slots?: Record<string, { enabled?: boolean; status?: string } | null | undefined>;
+    } | null;
+    near_tee?: {
+      status?: string;
+      slots?: Record<string, { enabled?: boolean; status?: string } | null | undefined>;
+    } | null;
+  };
+  const checkSlots = (slots?: Record<string, { enabled?: boolean; status?: string } | null | undefined>) =>
+    Boolean(
+      slots
+      && Object.values(slots).some(
+        (slot) => slot && (slot.status === "ready" || slot.enabled === true),
+      ),
+    );
+  return (
+    data.own_server?.status === "ready"
+    || data.near_tee?.status === "ready"
+    || checkSlots(data.own_server?.slots)
+    || checkSlots(data.near_tee?.slots)
+  );
 }
 
 export function createPixelWebBridge(depsRef: { current: WebBridgeDeps }): {
@@ -341,6 +392,51 @@ export function createPixelWebBridge(depsRef: { current: WebBridgeDeps }): {
     openSettings: (section?: SettingsSection | string, focusTarget?: string) => {
       depsRef.current.onOpenSettings?.(section, focusTarget);
       useChatStore.getState().setSettingsPanelOpen(true);
+    },
+
+    getEdgeStatus: async (): Promise<EdgeRuntimeStatus> => {
+      let setupCompleted = readWebSetupCompleted();
+      if (!setupCompleted) {
+        try {
+          const resp = await apiFetch(`${API_URL}/api/settings/model-fabric`, {
+            cache: "no-store",
+          });
+          if (resp.ok) {
+            const payload = await resp.json().catch(() => null);
+            if (modelFabricHasConfiguredSlot(payload)) {
+              setupCompleted = true;
+            }
+          }
+        } catch {
+          // Leave setupCompleted false when readiness cannot be verified.
+        }
+      }
+      return {
+        ...DEFAULT_EDGE_STATUS,
+        platform: HostPlatform.Web,
+        audioOwnership: AudioOwnership.WebFallback,
+        backendOrigin: typeof window !== "undefined" ? window.location.origin : "",
+        setupCompleted,
+        hasOperatorSession: true,
+      };
+    },
+
+    updateHudConfig: async (config: Partial<HudConfig>): Promise<EdgeRuntimeStatus> => {
+      if (typeof config.setupCompleted === "boolean") {
+        writeWebSetupCompleted(config.setupCompleted);
+      }
+      const next: EdgeRuntimeStatus = {
+        ...DEFAULT_EDGE_STATUS,
+        platform: HostPlatform.Web,
+        audioOwnership: AudioOwnership.WebFallback,
+        backendOrigin: typeof window !== "undefined" ? window.location.origin : "",
+        setupCompleted: readWebSetupCompleted(),
+        hasOperatorSession: true,
+      };
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("seraph:config-changed"));
+      }
+      return next;
     },
   };
 

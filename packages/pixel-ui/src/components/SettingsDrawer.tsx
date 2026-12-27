@@ -5,6 +5,8 @@ import {
   FrameVariant,
   PixelIconName,
   SettingsSection,
+  type ActionApprovalCardPayload,
+  type ActionApprovalDecisionOptions,
   type AuditEventItem,
   type EffectiveGrantItem,
   type PairedDeviceItem,
@@ -19,6 +21,7 @@ import {
 } from "../lib/humanErrors";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon, PixelTabs } from "./primitives";
 import { AccountRecoverySection } from "./AccountRecoverySection";
+import { ActionApprovalCard } from "./ActionApprovalCard";
 import { CheckupPanel } from "./CheckupPanel";
 import { ConnectorsTab } from "./ConnectorsTab";
 import { DedicatedBrowserProfileCard } from "./DedicatedBrowserProfileCard";
@@ -482,15 +485,35 @@ export function SettingsDrawer({
     }
   };
 
-  const handleApprovalDecision = async (approvalId: string, action: "approve" | "deny") => {
+  const handleApprovalDecision = async (
+    approvalId: string,
+    action: "approve" | "deny",
+    expectedPayloadDigest?: string,
+    options?: ActionApprovalDecisionOptions,
+  ) => {
     setBusyKey(`approval:${approvalId}`);
     setError(null);
     setStatusMessage(null);
     try {
+      const requestBody: Record<string, unknown> = {};
+      if (action === "approve") {
+        if (expectedPayloadDigest) {
+          requestBody.payload_digest = expectedPayloadDigest;
+        }
+        if (options?.activateSessionGrant) {
+          requestBody.activate_session_grant = true;
+          if (options.allowedActions && options.allowedActions.length > 0) {
+            requestBody.allowed_actions = options.allowedActions;
+          }
+          if (options.noteVaultRoot?.trim()) {
+            requestBody.note_vault_root = options.noteVaultRoot.trim();
+          }
+        }
+      }
       const resp = await bridge.apiFetch(`/api/approvals/${encodeURIComponent(approvalId)}/${action}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
+        body: JSON.stringify(requestBody),
       });
       if (!resp.ok) {
         setError(await readErrorMessage(resp, `Failed to ${action} approval`));
@@ -796,9 +819,38 @@ export function SettingsDrawer({
               ) : (
                 <ul className="px-list">
                   {pendingApprovals.map((item) => {
+                    const card: ActionApprovalCardPayload | null = item.action_approval_card ?? null;
+                    if (card) {
+                      return (
+                        <li key={item.id} className="px-list-item">
+                          <ActionApprovalCard
+                            card={card}
+                            busy={busyKey === `approval:${item.id}`}
+                            mobileLocked={false}
+                            onApprove={(approvedCard, options) =>
+                              void handleApprovalDecision(
+                                approvedCard.approval_id,
+                                "approve",
+                                approvedCard.payload_digest,
+                                options,
+                              )
+                            }
+                            onDiscard={(discardedCard) =>
+                              void handleApprovalDecision(discardedCard.approval_id, "deny")
+                            }
+                          />
+                        </li>
+                      );
+                    }
+                    const requiresDigest =
+                      Boolean(item.payload_digest)
+                      || Boolean(item.expected_payload_digest)
+                      || item.require_exact_payload_digest === true;
                     const isProtected =
                       item.tool_name === "connector.send"
-                      || item.tool_name === "browser.forgejo-forms.v1";
+                      || item.tool_name === "governed_write.execute"
+                      || item.tool_name === "browser.forgejo-forms.v1"
+                      || requiresDigest;
                     return (
                       <li key={item.id} className="px-list-item">
                         <div className="px-row-between">
@@ -808,7 +860,7 @@ export function SettingsDrawer({
                         {item.summary ? <div className="px-muted">{item.summary}</div> : null}
                         {isProtected ? (
                           <div className="px-muted">
-                            Protected literal/payload review is required on the web Settings panel before approving this action.
+                            Exact payload review is required before approving this action.
                           </div>
                         ) : null}
                         <div className="px-row-gap">

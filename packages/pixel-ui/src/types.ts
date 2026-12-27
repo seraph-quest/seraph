@@ -211,6 +211,12 @@ export interface ActionApprovalCardPayload {
   reversible: boolean;
 }
 
+export enum StreamVerificationState {
+  UnverifiedStream = "unverified_stream",
+  ReceiptVerified = "receipt_verified",
+  ReceiptFailed = "receipt_failed",
+}
+
 export interface PixelMessage {
   id: string;
   kind: MessageKind;
@@ -225,6 +231,10 @@ export interface PixelMessage {
   riskTier?: WriteRiskTier;
   actionKind?: string;
   requiredPermissions?: string[];
+  payloadDigest?: string | null;
+  expectedPayloadDigest?: string | null;
+  requireExactPayloadDigest?: boolean;
+  verificationState?: StreamVerificationState | string | null;
   question?: string;
   reason?: string | null;
   options?: string[];
@@ -246,6 +256,9 @@ export interface PendingApprovalItem {
   risk_tier?: WriteRiskTier;
   grant_scope?: GrantScope;
   action_kind?: string;
+  payload_digest?: string | null;
+  expected_payload_digest?: string | null;
+  require_exact_payload_digest?: boolean;
   action_approval_card?: ActionApprovalCardPayload | null;
 }
 

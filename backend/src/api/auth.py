@@ -1,3 +1,4 @@
+import asyncio
 from sqlalchemy.exc import SQLAlchemyError
 from fastapi import APIRouter, HTTPException, Request, Response
 from datetime import datetime, timezone
@@ -15,6 +16,7 @@ from src.auth.service import (
     reset_login_throttle_for_tests,
     revoke_session,
     verify_secret,
+    write_local_auth_secret_hash,
 )
 
 router = APIRouter()
@@ -73,6 +75,29 @@ class LoginRequest(BaseModel):
     start_new_scope: bool = False
 
 
+class BootstrapLocalSecretRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    password: str = Field(min_length=12, max_length=1024)
+
+
+_BOOTSTRAP_PROXY_HEADERS: tuple[str, ...] = (
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-real-ip",
+)
+
+
+def _is_strict_loopback_peer(host: str | None) -> bool:
+    if not host:
+        return False
+    try:
+        addr = ipaddress.ip_address(host.strip())
+    except ValueError:
+        return False
+    return str(addr) in {"127.0.0.1", "::1"}
+
+
 def _continuity_cookie_name():
     return settings.operator_auth_cookie_name + "_continuity"
 
@@ -120,6 +145,41 @@ def _operator_payload(operator) -> dict:
         "ownership_recovery_action": operator.ownership_recovery_action,
         "operator_identity_id": operator.operator_identity_id,
     }
+
+
+@router.post("/bootstrap-local-secret")
+async def bootstrap_local_secret(
+    payload: BootstrapLocalSecretRequest,
+    response: Response,
+    request: Request,
+):
+    """Fail-closed first-run local password bootstrap on direct loopback only."""
+    if local_no_login_active():
+        raise HTTPException(status_code=409, detail={"code": "local_no_login_active"})
+    if auth_enabled():
+        raise HTTPException(status_code=409, detail={"code": "auth_already_configured"})
+    peer_host = request.client.host if request.client else None
+    has_proxy_header = any(header in request.headers for header in _BOOTSTRAP_PROXY_HEADERS)
+    if not _is_strict_loopback_peer(peer_host) or has_proxy_header:
+        raise HTTPException(status_code=403, detail={"code": "bootstrap_loopback_only"})
+    try:
+        await asyncio.to_thread(write_local_auth_secret_hash, payload.password)
+    except AuthFailure as exc:
+        status = 409 if exc.code == "auth_already_configured" else 500
+        raise HTTPException(status_code=status, detail={"code": exc.code}) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail={"code": "bootstrap_storage_unavailable"}) from exc
+    try:
+        token, operator = await create_session()
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail={"code": "ownership_storage_unavailable"}) from exc
+    except AuthFailure as exc:
+        raise HTTPException(status_code=500, detail={"code": exc.code}) from exc
+    if operator._continuity_token:
+        _set_continuity_cookie(response, operator._continuity_token)
+    _set_cookie(response, token, absolute_expires_at=operator.absolute_expires_at)
+    response.headers["Cache-Control"] = "no-store"
+    return _operator_payload(operator)
 
 
 @router.post("/login")

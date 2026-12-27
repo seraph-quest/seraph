@@ -424,7 +424,7 @@ export function LocalModelPackCard({
   return (
     <PixelFrame variant={FrameVariant.Gold} className="px-editor-card" data-testid="local-model-pack-card">
       <div className="px-row-between">
-        <strong className="px-label">Opt-In Local Model Pack &amp; CPU Embeddings (ADR-040 D2)</strong>
+        <strong className="px-label">Opt-In Local Model Pack &amp; CPU Embeddings</strong>
         <PixelButton
           variant={ButtonVariant.Ghost}
           disabled={loading || busyKey !== null}
@@ -433,6 +433,12 @@ export function LocalModelPackCard({
           <span>Refresh</span>
         </PixelButton>
       </div>
+      <details>
+        <summary className="px-muted" style={{ cursor: "pointer" }}>Technical details</summary>
+        <div className="px-muted">
+          SHA-256 verified local model packs and CPU embeddings (ADR-040 D2).
+        </div>
+      </details>
 
       <div className="px-muted" data-testid="local-model-pack-default-notice">
         NEAR AI stays default with slots disabled — local packs are opt-in only, verified by reviewed SHA-256 manifests, with zero silent fallback to NEAR AI.

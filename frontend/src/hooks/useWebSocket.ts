@@ -79,11 +79,15 @@ export type StreamingMessageState = { id: string; sessionId: string | null; cont
 export function reduceAssistantDelta(
   messages: ChatMessage[],
   current: StreamingMessageState,
-  data: Pick<WSResponse, "content" | "session_id">,
+  data: Pick<WSResponse, "content" | "session_id" | "verification_state">,
   id: string,
   timestamp: number,
 ): { messages: ChatMessage[]; streaming: NonNullable<StreamingMessageState> } {
   const sessionId = data.session_id || null;
+  const verificationPatch =
+    typeof data.verification_state === "string"
+      ? { verificationState: data.verification_state }
+      : {};
   if (!current || current.sessionId !== sessionId) {
     return {
       streaming: { id, sessionId, content: data.content },
@@ -95,6 +99,7 @@ export function reduceAssistantDelta(
           content: data.content,
           timestamp,
           sessionId,
+          ...verificationPatch,
         },
       ],
     };
@@ -105,7 +110,7 @@ export function reduceAssistantDelta(
     streaming: { ...current, content: nextContent },
     messages: messages.map((message) =>
       message.id === current.id
-        ? { ...message, content: nextContent, timestamp }
+        ? { ...message, content: nextContent, timestamp, ...verificationPatch }
         : message,
     ),
   };
@@ -114,17 +119,21 @@ export function reduceAssistantDelta(
 export function reconcileStreamedFinalAnswer(
   messages: ChatMessage[],
   current: StreamingMessageState,
-  data: Pick<WSResponse, "content" | "session_id">,
+  data: Pick<WSResponse, "content" | "session_id" | "verification_state">,
   timestamp: number,
 ): { messages: ChatMessage[]; reconciled: boolean } {
   if (!current || current.sessionId !== (data.session_id || null)) {
     return { messages, reconciled: false };
   }
+  const verificationPatch =
+    typeof data.verification_state === "string"
+      ? { verificationState: data.verification_state }
+      : {};
   return {
     reconciled: true,
     messages: messages.map((message) =>
       message.id === current.id
-        ? { ...message, content: data.content, timestamp, sessionId: data.session_id }
+        ? { ...message, content: data.content, timestamp, sessionId: data.session_id, ...verificationPatch }
         : message,
     ),
   };
@@ -629,6 +638,9 @@ export function useWebSocket() {
               content: data.content,
               timestamp: Date.now(),
               sessionId: data.session_id,
+              ...(typeof data.verification_state === "string"
+                ? { verificationState: data.verification_state }
+                : {}),
             };
             addMessage(agentMsg);
           }

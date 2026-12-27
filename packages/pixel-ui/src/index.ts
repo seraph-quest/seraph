@@ -76,6 +76,10 @@ export {
   type SetupWizardModalProps,
 } from "./components/SetupWizardModal";
 export {
+  CoachConsoleModal,
+  type CoachConsoleModalProps,
+} from "./components/CoachConsoleModal";
+export {
   ArtifactsDeskTab,
   type ArtifactsDeskTabProps,
 } from "./components/ArtifactsDeskTab";

@@ -183,9 +183,12 @@ function LoginForm({
         onChange={(event) => setPassword(event.target.value)}
         className="cockpit-auth-input mt-1 w-full px-2 py-2 text-sm"
       />
-      <label className="cockpit-auth-label mt-3 block" htmlFor="operator-recovery-code">Saved one-time recovery code (new device)</label>
-      <input id="operator-recovery-code" type="password" autoComplete="off" value={recoveryCode} onChange={(event) => setRecoveryCode(event.target.value)} className="cockpit-auth-input mt-1 w-full px-2 py-2 text-sm" disabled={startNewScope} />
-      <label className="mt-3 block text-xs"><input type="checkbox" checked={startNewScope} onChange={(event) => setStartNewScope(event.target.checked)} /> Start a new private scope without historical recovery</label>
+      <details className="mt-3">
+        <summary className="cockpit-auth-label cursor-pointer">Recover or switch device</summary>
+        <label className="cockpit-auth-label mt-3 block" htmlFor="operator-recovery-code">Saved one-time recovery code (new device)</label>
+        <input id="operator-recovery-code" type="password" autoComplete="off" value={recoveryCode} onChange={(event) => setRecoveryCode(event.target.value)} className="cockpit-auth-input mt-1 w-full px-2 py-2 text-sm" disabled={startNewScope} />
+        <label className="mt-3 block text-xs"><input type="checkbox" checked={startNewScope} onChange={(event) => setStartNewScope(event.target.checked)} /> Start a new private scope without historical recovery</label>
+      </details>
       {error && <div role="alert" className="cockpit-auth-error mt-2 text-xs">{error}</div>}
       <button
         type="submit"
@@ -199,28 +202,123 @@ function LoginForm({
 }
 
 function SetupRequiredView({ onRetry }: { onRetry: () => void }) {
+  const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleBootstrap = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (submitting) return;
+    if (password.length < 12) {
+      setError("Password must be at least 12 characters.");
+      return;
+    }
+    if (password !== confirmPassword) {
+      setError("Passwords do not match.");
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      const { response, payload } = await requestWithDeadline(
+        `${API_URL}/api/auth/bootstrap-local-secret`,
+        {
+          method: "POST",
+          authRequired: false,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password }),
+        },
+        RECONCILIATION_DEADLINE_MS,
+      );
+      if (response.ok) {
+        setPassword("");
+        setConfirmPassword("");
+        onRetry();
+        return;
+      }
+      const code = errorCode(payload);
+      if (code === "bootstrap_loopback_only") {
+        setError("Password setup from the browser is allowed only on direct loopback (127.0.0.1 / ::1) with no proxy. Use the CLI instructions below for remote hosts.");
+      } else if (code === "auth_already_configured") {
+        setError("A password is already configured. Refreshing session status...");
+        onRetry();
+      } else if (response.status === 422) {
+        setError("Password must be at least 12 characters.");
+      } else {
+        setError("Could not save password. Check that the backend is reachable and retry.");
+      }
+    } catch {
+      setError("The backend could not be reached. Retry when it is running.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
     <div className="cockpit-auth-card cockpit-auth-card--warning w-full max-w-xl p-5">
       <div className="cockpit-auth-eyebrow">Operator setup required</div>
-      <h1 className="cockpit-auth-title mt-3">Seraph is locked until a server credential is configured</h1>
+      <h1 className="cockpit-auth-title mt-3">Create your Seraph password</h1>
       <p className="cockpit-auth-copy mt-2">
-        Authentication is intentionally fail-closed. Generate a PBKDF2 hash on the backend host, store it as
-        <code className="cockpit-auth-code mx-1">OPERATOR_AUTH_SECRET_HASH</code>
-        in the backend secret environment, then restart the managed backend.
+        Set a local operator password (at least 12 characters). Seraph hashes it server-side and stores it in a private local file (mode 0600) inside your workspace.
       </p>
-      <pre className="cockpit-auth-pre mt-4 overflow-x-auto p-3 text-[10px] leading-5">
-        cd backend{"\n"}uv run python -c 'from src.auth.service import encode_secret; print(encode_secret("REPLACE_ME"))'
-      </pre>
-      <p className="cockpit-auth-note mt-3 text-[10px] leading-4">
-        Keep the raw password in the deployment secret store only. Provider key setup is optional and does not unlock authentication or issue an inference request.
-      </p>
-      <button
-        type="button"
-        onClick={onRetry}
-        className="cockpit-auth-button cockpit-auth-button--muted mt-4 px-3 py-2 text-[10px] uppercase"
-      >
-        Check setup again
-      </button>
+      <form onSubmit={handleBootstrap} className="mt-4">
+        <label className="cockpit-auth-label block" htmlFor="bootstrap-password">
+          New password
+        </label>
+        <input
+          id="bootstrap-password"
+          type="password"
+          autoComplete="new-password"
+          value={password}
+          onChange={(event) => setPassword(event.target.value)}
+          className="cockpit-auth-input mt-1 w-full px-2 py-2 text-sm"
+        />
+        <label className="cockpit-auth-label mt-3 block" htmlFor="bootstrap-password-confirm">
+          Confirm password
+        </label>
+        <input
+          id="bootstrap-password-confirm"
+          type="password"
+          autoComplete="new-password"
+          value={confirmPassword}
+          onChange={(event) => setConfirmPassword(event.target.value)}
+          className="cockpit-auth-input mt-1 w-full px-2 py-2 text-sm"
+        />
+        {error && <div role="alert" className="cockpit-auth-error mt-2 text-xs">{error}</div>}
+        <div className="mt-4 flex flex-wrap gap-2">
+          <button
+            type="submit"
+            disabled={submitting || password.length === 0 || confirmPassword.length === 0}
+            className="cockpit-auth-button px-3 py-2 text-[10px] uppercase disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {submitting ? "Creating..." : "Create password"}
+          </button>
+          <button
+            type="button"
+            onClick={onRetry}
+            className="cockpit-auth-button cockpit-auth-button--muted px-3 py-2 text-[10px] uppercase"
+          >
+            Check setup again
+          </button>
+        </div>
+      </form>
+      <details className="mt-4">
+        <summary className="cockpit-auth-label cursor-pointer">
+          Remote or production host? Configure via CLI
+        </summary>
+        <p className="cockpit-auth-copy mt-2">
+          Authentication is intentionally fail-closed. Generate a PBKDF2 hash on the backend host, store it as
+          <code className="cockpit-auth-code mx-1">OPERATOR_AUTH_SECRET_HASH</code>
+          in the backend secret environment, then restart the managed backend.
+        </p>
+        <pre className="cockpit-auth-pre mt-3 overflow-x-auto p-3 text-[10px] leading-5">
+          cd backend{"\n"}uv run python -c 'from src.auth.service import encode_secret; print(encode_secret("REPLACE_ME"))'
+        </pre>
+        <p className="cockpit-auth-note mt-3 text-[10px] leading-4">
+          Keep the raw password in the deployment secret store only. Provider key setup is optional and does not unlock authentication or issue an inference request.
+        </p>
+      </details>
     </div>
   );
 }

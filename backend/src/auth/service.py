@@ -289,7 +289,136 @@ def require_auth_configured() -> None:
         raise AuthFailure("auth_not_configured")
 
 
+LOCAL_AUTH_SECRET_FILENAME = "local-auth-secret.hash"
+_LOCAL_AUTH_SECRET_MAX_BYTES = 1024
+_PBKDF2_HASH_RE = re.compile(r"^pbkdf2_sha256\$600000\$[A-Za-z0-9+/=_-]{16,64}\$[A-Za-z0-9+/=_-]{32,96}$")
+
+
+def local_auth_secret_file_path():
+    """Canonical path of the locally bootstrapped operator auth secret hash."""
+    from pathlib import Path
+
+    return Path(settings.workspace_dir) / LOCAL_AUTH_SECRET_FILENAME
+
+
+def _is_valid_pbkdf2_hash(value: str) -> bool:
+    if not _PBKDF2_HASH_RE.fullmatch(value):
+        return False
+    try:
+        algorithm, rounds, salt_text, digest_text = value.split("$", 3)
+        if algorithm != "pbkdf2_sha256" or int(rounds) != 600_000:
+            return False
+        salt = base64.urlsafe_b64decode(salt_text)
+        digest = base64.urlsafe_b64decode(digest_text)
+    except (ValueError, TypeError):
+        return False
+    return len(salt) == 16 and len(digest) == 32
+
+
+def load_local_auth_secret_hash() -> bool:
+    """Load the persisted local auth secret hash if no explicit env secret is set.
+
+    Fails closed on symlinks, non-regular files, oversized files, or malformed hashes.
+    """
+    import os
+    import stat
+
+    if settings.operator_auth_secret or settings.operator_auth_secret_hash:
+        return False
+    path = local_auth_secret_file_path()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        logger.warning("Refusing to load local auth secret file %s: %s", path, exc)
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _LOCAL_AUTH_SECRET_MAX_BYTES:
+            logger.warning("Refusing invalid local auth secret file %s", path)
+            return False
+        raw = os.read(fd, _LOCAL_AUTH_SECRET_MAX_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > _LOCAL_AUTH_SECRET_MAX_BYTES:
+        return False
+    try:
+        encoded = raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return False
+    if not _is_valid_pbkdf2_hash(encoded):
+        logger.warning("Ignoring malformed local auth secret hash file %s", path)
+        return False
+    settings.operator_auth_secret_hash = encoded
+    return True
+
+
+_BOOTSTRAP_WRITE_LOCK = threading.Lock()
+
+
+def write_local_auth_secret_hash(password: str) -> str:
+    """Encode, atomically persist (0600, O_NOFOLLOW temp + replace), and hot-load the hash."""
+    import os
+
+    encoded = encode_secret(password)
+    with _BOOTSTRAP_WRITE_LOCK:
+        if auth_enabled():
+            raise AuthFailure("auth_already_configured")
+        target = local_auth_secret_file_path()
+        parent = target.parent
+        if parent.is_symlink():
+            raise AuthFailure("bootstrap_storage_unsafe")
+        parent.mkdir(parents=True, exist_ok=True)
+        if parent.is_symlink() or target.is_symlink():
+            raise AuthFailure("bootstrap_storage_unsafe")
+
+        tmp_path = parent / f".{LOCAL_AUTH_SECRET_FILENAME}.tmp.{secrets.token_hex(8)}"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_path, flags, 0o600)
+        try:
+            payload = (encoded + "\n").encode("ascii")
+            written = 0
+            while written < len(payload):
+                n = os.write(fd, payload[written:])
+                if n <= 0:
+                    raise OSError("short write while persisting local auth secret hash")
+                written += n
+            os.fsync(fd)
+        except Exception:
+            os.close(fd)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        else:
+            os.close(fd)
+        try:
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, target)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        try:
+            dir_fd = os.open(parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+        settings.operator_auth_secret_hash = encoded
+    return encoded
+
+
 def validate_auth_configuration() -> None:
+    if settings.deployment_environment.strip().lower() != "test":
+        load_local_auth_secret_hash()
     production = settings.deployment_environment.strip().lower() in {"prod", "production"}
     if production and not auth_enabled():
         raise RuntimeError("operator authentication credential is required in production")

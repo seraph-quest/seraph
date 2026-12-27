@@ -326,8 +326,8 @@ export function QuestLogView({
         );
         setError(
           authFailed
-            ? "Operator sign-in required to load Quest Log."
-            : "Failed to refresh Quest Log state.",
+            ? "Operator sign-in required to load Tasks & Goals."
+            : "Failed to refresh Tasks & Goals state.",
         );
         return;
       }
@@ -376,7 +376,7 @@ export function QuestLogView({
         );
       }
     } catch {
-      setError("Failed to refresh Quest Log state.");
+      setError("Failed to refresh Tasks & Goals state.");
     } finally {
       setLoading(false);
     }
@@ -433,7 +433,7 @@ export function QuestLogView({
 
   const handleOpportunityAction = async (opp: GuardianOpportunity, action: "plan" | "cancel") => {
     if (typeof opp.revision !== "number") {
-      setError("Opportunity revision unavailable; refresh Quest Log and try again.");
+      setError("Opportunity revision unavailable; refresh Tasks & Goals and try again.");
       return;
     }
     if (action === "plan" && typeof opp.goal_revision !== "number") {
@@ -538,11 +538,11 @@ export function QuestLogView({
         );
         if (accepted === false) {
           outcome = CheckinFinishOutcome.NotStarted;
-          setError("Could not start check-in in Sanctum — check-in restored.");
+          setError("Could not start check-in in Chat — check-in restored.");
         }
       } catch {
         outcome = CheckinFinishOutcome.NotStarted;
-        setError("Could not start check-in in Sanctum — check-in restored.");
+        setError("Could not start check-in in Chat — check-in restored.");
       }
       const finishResp = await bridge.apiFetch("/api/guardian/inbox/checkins/finish", {
         method: "POST",
@@ -659,7 +659,7 @@ export function QuestLogView({
     try {
       await onStartCheckInInSanctum("Let's do a quick Coach check-in on my active quests and focus.");
     } catch {
-      setError("Could not start check-in in Sanctum.");
+      setError("Could not start check-in in Chat.");
     }
   };
 
@@ -846,7 +846,7 @@ export function QuestLogView({
           tabs={QUEST_LOG_TABS}
           active={activeTab}
           onSelect={setActiveTab}
-          ariaLabel="Quest Log Sections"
+          ariaLabel="Tasks & Goals Sections"
         />
       </div>
       {activeTab === QuestLogTab.Routines ? (
@@ -1024,7 +1024,7 @@ export function QuestLogView({
     <div className="px-panel-grid">
       <PixelFrame variant={FrameVariant.Gold} className="px-card">
         <div className="px-row-between">
-          <h2 className="px-title">Quest Log</h2>
+          <h2 className="px-title">Tasks & Goals</h2>
           <PixelButton variant={ButtonVariant.Ghost} onClick={() => void loadQuestLog()}>
             <PixelIcon name={PixelIconName.Refresh} />
             <span>Refresh</span>
@@ -1400,7 +1400,7 @@ export function QuestLogView({
         <PixelFrame className="px-card">
           <h3 className="px-title">Coach Check-Ins</h3>
           <div className="px-muted">
-            Check-ins happen directly inside the single Sanctum thread — no separate Coach chat window.
+            Check-ins happen directly inside the single Chat thread — no separate Coach chat window.
           </div>
           {rhythm ? (
             <div className="px-row-gap">
@@ -1423,7 +1423,7 @@ export function QuestLogView({
           <div className="px-row-gap">
             <PixelButton variant={ButtonVariant.Primary} onClick={() => void handleCheckIn()}>
               <PixelIcon name={PixelIconName.Spark} />
-              <span>Start Check-In in Sanctum</span>
+              <span>Start Check-In in Chat</span>
             </PixelButton>
           </div>
         </PixelFrame>

@@ -6,6 +6,7 @@ import {
   MessageKind,
   PixelIconName,
   RpgView,
+  SettingsSection,
 } from "../types";
 import {
   COMPANION_STATE_LABELS,
@@ -126,14 +127,48 @@ export function FloatingHudView({ bridge, snapshot, inboxUnreadCount = 0 }: Floa
     }
   };
 
+const PROTECTED_HUD_TOOLS: ReadonlySet<string> = new Set([
+  "connector.send",
+  "governed_write.execute",
+  "browser.forgejo-forms.v1",
+]);
+
+function isProtectedActionKind(actionKind?: string | null): boolean {
+  if (!actionKind) return false;
+  const normalized = actionKind.trim().toLowerCase();
+  if (!normalized) return false;
+  return (
+    normalized.startsWith("connector.")
+    || normalized.startsWith("browser.")
+    || normalized.startsWith("repo.")
+    || normalized.startsWith("vault.")
+    || normalized.includes("send")
+    || normalized.includes("delete")
+    || normalized.includes("overwrite")
+    || normalized.includes("remote_draft")
+  );
+}
+
   const approvalRequiresSettings = Boolean(
     latestApproval
     && (
       mobilePaired
-      || latestApproval.toolName === "connector.send"
-      || latestApproval.toolName === "browser.forgejo-forms.v1"
+      || Boolean(latestApproval.actionApprovalCard)
+      || Boolean(latestApproval.payloadDigest)
+      || Boolean(latestApproval.expectedPayloadDigest)
+      || latestApproval.requireExactPayloadDigest === true
+      || (latestApproval.toolName ? PROTECTED_HUD_TOOLS.has(latestApproval.toolName) : false)
+      || isProtectedActionKind(latestApproval.actionKind)
     ),
   );
+
+  const handleOpenApprovalReview = async () => {
+    const approvalId = latestApproval?.approvalId;
+    if (bridge.expandToConsole) {
+      await bridge.expandToConsole(RpgView.Sanctum);
+    }
+    bridge.openSettings?.(SettingsSection.Security, approvalId ?? undefined);
+  };
 
   useEffect(() => {
     if (composerOpen) {
@@ -397,7 +432,7 @@ export function FloatingHudView({ bridge, snapshot, inboxUnreadCount = 0 }: Floa
                   variant={ButtonVariant.Primary}
                   className="px-hud-action-btn"
                   onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => void bridge.expandToConsole?.(RpgView.Armory)}
+                  onClick={() => void handleOpenApprovalReview()}
                 >
                   <span>Review in Settings</span>
                 </PixelButton>

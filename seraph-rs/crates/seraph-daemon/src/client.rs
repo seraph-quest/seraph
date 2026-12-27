@@ -93,8 +93,11 @@ pub struct DesktopRpcPollEnvelope {
 }
 
 impl DesktopRpcPollEnvelope {
-    /// Convert this poll envelope into a typed `DesktopRpcRequest` for dispatch,
-    /// preserving envelope-level `approval_token` and `expires_at` when `params` omits them.
+    /// Convert this poll envelope into a typed `DesktopRpcRequest` for dispatch.
+    ///
+    /// Preserves envelope-level `approval_token` when `params` omits it, rejects any
+    /// mismatch between non-empty envelope and `params` approval tokens, and NEVER
+    /// synthesizes `approval_expires_at` from transport delivery timeout `self.expires_at`.
     pub fn into_rpc_request(self) -> Result<DesktopRpcRequest, String> {
         if self.method == "desktop.frontmost_app" {
             return Ok(DesktopRpcRequest::FrontmostApp);
@@ -102,30 +105,32 @@ impl DesktopRpcPollEnvelope {
         let mut params = self.params;
         if self.method == "desktop.perform_action" {
             if let Some(map) = params.as_object_mut() {
-                let token_missing = map.get("approval_token").is_none_or(|v| {
-                    v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())
-                });
-                if token_missing {
-                    if let Some(tok) = self
-                        .approval_token
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        map.insert(
-                            "approval_token".to_string(),
-                            serde_json::Value::String(tok.to_string()),
-                        );
+                let env_token = self
+                    .approval_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let param_token = map
+                    .get("approval_token")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match (env_token, param_token) {
+                    (Some(et), Some(pt)) if et != pt => {
+                        return Err("approval_token mismatch between envelope and params".to_string());
                     }
-                }
-                let expiry_missing = map.get("approval_expires_at").is_none_or(|v| {
-                    v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())
-                });
-                if expiry_missing && !self.expires_at.trim().is_empty() {
-                    map.insert(
-                        "approval_expires_at".to_string(),
-                        serde_json::Value::String(self.expires_at.trim().to_string()),
-                    );
+                    (Some(et), None) => {
+                        let token_is_empty_or_absent = map.get("approval_token").is_none_or(|v| {
+                            v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())
+                        });
+                        if token_is_empty_or_absent {
+                            map.insert(
+                                "approval_token".to_string(),
+                                serde_json::Value::String(et.to_string()),
+                            );
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -797,17 +802,37 @@ mod tests {
         match perform.into_rpc_request().unwrap() {
             DesktopRpcRequest::PerformAction(cmd) => {
                 assert_eq!(cmd.approval_token.as_deref(), Some(expected_tok.as_str()));
-                assert_eq!(
-                    cmd.approval_expires_at,
-                    Some(seraph_protocol::edge::parse_rfc3339_unix_secs("2026-12-21T07:00:00Z").unwrap())
-                );
+                // Transport envelope `expires_at` must NOT synthesize `approval_expires_at`.
+                assert_eq!(cmd.approval_expires_at, None);
             }
             other => panic!("expected PerformAction, got {other:?}"),
         }
 
-        // Explicit params fields take precedence over envelope fallbacks.
-        let param_tok = "b".repeat(64);
-        let override_env = DesktopRpcPollEnvelope {
+        // Null `approval_expires_at` in params also remains None (fail-closed downstream).
+        let null_exp = DesktopRpcPollEnvelope {
+            request_id: "drpc-3b".into(),
+            method: "desktop.perform_action".into(),
+            params: serde_json::json!({
+                "app_id": "com.example.notes",
+                "action_kind": "click",
+                "element_id": "save-1",
+                "text": "",
+                "idempotency_key": "k-1b",
+                "approval_expires_at": null
+            }),
+            approval_token: Some(expected_tok.clone()),
+            expires_at: "2026-12-21T07:00:00Z".into(),
+        };
+        match null_exp.into_rpc_request().unwrap() {
+            DesktopRpcRequest::PerformAction(cmd) => {
+                assert_eq!(cmd.approval_token.as_deref(), Some(expected_tok.as_str()));
+                assert_eq!(cmd.approval_expires_at, None);
+            }
+            other => panic!("expected PerformAction, got {other:?}"),
+        }
+
+        // Matching non-empty token in both envelope and params preserves token + explicit expiry.
+        let matching_env = DesktopRpcPollEnvelope {
             request_id: "drpc-4".into(),
             method: "desktop.perform_action".into(),
             params: serde_json::json!({
@@ -816,19 +841,38 @@ mod tests {
                 "element_id": "save-1",
                 "text": "",
                 "idempotency_key": "k-2",
-                "approval_token": param_tok,
+                "approval_token": expected_tok,
+                "approval_expires_at": 1_800_000_000
+            }),
+            approval_token: Some(expected_tok.clone()),
+            expires_at: "2026-12-21T07:00:00Z".into(),
+        };
+        match matching_env.into_rpc_request().unwrap() {
+            DesktopRpcRequest::PerformAction(cmd) => {
+                assert_eq!(cmd.approval_token.as_deref(), Some(expected_tok.as_str()));
+                assert_eq!(cmd.approval_expires_at, Some(1_800_000_000.0));
+            }
+            other => panic!("expected PerformAction, got {other:?}"),
+        }
+
+        // Mismatched non-empty token between envelope and params is rejected fail-closed.
+        let mismatch_env = DesktopRpcPollEnvelope {
+            request_id: "drpc-5".into(),
+            method: "desktop.perform_action".into(),
+            params: serde_json::json!({
+                "app_id": "com.example.notes",
+                "action_kind": "click",
+                "element_id": "save-1",
+                "text": "",
+                "idempotency_key": "k-3",
+                "approval_token": "b".repeat(64),
                 "approval_expires_at": 1_800_000_000
             }),
             approval_token: Some("c".repeat(64)),
             expires_at: "2026-12-21T07:00:00Z".into(),
         };
-        match override_env.into_rpc_request().unwrap() {
-            DesktopRpcRequest::PerformAction(cmd) => {
-                assert_eq!(cmd.approval_token.as_deref(), Some(param_tok.as_str()));
-                assert_eq!(cmd.approval_expires_at, Some(1_800_000_000.0));
-            }
-            other => panic!("expected PerformAction, got {other:?}"),
-        }
+        let mismatch_err = mismatch_env.into_rpc_request().unwrap_err();
+        assert!(mismatch_err.contains("approval_token mismatch"));
     }
 
     #[tokio::test]

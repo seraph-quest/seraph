@@ -1039,12 +1039,16 @@ private let maxPairingOpenUrlBytes = 4096
 public func isValidPairingOpenUrl(_ raw: String) -> Bool {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard trimmed.utf8.count <= maxPairingOpenUrlBytes else { return false }
-    guard trimmed.lowercased().hasPrefix("seraph://pair#") else { return false }
-    let fragmentIndex = trimmed.index(trimmed.startIndex, offsetBy: "seraph://pair#".count)
-    let fragment = trimmed[fragmentIndex...]
+    guard let prefixRange = trimmed.range(of: "seraph://pair#", options: [.anchored, .caseInsensitive]) else {
+        return false
+    }
+    let fragment = trimmed[prefixRange.upperBound...]
     guard !fragment.isEmpty else { return false }
     return !trimmed.unicodeScalars.contains { scalar in
-        CharacterSet.whitespacesAndNewlines.contains(scalar) || scalar.value < 0x20 || scalar.value == 0x7F
+        CharacterSet.whitespacesAndNewlines.contains(scalar)
+            || scalar.value < 0x20
+            || scalar.value == 0x7F
+            || (0x80...0x9F).contains(scalar.value)
     }
 }
 

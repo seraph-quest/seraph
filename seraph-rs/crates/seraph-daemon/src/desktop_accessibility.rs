@@ -141,6 +141,11 @@ pub fn current_unix_secs() -> f64 {
 }
 
 /// Enforce operator approval token format and expiry on mutating or destructive actions.
+///
+/// SECURITY BOUNDARY: This check validates structural format (64 lowercase hex) and expiry
+/// only. It does NOT perform cryptographic authorization — end-to-end authority currently
+/// depends on backend-side HMAC verification (`backend/src/desktop_control/service.py`)
+/// until daemon-side pairing-key verification ships in a dedicated follow-up.
 pub fn validate_action_approval(
     req: &DesktopActionCmd,
     now_unix_secs: f64,
@@ -160,7 +165,10 @@ pub fn validate_action_approval(
     let expires_at = req
         .approval_expires_at
         .ok_or_else(|| DesktopError::InvalidCommand("missing_approval_expires_at".to_string()))?;
-    if !expires_at.is_finite() || expires_at <= now_unix_secs {
+    if !expires_at.is_finite()
+        || expires_at <= now_unix_secs
+        || expires_at > seraph_protocol::edge::MAX_APPROVAL_UNIX_SECS
+    {
         return Err(DesktopError::InvalidCommand(
             "approval_token_expired".to_string(),
         ));
@@ -168,17 +176,15 @@ pub fn validate_action_approval(
     Ok(())
 }
 
-#[derive(Debug, Default)]
-struct ReplayGuardState {
-    seen: BTreeSet<String>,
-    order: VecDeque<String>,
-}
-
-/// Bounded FIFO replay guard rejecting duplicate `idempotency_key` submissions.
+/// Bounded fail-closed replay guard rejecting duplicate `idempotency_key` submissions.
+///
+/// Tracks `key -> expires_at` for each recorded command. Expired entries (`expires_at <= now`)
+/// are pruned before checking capacity; when all `capacity` slots hold unexpired entries,
+/// new commands fail closed with `replay_guard_full` rather than evicting live entries.
 #[derive(Debug)]
 pub struct IdempotencyReplayGuard {
     capacity: usize,
-    inner: Mutex<ReplayGuardState>,
+    inner: Mutex<BTreeMap<String, f64>>,
 }
 
 impl Default for IdempotencyReplayGuard {
@@ -191,11 +197,16 @@ impl IdempotencyReplayGuard {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
-            inner: Mutex::new(ReplayGuardState::default()),
+            inner: Mutex::new(BTreeMap::new()),
         }
     }
 
-    pub fn check_and_record(&self, raw_key: &str) -> Result<(), DesktopError> {
+    pub fn check_and_record(
+        &self,
+        raw_key: &str,
+        expires_at: f64,
+        now_unix_secs: f64,
+    ) -> Result<(), DesktopError> {
         let key = raw_key.trim();
         if key.is_empty()
             || key.len() > MAX_IDEMPOTENCY_KEY_CHARS
@@ -205,24 +216,40 @@ impl IdempotencyReplayGuard {
                 "idempotency_key is required".to_string(),
             ));
         }
-        let mut state = self
+        let mut entries = self
             .inner
             .lock()
             .map_err(|_| DesktopError::DriverFailure("replay guard lock poisoned".to_string()))?;
-        if state.seen.contains(key) {
+        entries.retain(|_, &mut entry_exp| entry_exp.is_finite() && entry_exp > now_unix_secs);
+        if entries.contains_key(key) {
             return Err(DesktopError::InvalidCommand(
                 "duplicate_idempotency_key".to_string(),
             ));
         }
-        while state.order.len() >= self.capacity {
-            if let Some(evicted) = state.order.pop_front() {
-                state.seen.remove(&evicted);
-            }
+        if entries.len() >= self.capacity {
+            return Err(DesktopError::InvalidCommand(
+                "replay_guard_full".to_string(),
+            ));
         }
-        let owned = key.to_string();
-        state.seen.insert(owned.clone());
-        state.order.push_back(owned);
+        let effective_exp = if expires_at.is_finite()
+            && expires_at > now_unix_secs
+            && expires_at <= seraph_protocol::edge::MAX_APPROVAL_UNIX_SECS
+        {
+            expires_at
+        } else {
+            now_unix_secs
+        };
+        entries.insert(key.to_string(), effective_exp);
         Ok(())
+    }
+
+    /// Release a reserved key after a guaranteed pre-execution refusal (policy/allowlist/TCC).
+    /// Must NOT be called after `DriverFailure` or `FocusChangedAbort` where execution may have started.
+    pub fn release(&self, raw_key: &str) {
+        let key = raw_key.trim();
+        if let Ok(mut entries) = self.inner.lock() {
+            entries.remove(key);
+        }
     }
 }
 
@@ -348,8 +375,9 @@ pub fn dispatch_desktop_rpc_at(
                 message: err.to_string(),
             },
         },
-        DesktopRpcRequest::PerformAction(cmd) => {
-            if cmd.idempotency_key.trim().is_empty() {
+        DesktopRpcRequest::PerformAction(mut cmd) => {
+            let trimmed_key = cmd.idempotency_key.trim().to_string();
+            if trimmed_key.is_empty() {
                 return DesktopRpcResponse::Error {
                     code: DesktopError::InvalidCommand("idempotency_key is required".to_string())
                         .code()
@@ -357,6 +385,7 @@ pub fn dispatch_desktop_rpc_at(
                     message: "idempotency_key is required for desktop.perform_action".to_string(),
                 };
             }
+            cmd.idempotency_key = trimmed_key;
             if let Err(err) = validate_action_cmd(&cmd) {
                 return DesktopRpcResponse::Error {
                     code: err.code().to_string(),
@@ -369,7 +398,10 @@ pub fn dispatch_desktop_rpc_at(
                     message: err.to_string(),
                 };
             }
-            if let Err(err) = replay_guard.check_and_record(&cmd.idempotency_key) {
+            let entry_exp = cmd.approval_expires_at.unwrap_or(now_unix_secs);
+            if let Err(err) =
+                replay_guard.check_and_record(&cmd.idempotency_key, entry_exp, now_unix_secs)
+            {
                 return DesktopRpcResponse::Error {
                     code: err.code().to_string(),
                     message: err.to_string(),
@@ -383,10 +415,27 @@ pub fn dispatch_desktop_rpc_at(
                         message: e.to_string(),
                     },
                 },
-                Err(err) => DesktopRpcResponse::Error {
-                    code: err.code().to_string(),
-                    message: err.to_string(),
-                },
+                Err(err) => {
+                    // Release reservation ONLY on guaranteed pre-execution refusals so
+                    // allowlist/policy/TCC probes cannot exhaust replay-guard capacity.
+                    if matches!(
+                        err,
+                        DesktopError::AdapterUnavailable(_)
+                            | DesktopError::TccPermissionDenied(_)
+                            | DesktopError::AppNotAllowlisted(_)
+                            | DesktopError::SensitiveAppBlocked(_)
+                            | DesktopError::AppNotFound(_)
+                            | DesktopError::ElementNotFound(_)
+                            | DesktopError::KillSwitchRevoked
+                            | DesktopError::InvalidCommand(_)
+                    ) {
+                        replay_guard.release(&cmd.idempotency_key);
+                    }
+                    DesktopRpcResponse::Error {
+                        code: err.code().to_string(),
+                        message: err.to_string(),
+                    }
+                }
             }
         }
         DesktopRpcRequest::FrontmostApp => match driver.active_frontmost_app() {
@@ -1027,19 +1076,78 @@ mod tests {
     }
 
     #[test]
-    fn replay_guard_evicts_oldest_at_512_entries() {
+    fn replay_guard_fails_closed_at_capacity_and_prunes_expired_entries() {
         let guard = IdempotencyReplayGuard::default();
+        let now = 1_800_000_000.0;
+        let exp = now + 60.0;
         for i in 0..MAX_REPLAY_GUARD_ENTRIES {
-            guard.check_and_record(&format!("k-{i}")).unwrap();
+            guard.check_and_record(&format!("k-{i}"), exp, now).unwrap();
         }
         // Key 0 is still blocked while at capacity.
-        let dup = guard.check_and_record("k-0").unwrap_err();
+        let dup = guard.check_and_record("k-0", exp, now).unwrap_err();
         assert_eq!(dup.code(), "invalid_command");
         assert!(dup.to_string().contains("duplicate_idempotency_key"));
 
-        // Inserting key 512 evicts key 0, leaving keys 1..=512 protected.
-        guard.check_and_record("k-512").unwrap();
-        assert!(guard.check_and_record("k-1").is_err());
-        guard.check_and_record("k-0").unwrap();
+        // Inserting key 512 while all 512 are unexpired MUST fail closed (no live eviction).
+        let full = guard.check_and_record("k-512", exp, now).unwrap_err();
+        assert_eq!(full.code(), "invalid_command");
+        assert!(full.to_string().contains("replay_guard_full"));
+        // k-0 and k-1 remain protected.
+        assert!(guard.check_and_record("k-0", exp, now).is_err());
+        assert!(guard.check_and_record("k-1", exp, now).is_err());
+
+        // Once the clock advances past `exp`, expired entries prune and free capacity.
+        let later = exp + 1.0;
+        guard
+            .check_and_record("k-512", later + 60.0, later)
+            .unwrap();
+        // And k-0 can be used again after expiry pruning.
+        guard.check_and_record("k-0", later + 60.0, later).unwrap();
+    }
+
+    #[test]
+    fn policy_rejections_do_not_consume_replay_guard_capacity() {
+        let policy = DesktopDriverPolicy::new(true, vec!["com.example.notes".to_string()]);
+        let driver = FakeDesktopDriver::new(policy, true, "com.example.notes");
+        driver.insert_tree(sample_tree());
+        let guard = IdempotencyReplayGuard::new(1);
+        let now = 1_800_000_000.0;
+        let tok = "a".repeat(64);
+
+        let mut disallowed = approved_cmd(
+            DesktopActionKind::Click,
+            "save-1",
+            "",
+            "probe-key",
+            Some(tok.clone()),
+            Some(now + 60.0),
+        );
+        disallowed.app_id = "com.apple.Terminal".to_string();
+        let resp = dispatch_desktop_rpc_at(
+            &driver,
+            DesktopRpcRequest::PerformAction(disallowed),
+            &guard,
+            now,
+        );
+        assert!(matches!(
+            resp,
+            DesktopRpcResponse::Error { ref code, .. } if code == "app_not_allowlisted"
+        ));
+
+        // The single replay-guard slot must still be free for a real allowlisted action.
+        let ok = dispatch_desktop_rpc_at(
+            &driver,
+            DesktopRpcRequest::PerformAction(approved_cmd(
+                DesktopActionKind::Click,
+                "save-1",
+                "",
+                "real-key",
+                Some(tok),
+                Some(now + 60.0),
+            )),
+            &guard,
+            now,
+        );
+        assert!(matches!(ok, DesktopRpcResponse::Ok { .. }));
     }
 }

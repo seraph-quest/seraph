@@ -642,15 +642,18 @@ pub fn parse_rfc3339_unix_secs(raw: &str) -> Result<f64, String> {
         .and_then(|s| s.checked_sub(offset_secs))
         .ok_or_else(|| "RFC3339 timestamp out of range".to_string())?;
     let epoch = (whole_secs as f64) + frac_secs;
-    if !epoch.is_finite() || epoch <= 0.0 {
-        return Err("approval_expires_at must be a positive finite Unix timestamp".to_string());
-    }
-    Ok(epoch)
+    validate_positive_unix_secs(epoch)
 }
 
+/// Maximum accepted Unix epoch timestamp (9999-12-31T23:59:59Z).
+pub const MAX_APPROVAL_UNIX_SECS: f64 = 253_402_300_799.0;
+
 fn validate_positive_unix_secs(val: f64) -> Result<f64, String> {
-    if !val.is_finite() || val <= 0.0 {
-        return Err("approval_expires_at must be a positive finite Unix timestamp".to_string());
+    if !val.is_finite() || val <= 0.0 || val > MAX_APPROVAL_UNIX_SECS {
+        return Err(
+            "approval_expires_at must be a finite Unix timestamp within 1..=253402300799"
+                .to_string(),
+        );
     }
     Ok(val)
 }
@@ -977,6 +980,8 @@ mod tests {
         for bad in [
             serde_json::json!(0),
             serde_json::json!(-10),
+            serde_json::json!(253_402_300_800.0),
+            serde_json::json!(1e20),
             serde_json::json!("not-a-timestamp"),
             serde_json::json!("2026-02-29T00:00:00Z"),
             serde_json::json!("2026-13-01T00:00:00Z"),

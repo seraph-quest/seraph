@@ -11,7 +11,7 @@ use seraph_core::audio::{compute_rms_f32, decode_wav_pcm16, encode_wav_pcm16_mon
 use seraph_core::config::{SttMode, VocabularyConfig, apply_vocabulary_corrections};
 use seraph_core::voice_ws::encode_audio_frame;
 use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::state::{
     AppState, RmsEventPayload, StateEventPayload, VoiceErrorPayload, dispatch_voice_frame,
@@ -117,31 +117,27 @@ fn bind_hud_shortcut(app: &AppHandle, shortcut_str: &str) -> bool {
 
 pub fn register_hotkey(app: &AppHandle, hotkey: &str) -> bool {
     let shortcut_str = hotkey.trim();
-    if shortcut_str.is_empty() {
+    if shortcut_str.is_empty() || shortcut_str.parse::<Shortcut>().is_err() {
         return false;
     }
-    let previous = registered_hotkey_store()
+    let mut guard = registered_hotkey_store()
         .lock()
-        .ok()
-        .and_then(|guard| guard.clone());
-    if previous.as_deref() == Some(shortcut_str) {
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.as_deref() == Some(shortcut_str) {
         return true;
     }
+    let previous = guard.clone();
     // Unregister only Seraph's previously bound shortcut — never wipe unrelated shortcuts.
     if let Some(prev) = previous.as_deref() {
         let _ = app.global_shortcut().unregister(prev);
     }
     if bind_hud_shortcut(app, shortcut_str) {
-        if let Ok(mut guard) = registered_hotkey_store().lock() {
-            *guard = Some(shortcut_str.to_string());
-        }
+        *guard = Some(shortcut_str.to_string());
         return true;
     }
     if let Some(prev) = previous.as_deref() {
         if !bind_hud_shortcut(app, prev) {
-            if let Ok(mut guard) = registered_hotkey_store().lock() {
-                *guard = None;
-            }
+            *guard = None;
         }
     }
     false

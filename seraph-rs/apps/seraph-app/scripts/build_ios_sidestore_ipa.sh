@@ -38,11 +38,9 @@ if [ ! -f "${INFO_PLIST}" ]; then
   exit 1
 fi
 
-python3 "${SCRIPT_DIR}/strip_push_entitlement.py" \
-  --merge-plist "${APP_DIR}/src-tauri/Info.ios.plist" "${INFO_PLIST}"
-
-# Fail closed if the merged Info.plist does not declare the `seraph` URL scheme for `seraph://pair#`.
-python3 - "${INFO_PLIST}" <<'PY'
+verify_seraph_url_scheme() {
+  local plist_path="$1"
+  python3 - "${plist_path}" <<'PY'
 import plistlib, sys
 from pathlib import Path
 data = plistlib.loads(Path(sys.argv[1]).read_bytes())
@@ -54,8 +52,15 @@ schemes = {
     if isinstance(s, str)
 }
 if "seraph" not in schemes:
-    raise SystemExit(f"Error: merged Info.plist missing 'seraph' URL scheme: {sys.argv[1]}")
+    raise SystemExit(f"Error: Info.plist missing 'seraph' URL scheme: {sys.argv[1]}")
 PY
+}
+
+python3 "${SCRIPT_DIR}/strip_push_entitlement.py" \
+  --merge-plist "${APP_DIR}/src-tauri/Info.ios.plist" "${INFO_PLIST}"
+
+# Fail closed if the merged Info.plist does not declare the `seraph` URL scheme for `seraph://pair#`.
+verify_seraph_url_scheme "${INFO_PLIST}"
 
 strip_entitlements() {
   local found=0
@@ -100,6 +105,9 @@ fi
 strip_entitlements
 BUILT_APP="${ARCHIVE_DIR}/Products/Applications/Seraph.app"
 python3 "${SCRIPT_DIR}/strip_push_entitlement.py" --verify-ios-app "${BUILT_APP}"
+if [ -f "${BUILT_APP}/Info.plist" ]; then
+  verify_seraph_url_scheme "${BUILT_APP}/Info.plist"
+fi
 
 rm -rf "${APP_DIR}/build/Payload" "${APP_DIR}/build/Seraph.ipa"
 mkdir -p "${APP_DIR}/build/Payload"

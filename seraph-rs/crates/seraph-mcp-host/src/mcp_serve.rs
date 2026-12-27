@@ -97,8 +97,6 @@ const SENSITIVE_VALUE_MARKERS_LOWER: &[&str] = &[
     "ghp_",
     "github_pat_",
     "glpat-",
-    "hf_",
-    "npm_",
     "-----begin ",
 ];
 
@@ -707,14 +705,15 @@ fn is_token_boundary(b: u8) -> bool {
     !(b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Detect Google API key shapes (`AIza...`, case-insensitive) without matching prose words.
+/// Detect Google API key shapes (`AIza...`, case-insensitive) allowing `_` as a left boundary
+/// (e.g. `gcp_AIza...`) without matching prose words.
 fn has_google_api_key_pattern(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut offset = 0;
     while let Some(rel_idx) = lower[offset..].find("aiza") {
         let idx = offset + rel_idx;
-        let left_ok = idx == 0 || is_token_boundary(bytes[idx - 1]);
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
         if left_ok {
             let rest = &raw.as_bytes()[idx + 4..];
             let tail_len = rest
@@ -730,14 +729,15 @@ fn has_google_api_key_pattern(raw: &str) -> bool {
     false
 }
 
-/// Detect AWS access key IDs (`AKIA...` / `ASIA...` uppercase) without matching "Asia/Tokyo".
+/// Detect AWS access key IDs (`AKIA...` / `ASIA...` uppercase) allowing `_` as a left boundary
+/// (e.g. `AWS_AKIA...`) without matching "Asia/Tokyo".
 fn has_aws_access_key_pattern(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     for prefix in ["AKIA", "ASIA"] {
         let mut offset = 0;
         while let Some(rel_idx) = raw[offset..].find(prefix) {
             let idx = offset + rel_idx;
-            let left_ok = idx == 0 || is_token_boundary(bytes[idx - 1]);
+            let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
             if left_ok {
                 let tail_len = bytes[idx + 4..]
                     .iter()
@@ -748,6 +748,32 @@ fn has_aws_access_key_pattern(raw: &str) -> bool {
                 }
             }
             offset = idx + 4;
+        }
+    }
+    false
+}
+
+/// Detect HuggingFace (`hf_...`) and npm (`npm_...`) tokens requiring >= 16 trailing
+/// ASCII alphanumeric/`_` characters so benign identifiers (`npm_config_registry`,
+/// `npm_package`, `hf_hub_offline=1`, `hf_transfer`) are not falsely redacted.
+fn has_hf_or_npm_token_pattern(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for prefix in ["hf_", "npm_"] {
+        let mut offset = 0;
+        while let Some(rel_idx) = lower[offset..].find(prefix) {
+            let idx = offset + rel_idx;
+            let left_ok = idx == 0 || is_token_boundary(bytes[idx - 1]);
+            if left_ok {
+                let tail_len = bytes[idx + prefix.len()..]
+                    .iter()
+                    .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_')
+                    .count();
+                if tail_len >= 16 {
+                    return true;
+                }
+            }
+            offset = idx + prefix.len();
         }
     }
     false
@@ -777,13 +803,32 @@ fn is_base64url_bytes(segment: &[u8], allow_padding: bool) -> bool {
 
 /// Detect 3-segment base64url JWTs (`eyJ<hdr>.<payload>.<sig>`).
 fn has_jwt_pattern(raw: &str) -> bool {
-    for token in raw.split(|c: char| {
+    for raw_token in raw.split(|c: char| {
         c.is_whitespace()
             || matches!(
                 c,
-                '"' | '\'' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+                '"' | '\''
+                    | ','
+                    | ';'
+                    | ':'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '='
+                    | '&'
+                    | '?'
+                    | '#'
+                    | '/'
+                    | '`'
+                    | '|'
             )
     }) {
+        let token = raw_token.trim_end_matches('.');
         if !token.starts_with("eyJ") {
             continue;
         }
@@ -850,6 +895,7 @@ fn sanitize_string_value(raw: &str, secrets: &[String]) -> String {
         .any(|marker| contains_token_bounded_marker(&lowered, marker))
         || has_google_api_key_pattern(&redacted)
         || has_aws_access_key_pattern(&redacted)
+        || has_hf_or_npm_token_pattern(&redacted)
         || has_jwt_pattern(&redacted)
         || has_url_userinfo_credential(&redacted)
     {
@@ -2592,6 +2638,34 @@ mod tests {
 
     #[test]
     fn redacts_camelcase_keys_and_expanded_secret_value_patterns() {
+        let nested = json!({
+            "my_apiKey": "nested-1",
+            "summary": "normal text",
+            "glpat": "token glpat-abcdefghij12345",
+            "xoxp": "xoxp-1234-5678-9012",
+            "xoxs": "xoxs-1234-5678-9012",
+            "hf": "hf_AbCdEfGhIjKlMnOpQrStUv",
+            "npm": "npm_1234567890abcdefgh",
+            "skLive": "sk_live_51abcdef123456789",
+            "skTest": "sk_test_51abcdef123456789",
+            "rkLive": "rk_live_51abcdef123456789",
+            "pem": "-----BEGIN RSA PRIVATE KEY-----\nMIIE...",
+            "gcp": "AIzaSyDummyKey1234567890",
+            "gcpUnderscore": "gcp_AIzaSyDummyKey1234567890",
+            "awsAkia": "AKIAIOSFODNN7EXAMPLE",
+            "awsAkiaUnderscore": "AWS_AKIAIOSFODNN7EXAMPLE",
+            "awsAsia": "ASIAIOSFODNN7EXAMPLE",
+            "jwt": "Bearer_not_needed eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "jwtQuery": "https://example.com/cb?token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "jwtAmp": "access_token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c&state=1",
+            "jwtBacktick": "token `eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c`",
+            "jwtTrailingDot": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c.",
+            "benignNpmCfg": "npm_config_registry",
+            "benignNpmPkg": "npm_package",
+            "benignHfOffline": "hf_hub_offline=1",
+            "benignHfTransfer": "hf_transfer",
+            "dsn": "postgres://admin:supersecret@db.internal:5432/seraph"
+        });
         let payload = json!({
             "title": "Safe Title",
             "author": "Alice",
@@ -2610,34 +2684,21 @@ mod tests {
             "sessionKey": "sess-1",
             "accesskey": "flat-1",
             "authheader": "flat-2",
-            "nested": {
-                "my_apiKey": "nested-1",
-                "summary": "normal text",
-                "glpat": "token glpat-abcdefghij12345",
-                "xoxp": "xoxp-1234-5678-9012",
-                "xoxs": "xoxs-1234-5678-9012",
-                "hf": "hf_AbCdEfGhIjKlMnOpQrStUv",
-                "npm": "npm_1234567890abcdefgh",
-                "skLive": "sk_live_51abcdef123456789",
-                "skTest": "sk_test_51abcdef123456789",
-                "rkLive": "rk_live_51abcdef123456789",
-                "pem": "-----BEGIN RSA PRIVATE KEY-----\nMIIE...",
-                "gcp": "AIzaSyDummyKey1234567890",
-                "awsAkia": "AKIAIOSFODNN7EXAMPLE",
-                "awsAsia": "ASIAIOSFODNN7EXAMPLE",
-                "jwt": "Bearer_not_needed eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
-                "dsn": "postgres://admin:supersecret@db.internal:5432/seraph"
-            }
+            "nested": nested
         });
 
         let sanitized = sanitize_json_value(payload, &[]);
-        // Safe fields survive intact (including "Asia/Tokyo" and "author").
+        // Safe fields survive intact (including "Asia/Tokyo", "author", and benign npm/hf names).
         assert_eq!(sanitized["title"], "Safe Title");
         assert_eq!(sanitized["author"], "Alice");
         assert_eq!(sanitized["idempotency_key"], "idem-123");
         assert_eq!(sanitized["timezone"], "Asia/Tokyo");
         assert_eq!(sanitized["profileUrl"], "https://example.com/@alice");
         assert_eq!(sanitized["nested"]["summary"], "normal text");
+        assert_eq!(sanitized["nested"]["benignNpmCfg"], "npm_config_registry");
+        assert_eq!(sanitized["nested"]["benignNpmPkg"], "npm_package");
+        assert_eq!(sanitized["nested"]["benignHfOffline"], "hf_hub_offline=1");
+        assert_eq!(sanitized["nested"]["benignHfTransfer"], "hf_transfer");
 
         // All camelCase/PascalCase/compound sensitive keys are stripped.
         for stripped_key in [
@@ -2663,8 +2724,26 @@ mod tests {
 
         // All expanded secret value patterns are redacted.
         for redacted_field in [
-            "glpat", "xoxp", "xoxs", "hf", "npm", "skLive", "skTest", "rkLive", "pem", "gcp",
-            "awsAkia", "awsAsia", "jwt", "dsn",
+            "glpat",
+            "xoxp",
+            "xoxs",
+            "hf",
+            "npm",
+            "skLive",
+            "skTest",
+            "rkLive",
+            "pem",
+            "gcp",
+            "gcpUnderscore",
+            "awsAkia",
+            "awsAkiaUnderscore",
+            "awsAsia",
+            "jwt",
+            "jwtQuery",
+            "jwtAmp",
+            "jwtBacktick",
+            "jwtTrailingDot",
+            "dsn",
         ] {
             assert_eq!(
                 sanitized["nested"][redacted_field],

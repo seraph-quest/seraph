@@ -25,9 +25,7 @@ RUN apt-get update \
 
 ADD . /app
 WORKDIR /app
-# The environment belongs to the runtime user (dev's `uv sync --inexact` updates it),
-# changed in the same layer so the image does not carry it twice.
-RUN uv sync --frozen && chown -R 10001:10001 /app/.venv
+RUN uv sync --frozen
 
 # Use a Python image with uv pre-installed (no compilers in the final runtime stage).
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
@@ -39,7 +37,7 @@ RUN apt update
 # iproute2 provides `ip` for agent network isolation (#1130 slice 2).
 # Debian bookworm ships `passt` only in bookworm-backports (not main), so do not
 # install it unconditionally here; hosts without pasta degrade with pasta_missing.
-RUN apt install -y --no-install-recommends git curl bubblewrap iproute2
+RUN apt install -y --no-install-recommends ca-certificates git curl bubblewrap iproute2
 
 # Playwright/Chromium system dependencies
 RUN apt install -y --no-install-recommends \
@@ -68,7 +66,7 @@ COPY --from=python-build --chown=10001:10001 /app/.venv /app/.venv
 
 # Install Playwright Chromium browser where the non-root runtime user can read it.
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-RUN uv run playwright install chromium
+RUN .venv/bin/playwright install chromium
 
 # The backend resolves the Cordis package at /runtime/cordis (parents of
 # src/runtime_plugins/composition.py) and starts it with CORDIS_NODE_PATH.

@@ -46,7 +46,7 @@ def test_dockerfile_builds_the_reviewed_package_in_a_pinned_node_stage():
 
 
 def test_final_image_places_node_and_package_where_the_backend_resolves_them():
-    final = DOCKERFILE[DOCKERFILE.index("FROM ghcr.io/astral-sh/uv"):]
+    final = DOCKERFILE[DOCKERFILE.rindex("FROM ghcr.io/astral-sh/uv"):]
     assert "COPY --from=cordis-build /usr/local/bin/node /usr/local/bin/node" in final
     assert "COPY --from=cordis-build /runtime/cordis /runtime/cordis" in final
     # The backend lifespan hands this reviewed Node to cordis_host (settings.cordis_node_path).

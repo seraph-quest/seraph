@@ -96,6 +96,10 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.runtime_plugins.capability_seams:_SEAMS": Entry("container", RESTORE),
     "src.runtime_plugins.governed_services:_cordis_inflight": Entry("container", RESTORE),
     "src.runtime_plugins.worker:_CURRENT": Entry("container", RESTORE),
+    "src.scheduler.jobs.research_dossier_daily:_DELEGATED_GRANTS": Entry(
+        "container",
+        Reset("src.scheduler.jobs.research_dossier_daily:reset_dossier_schedule_grants"),
+    ),
     "src.scheduler.job_status:_legacy_folded": Entry("container", RESTORE),
     "src.utils.background:_tasks": Entry("container", RESTORE),
     "src.utils.background:_threads": Entry("container", RESTORE),
@@ -220,6 +224,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.observer.screenshot_folder_source:_SCAN_LOCK": Entry("primitive", RESTORE),
     "src.profile.service:_SOUL_PROJECTION_LOCK": Entry("primitive", RESTORE),
     "src.scheduler.background_inference:_lock": Entry("primitive", RESTORE),
+    "src.scheduler.jobs.research_dossier_daily:_GRANT_LOCK": Entry("primitive", RESTORE),
     "src.execution.agent_network_allowlist:_lock": Entry("primitive", RESTORE),
     "src.scheduler.jobs.screenshot_folder_analysis:_ANALYSIS_LOCK": Entry("primitive", RESTORE),
     "src.scheduler.jobs.screenshot_folder_analysis:_EMPTY_BACKLOG_AUDIT_STATE": Entry(
@@ -321,10 +326,6 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.runtime_plugins.connectors_seam:connectors_seam": Entry("singleton", RESTORE),
     "src.runtime_plugins.coach_seam:coach_seam": Entry("singleton", RESTORE),
     "src.scheduler.connection_manager:ws_manager": Entry("singleton", RESTORE),
-    "src.scheduler.jobs.research_dossier_daily:_DELEGATED_GRANTS": Entry(
-        "singleton",
-        Reset("src.scheduler.jobs.research_dossier_daily:reset_dossier_schedule_grants"),
-    ),
     "src.scheduler.scheduled_jobs:scheduled_job_repository": Entry("singleton", RESTORE),
     "src.skills.manager:skill_manager": Entry("singleton", RESTORE),
     "src.starter_packs.manager:starter_pack_manager": Entry("singleton", RESTORE),

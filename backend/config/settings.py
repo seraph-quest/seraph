@@ -325,6 +325,9 @@ class Settings(BaseSettings):
     m365_connector_enabled: bool = False
     m365_connector_writes_enabled: bool = False
 
+    # Explicit operator-configured note vault root for bounded local note appends (ADR-044)
+    note_vault_root: str = ""
+
     # LLM Call Logging
     llm_log_enabled: bool = True
     llm_log_content: bool = False          # include messages/response (large)

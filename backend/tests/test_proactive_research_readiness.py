@@ -185,7 +185,7 @@ async def test_readiness_endpoint_reports_honest_defaults_with_zero_external_cal
     assert parsed.browser_companion_pack.focus_target == BROWSER_COMPANION_FOCUS_TARGET
 
     connector_by_id = {item.id: item for item in parsed.connectors}
-    assert set(connector_by_id) == {"github", "gmail", "google_calendar", "telegram"}
+    assert set(connector_by_id) == {"github", "gmail", "google_calendar", "slack", "m365", "telegram"}
     for item in parsed.connectors:
         assert item.status is ReadinessState.NEEDS_SETUP
         assert item.target_section == "connectors"
@@ -505,7 +505,7 @@ async def test_per_pillar_failure_degrades_fail_closed_without_http_500_or_path_
     parsed = ProactiveResearchReadinessResponse.model_validate(resp.json())
     assert parsed.paired_edge_nodes.status is ReadinessState.OFFLINE
     assert "/Users/secret" not in parsed.paired_edge_nodes.detail
-    assert len(parsed.connectors) == 4
+    assert len(parsed.connectors) == 6
 
 
 def test_telegram_expiry_utc_offset_boundary_malformed_and_zero_chat_id(

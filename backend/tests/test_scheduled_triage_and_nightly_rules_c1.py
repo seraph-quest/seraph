@@ -698,18 +698,17 @@ async def test_connector_triage_ingests_idempotently_and_honors_quiet_hours(
 
             sample_id = op1_rows[0].id
 
-        # apply_action must fail closed for connector_triage items.
-        with pytest.raises(InboxError) as exc_info:
-            await apply_action(
-                owner_principal_id="op-1",
-                owner_session_id="sess-op-1",
-                item_id=sample_id,
-                action="dismiss",
-                expected_revision=1,
-                idempotency_key="dismiss-triage-fail-closed-1",
-            )
-        assert exc_info.value.code == "unsupported_source_kind"
-        assert exc_info.value.status_code == 409
+        # connector_triage items are now first-class inbox items supporting dismiss/snooze/accept.
+        dismissed = await apply_action(
+            owner_principal_id="op-1",
+            owner_session_id="sess-op-1",
+            item_id=sample_id,
+            action="dismiss",
+            expected_revision=1,
+            idempotency_key="dismiss-triage-inbox-1",
+        )
+        assert dismissed["state"] == "dismissed"
+        assert dismissed["revision"] == 2
 
 
 async def test_connector_triage_drains_more_than_50_unpurged_rows(

@@ -1227,11 +1227,12 @@ async def get_judgment_rule_drafts_route(
     try:
         assert_runtime_not_revoked()
         async with _fact_errors():
-            await _verify_live_judgment_rule_operator(http_request)
+            owner_identity_id = await _verify_live_judgment_rule_operator(http_request)
         parsed_status = JudgmentRuleStatus(status) if status is not None else None
         drafts = await list_judgment_rule_drafts(
             owner_session_id=context.session_id,
             owner_principal_id=context.actor,
+            owner_identity_id=owner_identity_id,
             status=parsed_status,
         )
         return {"drafts": drafts}
@@ -1306,10 +1307,11 @@ async def post_judgment_rule_transition_route(
     try:
         assert_runtime_not_revoked()
         async with _fact_errors():
-            await _verify_live_judgment_rule_operator(http_request)
+            owner_identity_id = await _verify_live_judgment_rule_operator(http_request)
         return await transition_judgment_rule_draft(
             owner_session_id=context.session_id,
             owner_principal_id=context.actor,
+            owner_identity_id=owner_identity_id,
             draft_id=draft_id,
             action=action,
             expected_revision=request.expected_revision,

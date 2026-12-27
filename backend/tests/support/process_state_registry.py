@@ -186,6 +186,8 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.audit.runtime:_integration_timeout_lock": Entry("primitive", RESTORE),
     "src.auth.middleware:_MCP_SERVE_TOKENS_LOCK": Entry("primitive", RESTORE),
     "src.auth.service:_AUTH_TOUCH_LOCKS_GUARD": Entry("primitive", RESTORE),
+    "src.auth.service:_BOOTSTRAP_ENCODE_SEMAPHORE": Entry("primitive", RESTORE),
+    "src.auth.service:_BOOTSTRAP_WRITE_LOCK": Entry("primitive", RESTORE),
     "src.auth.service:_VERIFY_LIMIT": Entry("primitive", RESTORE),
     "src.browser.pinned_transport:_BLOCKING_FUTURES_LOCK": Entry("primitive", Shared(
         "taken briefly by the process-lifetime browser transport workers' done callbacks, which may finish "

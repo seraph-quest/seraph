@@ -484,11 +484,11 @@ entered via `execute_native_connection_operation`). Only `gmail.send_reviewed_re
 has a production caller (`api/mail.py`); `gmail.read_message` and
 `calendar.read_events` have no production callers in `backend/src/`.
 `_execute_governed` defaults to `host = host or cordis_host` (`cordis_legacy`
-opt-in) and fails closed with `native_governed_host_unavailable` when
-`cordis_host` is not admitting (`NativeCompositionHost` has no `request_service`
-method); note the pre-existing `api/mail.py` defect where
-`execute_native_connection_operation` is called without `host=active_host` after
-checking `select_composition_host(override=cordis_host)`. Digests and
+opt-in) and fails closed with `native_governed_host_unavailable` when the host
+is not admitting, lacks a reviewed composition, or lacks a callable
+`request_service` method (such as `NativeCompositionHost`). `api/mail.py`
+applies the same guard before approving and forwards `host=active_host` into
+`execute_native_connection_operation` (`#1797`). Digests and
 non-content metadata (never mail or event text) are sealed in the governed job;
 labelled external-untrusted plaintext is handed off once in memory (and Cordis
 Gmail control artifacts purge on consent revocation or ended login, never on a

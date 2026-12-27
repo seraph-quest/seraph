@@ -3117,10 +3117,19 @@ async def cordis_execute_reply_send(request: Request, job_id: str):
     operator = _operator(request)
     body = await _json_body(request, ReplyCordisExecute)
     active_host = select_composition_host(override=cordis_host)
-    if not active_host.admitting or active_host.reviewed is None:
-        raise HTTPException(status_code=503, detail={"code": "cordis_host_unavailable",
-                                                     "message": "The Cordis runtime is not ready; nothing was approved.",
-                                                     "recovery_action": "restore_cordis_runtime"})
+    if (
+        not active_host.admitting
+        or active_host.reviewed is None
+        or not callable(getattr(active_host, "request_service", None))
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "cordis_host_unavailable",
+                "message": "The Cordis runtime is not ready; nothing was approved.",
+                "recovery_action": "restore_cordis_runtime",
+            },
+        )
     try:
         reply = await runtime.get_run(operator, job_id)
         if reply.status != "paused" or not isinstance(state(reply).get("preview"), dict) or state(reply).get("intent"):
@@ -3153,7 +3162,8 @@ async def cordis_execute_reply_send(request: Request, job_id: str):
         done = await execute_native_connection_operation(
             operator=operator, operation="gmail.send_reviewed_reply",
             arguments={"reply_send_job_id": job_id, "expected_reply_send_revision": int(reply.revision)},
-            idempotency_key="mail-reply-cordis:" + job_id, admitted_by="mail_reply_cordis_execute_route")
+            idempotency_key="mail-reply-cordis:" + job_id, admitted_by="mail_reply_cordis_execute_route",
+            host=active_host)
     except Exception as exc:
         reason = exc.reason_code if isinstance(exc, NativeServiceBlocked) else "native_governed_failed"
         raise await _cordis_send_failure(operator, job_id, reason) from exc

@@ -45,6 +45,10 @@ _MAX_TEXT_FIELD_CHARS = 500
 _MAX_HTML_TAG_TEXT_CHARS = 2048
 _DEFAULT_HTTP_TIMEOUT_SECONDS = 10.0
 _CONNECTOR_ALLOWED_READERS = frozenset({"github", "gmail", "calendar", "slack", "m365"})
+_NATIVE_SDK_READ_CAPABILITIES: Mapping[str, frozenset[str]] = {
+    "slack": frozenset({"slack.channels.list", "slack.messages.read"}),
+    "m365": frozenset({"m365.mail.read", "m365.calendar.read"}),
+}
 _DEFAULT_CONNECTOR_LIMIT = 20
 _FAILED_SKIP_STATUSES = frozenset(
     {
@@ -680,20 +684,27 @@ async def _read_native_sdk_connector_evidence(
         ).scalars().all()
         if not conns:
             return ResearchSourceStatus.UNCONFIGURED, [], f"{connector_name}_not_connected"
-        conn_ids = {c.connection_id for c in conns}
+        conn_revisions = {c.connection_id: int(c.revision) for c in conns}
+        conn_ids = set(conn_revisions.keys())
+        read_caps = _NATIVE_SDK_READ_CAPABILITIES.get(connector_name, frozenset())
         grants = (
             await db.execute(
                 select(ConnectorGrant).where(
                     col(ConnectorGrant.owner_principal_id) == principal_id,
                     col(ConnectorGrant.connector_id) == connector_name,
                     col(ConnectorGrant.connection_id).in_(conn_ids),
+                    col(ConnectorGrant.capability_id).in_(read_caps),
                     col(ConnectorGrant.state) == "active",
                 )
             )
         ).scalars().all()
-        if not grants:
+        valid_grants = [
+            g for g in grants if int(g.connection_revision) == conn_revisions.get(g.connection_id)
+        ]
+        if not valid_grants:
             return ResearchSourceStatus.UNCONFIGURED, [], f"{connector_name}_read_consent_required"
-        granted_conn_ids = {g.connection_id for g in grants}
+        granted_conn_ids = {g.connection_id for g in valid_grants}
+        granted_caps = {g.capability_id for g in valid_grants}
         rows = (
             await db.execute(
                 sa_select(
@@ -708,6 +719,7 @@ async def _read_native_sdk_connector_evidence(
                     col(ConnectorEvidence.owner_principal_id) == principal_id,
                     col(ConnectorEvidence.connector_id) == connector_name,
                     col(ConnectorEvidence.connection_id).in_(granted_conn_ids),
+                    col(ConnectorEvidence.capability_id).in_(granted_caps),
                     col(ConnectorEvidence.purged_at).is_(None),
                 )
                 .order_by(col(ConnectorEvidence.created_at).desc(), col(ConnectorEvidence.evidence_id).asc())
@@ -918,12 +930,18 @@ class ResearchSourceCollector:
         mcp_caller: Callable[[str, str, dict[str, Any]], Any] | None = None,
         http_fetcher: Callable[[str], Any] | None = None,
         connector_reader: Callable[[str, Mapping[str, Any]], Any] | None = None,
+        allowed_connectors: frozenset[str] | None = None,
         timeout_seconds: float = _DEFAULT_HTTP_TIMEOUT_SECONDS,
         max_response_bytes: int = _MAX_HTTPS_RESPONSE_BYTES,
     ) -> None:
         self._mcp_caller = mcp_caller
         self._http_fetcher = http_fetcher
         self._connector_reader = connector_reader
+        self._allowed_connectors = (
+            frozenset(c.strip().lower() for c in allowed_connectors if c.strip())
+            if allowed_connectors is not None
+            else None
+        )
         self._timeout_seconds = max(0.5, min(float(timeout_seconds), 60.0))
         self._max_response_bytes = max(1024, min(int(max_response_bytes), _MAX_HTTPS_RESPONSE_BYTES))
 
@@ -1449,6 +1467,13 @@ class ResearchSourceCollector:
                 if remaining > 0:
                     all_items.extend(items[:remaining])
             elif connector_name in _CONNECTOR_ALLOWED_READERS:
+                if (
+                    self._allowed_connectors is not None
+                    and connector_name not in self._allowed_connectors
+                ):
+                    statuses.append(ResearchSourceStatus.BLOCKED)
+                    details.append(f"{connector_name}:connector_not_in_delegated_grant")
+                    continue
                 try:
                     status, items, detail = await _read_local_connectors_async(connector_name, instance.input_values)
                 except Exception as exc:
@@ -1467,6 +1492,8 @@ class ResearchSourceCollector:
         source_id = f"connector:{','.join(connectors)}"
         if all_items:
             final_status = ResearchSourceStatus.COLLECTED
+        elif ResearchSourceStatus.BLOCKED in statuses:
+            final_status = ResearchSourceStatus.BLOCKED
         elif ResearchSourceStatus.DEGRADED in statuses:
             final_status = ResearchSourceStatus.DEGRADED
         elif ResearchSourceStatus.EMPTY in statuses:

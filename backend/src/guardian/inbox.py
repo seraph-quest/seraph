@@ -17,6 +17,7 @@ from typing import Any
 
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlmodel import col
 
 from src.artifacts.registry import artifact_id_for
 from src.db import engine as db_engine
@@ -84,7 +85,10 @@ class InboxError(Exception):
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc)
+    current = get_clock().now(timezone.utc)
+    if current.tzinfo is None or current.utcoffset() is None:
+        return current.replace(tzinfo=timezone.utc)
+    return current.astimezone(timezone.utc)
 
 
 def _utc(value: datetime | None) -> datetime | None:
@@ -1436,21 +1440,21 @@ async def list_owned_items(
         triage_query = (
             select(GuardianInboxDisposition)
             .where(
-                GuardianInboxDisposition.owner_principal_id == owner_principal_id,
-                GuardianInboxDisposition.owner_session_id == owner_session_id,
-                GuardianInboxDisposition.source_kind == CONNECTOR_TRIAGE_SOURCE_KIND,
+                col(GuardianInboxDisposition.owner_principal_id) == owner_principal_id,
+                col(GuardianInboxDisposition.owner_session_id) == owner_session_id,
+                col(GuardianInboxDisposition.source_kind) == CONNECTOR_TRIAGE_SOURCE_KIND,
             )
-            .order_by(GuardianInboxDisposition.created_at.asc(), GuardianInboxDisposition.id.asc())
+            .order_by(col(GuardianInboxDisposition.created_at).asc(), col(GuardianInboxDisposition.id).asc())
             .limit(limit + 1)
         )
         if cursor_value is not None:
             cursor_at, cursor_id = cursor_value
             triage_query = triage_query.where(
                 or_(
-                    GuardianInboxDisposition.created_at > cursor_at,
+                    col(GuardianInboxDisposition.created_at) > cursor_at,
                     and_(
-                        GuardianInboxDisposition.created_at == cursor_at,
-                        GuardianInboxDisposition.id > cursor_id,
+                        col(GuardianInboxDisposition.created_at) == cursor_at,
+                        col(GuardianInboxDisposition.id) > cursor_id,
                     ),
                 )
             )
@@ -1555,10 +1559,10 @@ async def get_owned_item(
         triage_disposition = (
             await db.execute(
                 select(GuardianInboxDisposition).where(
-                    GuardianInboxDisposition.id == item_id,
-                    GuardianInboxDisposition.source_kind == CONNECTOR_TRIAGE_SOURCE_KIND,
-                    GuardianInboxDisposition.owner_principal_id == owner_principal_id,
-                    GuardianInboxDisposition.owner_session_id == owner_session_id,
+                    col(GuardianInboxDisposition.id) == item_id,
+                    col(GuardianInboxDisposition.source_kind) == CONNECTOR_TRIAGE_SOURCE_KIND,
+                    col(GuardianInboxDisposition.owner_principal_id) == owner_principal_id,
+                    col(GuardianInboxDisposition.owner_session_id) == owner_session_id,
                 )
             )
         ).scalar_one_or_none()
@@ -2272,7 +2276,7 @@ async def apply_action(
         if row is None:
             raise InboxError("inbox_item_not_found", "The inbox item does not exist", status_code=404)
         disposition, packet, watch, goal = row
-        now = _utc(get_clock().now(timezone.utc))
+        now = _now()
         if action == "snooze":
             assert normalized_until is not None
             if normalized_until < now + timedelta(minutes=15) or normalized_until > now + timedelta(days=7):
@@ -2476,11 +2480,12 @@ def _project_connector_triage_item(
     effect_value = str(getattr(getattr(rule_decision, "effect", None), "value", "allow"))
     rule_reason = str(getattr(rule_decision, "reason", "no_matching_rule"))
     matched_rule_ids = list(getattr(rule_decision, "matched_rule_ids", ()))
+    # Already-admitted triage items do not persist urgency, so read-time rule
+    # evaluation caps at deprioritize and never retroactively silences them.
+    if effect_value == "suppress":
+        effect_value = "deprioritize"
 
-    if effect_value == "suppress" and state in {"pending", "snoozed"}:
-        outcome = "stay_silent"
-        outcome_reason = rule_reason
-    elif snooze_active:
+    if snooze_active:
         outcome = "stay_silent"
         outcome_reason = "deferred_quiet_hours"
     elif effect_value == "deprioritize" and state == "pending":
@@ -2496,9 +2501,14 @@ def _project_connector_triage_item(
         outcome = "stay_silent"
         outcome_reason = state
 
+    has_goal = bool(str(disposition.goal_id or "").strip())
     allowed_actions: list[str]
     if state == "pending" or (state == "snoozed" and not snooze_active):
-        allowed_actions = ["accept_followup", "snooze", "dismiss"]
+        allowed_actions = (
+            ["accept_followup", "snooze", "dismiss"]
+            if has_goal
+            else ["snooze", "dismiss"]
+        )
     elif snooze_active:
         allowed_actions = ["dismiss"]
     else:
@@ -2579,9 +2589,9 @@ async def _apply_connector_triage_action(
         replay = (
             await db.execute(
                 select(GuardianInboxAction).where(
-                    GuardianInboxAction.owner_principal_id == owner_principal_id,
-                    GuardianInboxAction.owner_session_id == owner_session_id,
-                    GuardianInboxAction.idempotency_key == idempotency_key,
+                    col(GuardianInboxAction.owner_principal_id) == owner_principal_id,
+                    col(GuardianInboxAction.owner_session_id) == owner_session_id,
+                    col(GuardianInboxAction.idempotency_key) == idempotency_key,
                 )
             )
         ).scalars().first()
@@ -2593,17 +2603,17 @@ async def _apply_connector_triage_action(
         disposition = (
             await db.execute(
                 select(GuardianInboxDisposition).where(
-                    GuardianInboxDisposition.id == item_id,
-                    GuardianInboxDisposition.source_kind == CONNECTOR_TRIAGE_SOURCE_KIND,
-                    GuardianInboxDisposition.owner_principal_id == owner_principal_id,
-                    GuardianInboxDisposition.owner_session_id == owner_session_id,
+                    col(GuardianInboxDisposition.id) == item_id,
+                    col(GuardianInboxDisposition.source_kind) == CONNECTOR_TRIAGE_SOURCE_KIND,
+                    col(GuardianInboxDisposition.owner_principal_id) == owner_principal_id,
+                    col(GuardianInboxDisposition.owner_session_id) == owner_session_id,
                 )
             )
         ).scalar_one_or_none()
         if disposition is None:
             raise InboxError("inbox_item_not_found", "The inbox item does not exist", status_code=404)
 
-        now = _utc(get_clock().now(timezone.utc)) or _now()
+        now = _now() or _now()
         if action == "snooze":
             assert normalized_until is not None
             if normalized_until < now + timedelta(minutes=15) or normalized_until > now + timedelta(days=7):
@@ -2660,6 +2670,13 @@ async def _apply_connector_triage_action(
             result_state = "dismissed"
             task_id = None
         else:
+            if not str(disposition.goal_id or "").strip():
+                raise InboxError(
+                    "goal_required_for_followup",
+                    "This triage item has no bound goal; link a goal before accepting follow-up.",
+                    status_code=422,
+                    recovery_action="dismiss_or_snooze",
+                )
             watch_id = str(disposition.watch_id or "")
             connector_id = watch_id.split(":", 1)[0].strip() if ":" in watch_id else "connector"
             task_request = WorkBoardTaskCreate(
@@ -2668,7 +2685,7 @@ async def _apply_connector_triage_action(
                     "Metadata-only connector triage item accepted for follow-up. "
                     f"source_id={disposition.source_id}; source_digest={disposition.source_digest}."
                 ),
-                goal_id=str(disposition.goal_id or ""),
+                goal_id=str(disposition.goal_id),
                 goal_revision=int(disposition.goal_revision or 1),
                 status=WorkBoardStatus.triage,
                 idempotency_scope=f"guardian-inbox:{disposition.id}",

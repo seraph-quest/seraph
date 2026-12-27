@@ -321,6 +321,10 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.runtime_plugins.connectors_seam:connectors_seam": Entry("singleton", RESTORE),
     "src.runtime_plugins.coach_seam:coach_seam": Entry("singleton", RESTORE),
     "src.scheduler.connection_manager:ws_manager": Entry("singleton", RESTORE),
+    "src.scheduler.jobs.research_dossier_daily:_DELEGATED_GRANTS": Entry(
+        "singleton",
+        Reset("src.scheduler.jobs.research_dossier_daily:reset_dossier_schedule_grants"),
+    ),
     "src.scheduler.scheduled_jobs:scheduled_job_repository": Entry("singleton", RESTORE),
     "src.skills.manager:skill_manager": Entry("singleton", RESTORE),
     "src.starter_packs.manager:starter_pack_manager": Entry("singleton", RESTORE),

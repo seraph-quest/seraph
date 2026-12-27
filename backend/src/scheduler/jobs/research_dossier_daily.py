@@ -30,7 +30,7 @@ from src.approval.runtime import (
 )
 from src.audit.runtime import log_scheduler_job_event
 from src.db.engine import get_session
-from src.db.models import GuardianInboxDisposition, OperatorSession
+from src.db.models import GuardianInboxDisposition, OperatorIdentity, OperatorSession
 from src.guardian.inbox import CONNECTOR_TRIAGE_SOURCE_KIND
 from src.runtime_plugins.lifecycle import (
     LifecycleBlocked,
@@ -128,36 +128,72 @@ def reset_dossier_schedule_grants() -> None:
         _DELEGATED_GRANTS.clear()
 
 
+def _utc_aware(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+async def _is_grant_session_live(db: Any, grant: DossierScheduleGrant, cur: datetime) -> bool:
+    if grant.is_expired(cur):
+        return False
+    sess = await db.get(OperatorSession, grant.operator_session_id)
+    if (
+        sess is None
+        or sess.principal_id != grant.owner_principal_id
+        or sess.revoked_at is not None
+        or sess.replaced_by_id is not None
+        or bool(sess.is_bearer_tombstone)
+    ):
+        return False
+    idle_exp = _utc_aware(sess.idle_expires_at)
+    abs_exp = _utc_aware(sess.absolute_expires_at)
+    if idle_exp is None or abs_exp is None or idle_exp <= cur or abs_exp <= cur:
+        return False
+    if sess.operator_identity_id:
+        identity = await db.get(OperatorIdentity, sess.operator_identity_id)
+        if identity is None or identity.revoked_at is not None:
+            return False
+    return True
+
+
+async def list_active_dossier_schedule_grants(now: datetime) -> list[DossierScheduleGrant]:
+    """Return all non-expired delegated grants backed by live, unexpired OperatorSessions."""
+    with _GRANT_LOCK:
+        candidates = list(_DELEGATED_GRANTS.values())
+    if not candidates:
+        return []
+    cur = _utc_aware(now) or get_clock().now(timezone.utc)
+    live: list[DossierScheduleGrant] = []
+    async with get_session() as db:
+        for grant in candidates:
+            if await _is_grant_session_live(db, grant, cur):
+                live.append(grant)
+    return live
+
+
 async def resolve_active_dossier_schedule_grant(
     now: datetime,
     *,
     owner_principal_id: str | None = None,
 ) -> DossierScheduleGrant | None:
-    """Resolve one non-expired delegated grant backed by a live OperatorSession."""
-    with _GRANT_LOCK:
-        candidates = (
-            [_DELEGATED_GRANTS[owner_principal_id]]
-            if owner_principal_id and owner_principal_id in _DELEGATED_GRANTS
-            else list(_DELEGATED_GRANTS.values())
-        )
-    if not candidates:
+    """Resolve one owner's non-expired delegated grant backed by a live OperatorSession.
+
+    Fails closed (returns ``None``) when ``owner_principal_id`` is omitted or
+    absent from ``_DELEGATED_GRANTS`` — never falls through to another owner.
+    """
+    clean_owner = str(owner_principal_id or "").strip()
+    if not clean_owner:
         return None
-    cur = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    with _GRANT_LOCK:
+        grant = _DELEGATED_GRANTS.get(clean_owner)
+    if grant is None:
+        return None
+    cur = _utc_aware(now) or get_clock().now(timezone.utc)
     async with get_session() as db:
-        for grant in candidates:
-            if grant.is_expired(cur):
-                continue
-            sess = await db.get(OperatorSession, grant.operator_session_id)
-            if (
-                sess is None
-                or sess.principal_id != grant.owner_principal_id
-                or sess.revoked_at is not None
-                or sess.replaced_by_id is not None
-                or bool(sess.is_bearer_tombstone)
-            ):
-                continue
-            return grant
-    return None
+        if not await _is_grant_session_live(db, grant, cur):
+            return None
+    return grant
 
 
 def _deterministic_draft_id(dossier_id: str, card_id: str) -> str:
@@ -201,7 +237,7 @@ async def materialize_dossier_action_cards(
 
         for card in dossier.action_cards:
             draft_id = _deterministic_draft_id(dossier.dossier_id, card.card_id)
-            persist_local_draft_for_principal(
+            created_draft = persist_local_draft_for_principal(
                 owner_principal_id=owner_principal_id,
                 target_channel=LocalDraftChannel.NOTE,
                 recipient=card.source_ref[:256] or "research-dossier",
@@ -209,8 +245,10 @@ async def materialize_dossier_action_cards(
                 body=f"{card.summary}\n\n(Dossier: {dossier.dossier_id}, date: {dossier.dossier_date}, risk: {card.risk_tier.value})",
                 draft_id=draft_id,
                 workspace_dir=workspace_dir,
+                skip_if_exists=True,
             )
-            draft_count += 1
+            if created_draft is not None:
+                draft_count += 1
 
             source_id = _deterministic_card_source_id(dossier.dossier_id, card.card_id)
             if source_id in existing_ids:
@@ -260,7 +298,7 @@ async def run_research_dossier_daily(
     context_tokens: Any | None = None
     delegated_grant: DossierScheduleGrant | None = None
     try:
-        if get_current_trust_principal() is None:
+        if get_current_trust_principal() is None and owner_principal_id is not None:
             delegated_grant = await resolve_active_dossier_schedule_grant(
                 now,
                 owner_principal_id=owner_principal_id,
@@ -281,6 +319,11 @@ async def run_research_dossier_daily(
                 workspace_dir=effective_workspace,
                 dossier_date=effective_date,
                 include_inbox_captures=True,
+                allowed_connectors=(
+                    delegated_grant.allowed_connectors
+                    if delegated_grant is not None
+                    else None
+                ),
             )
 
         materialized_draft_count = 0
@@ -400,6 +443,7 @@ async def run_research_dossier_daily(
 __all__ = [
     "DossierScheduleGrant",
     "RESEARCH_DOSSIER_DAILY_JOB_ID",
+    "list_active_dossier_schedule_grants",
     "materialize_dossier_action_cards",
     "register_dossier_schedule_grant",
     "reset_dossier_schedule_grants",

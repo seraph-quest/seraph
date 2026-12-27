@@ -235,22 +235,19 @@ def _open_owner_drafts_dir_fd(
     return cur_fd
 
 
-def _owner_drafts_dir(operator: AuthenticatedOperator, *, create: bool) -> Path:
-    """Return canonical path after verifying containment via ``dir_fd`` + ``O_NOFOLLOW``."""
-    digest = _owner_scope_digest(operator)
-    fd = _open_owner_drafts_dir_fd(digest, create=create)
-    if fd is not None:
-        os.close(fd)
-    workspace_root = canonical_workspace_root(settings.workspace_dir)
-    return workspace_root / "artifacts" / "local-drafts" / digest
-
-
-def _write_draft_atomic_fd(owner_fd: int, record: LocalDraftRecord) -> None:
+def _write_draft_atomic_fd(
+    owner_fd: int,
+    record: LocalDraftRecord,
+    *,
+    skip_if_exists: bool = False,
+) -> bool:
     if not _DRAFT_ID_RE.fullmatch(record.draft_id):
         raise HTTPException(status_code=500, detail={"code": "local_draft_id_invalid"})
 
     target_name = f"{record.draft_id}.json"
     existing_json = [name for name in os.listdir(owner_fd) if name.endswith(".json") and _DRAFT_ID_RE.fullmatch(name[:-5])]
+    if skip_if_exists and target_name in existing_json:
+        return False
     if target_name not in existing_json and len(existing_json) >= MAX_LOCAL_DRAFTS_PER_OWNER:
         raise HTTPException(
             status_code=409,
@@ -263,6 +260,32 @@ def _write_draft_atomic_fd(owner_fd: int, record: LocalDraftRecord) -> None:
             status_code=413,
             detail={"code": "local_draft_too_large"},
         )
+
+    if skip_if_exists:
+        try:
+            fd = os.open(target_name, _FILE_CREATE_FLAGS, 0o600, dir_fd=owner_fd)
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail={"code": "local_draft_storage_unsafe"}) from exc
+        try:
+            view = memoryview(encoded)
+            written = 0
+            while written < len(encoded):
+                chunk = os.write(fd, view[written:])
+                if chunk <= 0:
+                    raise OSError("short write")
+                written += chunk
+            os.fsync(fd)
+        except Exception:
+            os.close(fd)
+            try:
+                os.unlink(target_name, dir_fd=owner_fd)
+            except OSError:
+                pass
+            raise
+        os.close(fd)
+        return True
 
     tmp_name = f".{record.draft_id}.{os.getpid()}.{uuid4().hex[:8]}.tmp"
     try:
@@ -294,6 +317,7 @@ def _write_draft_atomic_fd(owner_fd: int, record: LocalDraftRecord) -> None:
         except OSError:
             pass
         raise HTTPException(status_code=500, detail={"code": "local_draft_storage_unsafe"}) from exc
+    return True
 
 
 def _read_single_draft_fd(owner_fd: int, entry_name: str) -> LocalDraftRecord | None:
@@ -379,7 +403,8 @@ def persist_local_draft_for_principal(
     subject: str | None = None,
     draft_id: str | None = None,
     workspace_dir: str | Path | None = None,
-) -> LocalDraftRecord:
+    skip_if_exists: bool = False,
+) -> LocalDraftRecord | None:
     """Persist a bounded principal-scoped unsent draft atomically via ``dir_fd`` + ``O_NOFOLLOW``."""
     now = get_clock().now(timezone.utc)
     if now.tzinfo is None:
@@ -414,10 +439,10 @@ def persist_local_draft_for_principal(
     if owner_fd is None:
         raise HTTPException(status_code=500, detail={"code": "local_draft_storage_unsafe"})
     try:
-        _write_draft_atomic_fd(owner_fd, record)
+        written = _write_draft_atomic_fd(owner_fd, record, skip_if_exists=skip_if_exists)
     finally:
         os.close(owner_fd)
-    return record
+    return record if written else None
 
 
 def _default_promote_payload(
@@ -426,20 +451,17 @@ def _default_promote_payload(
     connector_id: str,
     action_kind: str,
 ) -> dict[str, Any] | None:
-    if connector_id == "slack" and action_kind in {"slack.message.post", "slack.message.reply"}:
+    if connector_id == "slack" and action_kind == "slack.message.post":
         return {"channel": draft.recipient, "text": draft.body}
     if connector_id == "m365" and action_kind == "m365.mail.send":
         return {
-            "to": [draft.recipient],
+            "label": draft.recipient,
+            "conversation": draft.subject or draft.draft_id,
             "subject": draft.subject or "(no subject)",
             "body": draft.body,
         }
-    if connector_id == "gmail" and action_kind == "gmail.send":
-        return {
-            "to": draft.recipient,
-            "subject": draft.subject or "(no subject)",
-            "body": draft.body,
-        }
+    # slack.message.reply (requires thread_ts) and gmail.reply.send (requires
+    # existing-owner job binding) must supply an explicit payload_override.
     return None
 
 
@@ -460,6 +482,7 @@ async def create_local_draft(
         subject=body.subject,
         body=body.body,
     )
+    assert record is not None
 
     # Record metadata-only audit trail in canonical SQLite (never body/recipient text).
     async with get_session() as db:
@@ -578,6 +601,30 @@ async def promote_local_draft_to_external_action(
             status_code=422,
             detail={"code": str(result.get("reason") or "promote_refused"), "message": str(result.get("message") or "")},
         )
+    card = result.get("action_approval_card") if isinstance(result.get("action_approval_card"), dict) else {}
+    async with get_session() as db:
+        db.add(
+            AuditEvent(
+                actor=operator.principal.principal_id,
+                event_type="local_draft_promoted",
+                tool_name="promote_local_draft_to_external_action",
+                risk_level="medium",
+                summary="Promoted local-only unsent draft to exact-digest approval card",
+                details_json=json.dumps(
+                    {
+                        "draft_id": draft.draft_id,
+                        "approval_id": card.get("approval_id"),
+                        "connector_id": connector_id,
+                        "action_kind": action_kind,
+                        "payload_digest": card.get("payload_digest"),
+                        "auto_sent": False,
+                        "provider_contact": False,
+                    },
+                    sort_keys=True,
+                ),
+            )
+        )
+        await db.flush()
     return {
         "draft_id": draft.draft_id,
         "promoted": True,

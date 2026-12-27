@@ -415,8 +415,8 @@ def _draft_matches_owner(
     clean_identity = str(owner_identity_id or "").strip()
     clean_principal = str(owner_principal_id or "").strip()
     clean_session = str(owner_session_id or "").strip()
-    if draft.owner_identity_id and clean_identity:
-        return draft.owner_identity_id == clean_identity
+    if draft.owner_identity_id:
+        return bool(clean_identity and draft.owner_identity_id == clean_identity)
     if draft.owner_principal_id:
         return bool(clean_principal and draft.owner_principal_id == clean_principal)
     return bool(clean_session and draft.owner_session_id == clean_session)
@@ -1203,11 +1203,22 @@ async def evaluate_active_judgment_rules(
     owner_session_id: str = "",
     owner_identity_id: str | None = None,
     urgent: bool = False,
+    approval_required: bool = False,
 ) -> JudgmentRuleDecision:
     """Deterministically evaluate accepted judgment rules for an owner and scope."""
+    if approval_required:
+        return JudgmentRuleDecision(
+            effect=JudgmentRuleEffect.ALLOW,
+            reason="approval_required_bypass",
+        )
     norm_scope = _normalize_judgment_scope(scope)
     if not norm_scope:
         return JudgmentRuleDecision(effect=JudgmentRuleEffect.ALLOW, reason="empty_scope")
+    if norm_scope == "approval" or norm_scope.startswith("approval:"):
+        return JudgmentRuleDecision(
+            effect=JudgmentRuleEffect.ALLOW,
+            reason="approval_scope_never_suppressed",
+        )
 
     async with get_session() as db:
         episodes = (

@@ -3050,8 +3050,8 @@ def detect_repeated_tool_sequences(
         subsumed = False
         for k_seq, k_tids in kept:
             if len(k_seq) > len(seq) and tids_set.issubset(set(k_tids)):
-                joined_k = "\x00".join(k_seq)
-                joined_s = "\x00".join(seq)
+                joined_k = "\x00" + "\x00".join(k_seq) + "\x00"
+                joined_s = "\x00" + "\x00".join(seq) + "\x00"
                 if joined_s in joined_k:
                     subsumed = True
                     break

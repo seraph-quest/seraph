@@ -374,7 +374,7 @@ async def test_connector_triage_inbox_actions_attention_and_quiet_hours(db, fake
     triage_items = [i for i in listed["items"] if i["source_kind"] == CONNECTOR_TRIAGE_SOURCE_KIND]
     assert len(triage_items) == 1
     assert triage_items[0]["outcome"] == "tell_now"
-    assert triage_items[0]["allowed_actions"] == ["accept_followup", "snooze", "dismiss"]
+    assert triage_items[0]["allowed_actions"] == ["snooze", "dismiss"]
 
     detail = await get_owned_item(
         owner_principal_id="op-tri",
@@ -514,7 +514,7 @@ async def test_readiness_decoupled_and_dossier_grant_and_materialization(
         now=now,
     )
     assert (d1, i1) == (1, 1)
-    assert (d2, i2) == (1, 0)
+    assert (d2, i2) == (0, 0)
 
 
 # ------------------------------------------------------------------ 5. Standing goal change-awareness & auto-enqueue
@@ -759,3 +759,325 @@ async def test_wiki_isolation_tools_snapshot_and_repeated_trace_detector(
         assert drafts[0]["status"] == SkillDraftStatus.PENDING_REVIEW.value
     finally:
         reset_runtime_context(tokens)
+
+
+# ------------------------------------------------------------------ 8. Pro review regression tests (High #1-#4, Medium #5-#10, Low #11-#13)
+
+
+@pytest.mark.asyncio
+async def test_pro_review_regressions_security_and_contracts(
+    db, fake_clock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.api.local_drafts import _default_promote_payload, router as drafts_router
+    from src.approval.grant_scopes import GrantScope, WriteRiskTier
+    from src.connectors.write_contract import (
+        ActionApprovalCard,
+        ConnectorWriteActionKind,
+        get_write_contract,
+    )
+    from src.db.models import AuditEvent
+    from src.guardian.inbox import InboxError
+    from src.native_tools.registry import TOOL_METADATA
+    from src.tools.governed_write_tools import StagedGovernedDraft
+    from src.tools.policy import get_tool_risk_level
+    from src.workflows.blueprint_engine import (
+        BlueprintInstance,
+        BlueprintTemplate,
+        ChangePredicateKind,
+        PredicateConfig,
+        SignalAdapterKind,
+    )
+    from src.workflows.research_source_collectors import ResearchSourceCollector
+
+    ws = tmp_path / "ws-reg"
+    vault_root = tmp_path / "notes-reg"
+    vault_root.mkdir()
+    monkeypatch.setattr(settings, "workspace_dir", str(ws))
+    monkeypatch.setattr(settings, "note_vault_root", str(vault_root))
+
+    now = fake_clock.now(timezone.utc)
+    op = await _seed_operator(principal_id="op-reg-1", session_id="sess-reg-1", identity_id="id-reg-1", now=now)
+    op_exp = await _seed_operator(principal_id="op-reg-exp", session_id="sess-reg-exp", identity_id="id-reg-exp", now=now)
+
+    # HIGH #1 & #2: No cross-owner grant fallback & expired session refusal.
+    register_dossier_schedule_grant(
+        owner_principal_id="op-reg-1",
+        operator_session_id="sess-reg-1",
+        expires_at=now + timedelta(hours=1),
+        allowed_connectors=frozenset({"github"}),
+    )
+    assert await resolve_active_dossier_schedule_grant(now, owner_principal_id=None) is None
+    assert await resolve_active_dossier_schedule_grant(now, owner_principal_id="op-other") is None
+    assert await resolve_active_dossier_schedule_grant(now, owner_principal_id="op-reg-1") is not None
+
+    async with db_engine.get_session() as s:
+        sess_exp = await s.get(OperatorSession, "sess-reg-exp")
+        assert sess_exp is not None
+        sess_exp.idle_expires_at = now - timedelta(seconds=1)
+        s.add(sess_exp)
+    register_dossier_schedule_grant(
+        owner_principal_id="op-reg-exp",
+        operator_session_id="sess-reg-exp",
+        expires_at=now + timedelta(hours=1),
+    )
+    assert await resolve_active_dossier_schedule_grant(now, owner_principal_id="op-reg-exp") is None
+
+    # HIGH #2b: allowed_connectors enforced in ResearchSourceCollector.
+    collector = ResearchSourceCollector(allowed_connectors=frozenset({"github"}))
+    inst = BlueprintInstance(
+        instance_id="bp-slack-1",
+        template_id="tpl-conn",
+        template_version="1.0.0",
+        name="Slack Watch",
+        enabled=True,
+        input_values={"connector": "slack"},
+        created_at=now.isoformat(),
+        updated_at=now.isoformat(),
+    )
+    tpl = BlueprintTemplate(
+        template_id="tpl-conn",
+        version="1.0.0",
+        name="Connector Watch",
+        description="test",
+        signal_adapter=SignalAdapterKind.CONNECTOR_READ,
+        predicate=PredicateConfig(kind=ChangePredicateKind.HASH_DIFF),
+        delivery_policy=DeliveryPolicyKind.ARTIFACT_ONLY,
+    )
+    collected = await collector.collect_async(inst, tpl)
+    assert collected.receipt.status is ResearchSourceStatus.BLOCKED
+    assert "connector_not_in_delegated_grant" in collected.receipt.detail
+
+    # HIGH #3: omitted owner_identity_id fails closed for identity-owned drafts.
+    clues = [
+        JudgmentClue(clue_id="rc1", kind=JudgmentClueKind.TRIAGE_DISMISSAL, scope="triage:connector_triage:slack:c9", summary="x"),
+        JudgmentClue(clue_id="rc2", kind=JudgmentClueKind.TRIAGE_DISMISSAL, scope="triage:connector_triage:slack:c9", summary="y"),
+    ]
+    drafts = await draft_nightly_judgment_rules(
+        owner_session_id="sess-reg-1",
+        owner_principal_id="op-reg-1",
+        owner_identity_id="id-reg-1",
+        extra_clues=clues,
+    )
+    assert len(drafts) == 1
+    assert await list_judgment_rule_drafts(owner_session_id="sess-reg-1", owner_principal_id="op-reg-1", owner_identity_id=None) == []
+    assert len(await list_judgment_rule_drafts(owner_session_id="sess-reg-1", owner_principal_id="op-reg-1", owner_identity_id="id-reg-1")) == 1
+
+    # MEDIUM #7: approval_required and approval:* scopes are never suppressed.
+    await transition_judgment_rule_draft(
+        owner_session_id="sess-reg-1",
+        owner_principal_id="op-reg-1",
+        owner_identity_id="id-reg-1",
+        draft_id=drafts[0]["draft_id"],
+        action=JudgmentRuleAction.ACCEPT,
+        expected_revision=drafts[0]["revision"],
+        expected_preview_digest=drafts[0]["preview_digest"],
+    )
+    assert (
+        await evaluate_active_judgment_rules(
+            owner_principal_id="op-reg-1",
+            owner_identity_id="id-reg-1",
+            scope="triage:connector_triage:slack:c9",
+            approval_required=True,
+        )
+    ).effect is JudgmentRuleEffect.ALLOW
+    assert (
+        await evaluate_active_judgment_rules(
+            owner_principal_id="op-reg-1",
+            owner_identity_id="id-reg-1",
+            scope="approval:execute_approved_action",
+        )
+    ).effect is JudgmentRuleEffect.ALLOW
+
+    # HIGH #4 & MEDIUM #7b: accept_followup returns 422 without goal; read-time caps at deprioritize (not stay_silent).
+    async with db_engine.get_session() as s:
+        disp = GuardianInboxDisposition(
+            owner_principal_id="op-reg-1",
+            owner_session_id="sess-reg-1",
+            source_kind=CONNECTOR_TRIAGE_SOURCE_KIND,
+            source_id="connector-triage:slack:c9:slack.messages.read:" + _sha256("ev-reg"),
+            source_digest=_sha256("ev-reg"),
+            goal_id="",
+            goal_revision=1,
+            watch_id="slack:c9",
+            plan_revision=1,
+            state="pending",
+            revision=1,
+            expires_at=now + timedelta(days=2),
+            created_at=now,
+            updated_at=now,
+        )
+        s.add(disp)
+        await s.flush()
+        disp_id = disp.id
+
+    with pytest.raises(InboxError) as exc:
+        await apply_action(
+            owner_principal_id="op-reg-1",
+            owner_session_id="sess-reg-1",
+            item_id=disp_id,
+            action="accept_followup",
+            expected_revision=1,
+            idempotency_key="acc-no-goal",
+        )
+    assert exc.value.code == "goal_required_for_followup"
+    assert exc.value.status_code == 422
+
+    detail = await get_owned_item(
+        owner_principal_id="op-reg-1",
+        owner_session_id="sess-reg-1",
+        item_id=disp_id,
+        operator=op,
+    )
+    assert detail["judgment_rule_effect"] == "deprioritize"
+    assert detail["outcome"] == "follow_up"
+    assert "accept_followup" not in detail["allowed_actions"]
+
+    # MEDIUM #5: promotion payload contracts + AuditEvent.
+    draft_rec = persist_local_draft_for_principal(
+        owner_principal_id="op-reg-1",
+        target_channel=LocalDraftChannel.EMAIL,
+        recipient="inbox",
+        subject="Status",
+        body="All green.",
+    )
+    assert draft_rec is not None
+    m365_payload = _default_promote_payload(draft_rec, connector_id="m365", action_kind="m365.mail.send")
+    assert m365_payload is not None and {"label", "conversation", "subject", "body"} <= set(m365_payload)
+    assert _default_promote_payload(draft_rec, connector_id="slack", action_kind="slack.message.reply") is None
+    assert _default_promote_payload(draft_rec, connector_id="gmail", action_kind="gmail.reply.send") is None
+
+    import src.api.local_drafts as local_drafts_mod
+    from fastapi import FastAPI
+
+    slack_draft = persist_local_draft_for_principal(
+        owner_principal_id="op-reg-1",
+        target_channel=LocalDraftChannel.SLACK,
+        recipient="C_REG",
+        body="Deploy done.",
+    )
+    assert slack_draft is not None
+    monkeypatch.setattr(local_drafts_mod, "require_authenticated_operator", lambda _req, required_grant=None: op)
+    app = FastAPI()
+    app.include_router(drafts_router, prefix="/api")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        prom_resp = await client.post(
+            f"/api/drafts/local/{slack_draft.draft_id}/promote",
+            json={"connector_id": "slack", "action_kind": "slack.message.post"},
+        )
+    assert prom_resp.status_code == 200, prom_resp.text
+    async with db_engine.get_session() as s:
+        audit_ev = (
+            await s.execute(
+                select(AuditEvent).where(AuditEvent.event_type == "local_draft_promoted")
+            )
+        ).scalars().first()
+    assert audit_ev is not None
+    audit_details = json.loads(audit_ev.details_json)
+    assert audit_details["draft_id"] == slack_draft.draft_id
+    assert audit_details["approval_id"] == prom_resp.json()["action_approval_card"]["approval_id"]
+
+    # MEDIUM #6: GovernedDraftStore refuses writing secret literals to disk.
+    secret_draft = StagedGovernedDraft(
+        owner_principal_id="op-reg-1",
+        operator_session_id="sess-reg-1",
+        approval_id="appr-secret-1",
+        job_id="job-secret-1",
+        contract=get_write_contract("slack", ConnectorWriteActionKind.SLACK_POST_MESSAGE.value),
+        card=ActionApprovalCard(
+            card_id="card-s",
+            connector_id="slack",
+            action_kind=ConnectorWriteActionKind.SLACK_POST_MESSAGE,
+            risk_tier=WriteRiskTier.EXTERNAL_MUTATION,
+            grant_scope=GrantScope.EXACT_PAYLOAD_ONCE,
+            recipient_summary="C_ENG",
+            subject_or_target="C_ENG",
+            payload_preview="redacted",
+            payload_digest="a" * 64,
+            approval_id="appr-secret-1",
+            job_id="job-secret-1",
+            readback_supported=True,
+            reversible=False,
+        ),
+        payload={"channel": "C_ENG", "text": "sk-proj-1234567890abcdefghijklmnop"},
+        idempotency_key="sec-1",
+    )
+    governed_draft_store.put(secret_draft)
+    assert GovernedDraftStore().get("op-reg-1", "sess-reg-1", "appr-secret-1") is None
+
+    # MEDIUM #8: policy.py never downgrades risk_level below inferred tier.
+    monkeypatch.setitem(
+        TOOL_METADATA,
+        "tmp_downgrade_test_tool",
+        {"policy_modes": ["full"], "risk_level": "low"},
+    )
+    assert get_tool_risk_level("tmp_downgrade_test_tool") == "high"
+
+    # MEDIUM #10: create_local_draft refuses oversize cleanly; append_local_note refuses empty content.
+    tokens = set_runtime_context("sess-reg-1", "balanced", trust_principal=op.principal)
+    try:
+        session_low_risk_grant_store.grant_session(
+            owner_principal_id="op-reg-1",
+            operator_session_id="sess-reg-1",
+            allowed_actions=[LowRiskActionKind.LOCAL_UNSENT_DRAFT, LowRiskActionKind.BOUNDED_LOCAL_NOTE_APPEND],
+            explicit_operator_opt_in=True,
+            note_vault_root=vault_root,
+        )
+        too_long = json.loads(await create_local_draft_async("note", "r" * 257, "body"))
+        assert too_long["status"] == "refused"
+        assert too_long["reason"] == "draft_recipient_too_long"
+
+        empty_note = json.loads(await append_local_note_async("empty.md", ""))
+        assert empty_note["status"] == "refused"
+        assert empty_note["reason"] == "note_content_empty"
+    finally:
+        reset_runtime_context(tokens)
+
+    # LOW #11: stale connection_revision grant is rejected by native SDK evidence reader.
+    async with db_engine.get_session() as s:
+        s.add(
+            ConnectorConnection(
+                connection_id="conn-rev-1",
+                owner_principal_id="op-reg-1",
+                owner_session_id="sess-reg-1",
+                connector_id="slack",
+                manifest_digest=_sha256("slack-manifest"),
+                auth_method="slack_oauth",
+                vault_secret_key="connectors/slack/conn-rev-1",
+                account_label="acme",
+                state="ready",
+                revision=2,
+            )
+        )
+        s.add(
+            ConnectorGrant(
+                grant_id="grant-stale-rev",
+                owner_principal_id="op-reg-1",
+                owner_session_id="sess-reg-1",
+                connector_id="slack",
+                connection_id="conn-rev-1",
+                connection_revision=1,
+                capability_id="slack.messages.read",
+                selectors_json='{"channel":"C1"}',
+                state="active",
+            )
+        )
+    monkeypatch.setattr(settings, "slack_connector_enabled", True)
+    tokens2 = set_runtime_context("sess-reg-1", "safe", trust_principal=op.principal)
+    try:
+        st_stale, items_stale, reason_stale = await _read_local_connectors_async("slack", {})
+        assert st_stale is ResearchSourceStatus.UNCONFIGURED
+        assert items_stale == []
+        assert reason_stale == "slack_read_consent_required"
+    finally:
+        reset_runtime_context(tokens2)
+
+    # LOW #13: outer \x00 delimiter avoids false subsequence subsumption.
+    sub_traces = [
+        {"trace_id": "t1", "status": "completed", "steps": [{"tool_name": "read_file"}, {"tool_name": "wiki_search"}, {"tool_name": "create_local_draft"}]},
+        {"trace_id": "t2", "status": "completed", "steps": [{"tool_name": "read_file"}, {"tool_name": "wiki_search"}, {"tool_name": "create_local_draft"}]},
+        {"trace_id": "t3", "status": "completed", "steps": [{"tool_name": "file"}, {"tool_name": "wiki_search"}, {"tool_name": "create"}]},
+        {"trace_id": "t4", "status": "completed", "steps": [{"tool_name": "file"}, {"tool_name": "wiki_search"}, {"tool_name": "create"}]},
+    ]
+    seqs = {c.tool_sequence for c in detect_repeated_tool_sequences(sub_traces)}
+    assert ("read_file", "wiki_search", "create_local_draft") in seqs
+    assert ("file", "wiki_search", "create") in seqs

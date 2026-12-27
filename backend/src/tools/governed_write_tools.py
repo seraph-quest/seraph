@@ -20,6 +20,7 @@ import errno
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import stat
@@ -194,15 +195,43 @@ def _open_governed_drafts_dir_fd(
     return cur_fd
 
 
+_logger = logging.getLogger(__name__)
+
+
+def _payload_contains_secret_literal(payload: Mapping[str, Any]) -> bool:
+    from src.evolution.engine import contains_secret_literal
+
+    serialized = json.dumps(dict(payload), sort_keys=True, separators=(",", ":"))
+    return contains_secret_literal(serialized)
+
+
 def _persist_staged_draft(draft: StagedGovernedDraft) -> None:
+    if _payload_contains_secret_literal(draft.payload):
+        _logger.warning(
+            "governed_draft_store: refused to persist staged draft containing secret literal (approval_id=%s)",
+            draft.approval_id,
+        )
+        return
     dir_fd = _open_governed_drafts_dir_fd(
         draft.owner_principal_id,
         draft.operator_session_id,
         create=True,
     )
     if dir_fd is None:
+        _logger.warning(
+            "governed_draft_store: unable to open storage directory (approval_id=%s)",
+            draft.approval_id,
+        )
         return
     file_name = _governed_draft_file_name(draft.approval_id)
+    existing = [name for name in os.listdir(dir_fd) if name.startswith("gd_") and name.endswith(".json")]
+    if file_name not in existing and len(existing) >= _MAX_STAGED_DRAFTS_PER_OWNER:
+        os.close(dir_fd)
+        _logger.warning(
+            "governed_draft_store: on-disk owner quota exceeded (approval_id=%s)",
+            draft.approval_id,
+        )
+        return
     tmp_name = f".{file_name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     encoded = json.dumps(
         {
@@ -221,6 +250,10 @@ def _persist_staged_draft(draft: StagedGovernedDraft) -> None:
     ).encode("utf-8")
     try:
         if len(encoded) > _MAX_PERSISTED_DRAFT_BYTES:
+            _logger.warning(
+                "governed_draft_store: staged draft exceeded byte cap (approval_id=%s)",
+                draft.approval_id,
+            )
             return
         fd = os.open(tmp_name, _FILE_CREATE_FLAGS, 0o600, dir_fd=dir_fd)
         try:
@@ -232,22 +265,37 @@ def _persist_staged_draft(draft: StagedGovernedDraft) -> None:
                     raise OSError("short write")
                 written += chunk
             os.fsync(fd)
-        except Exception:
+        except Exception as exc:
             os.close(fd)
             try:
                 os.unlink(tmp_name, dir_fd=dir_fd)
             except OSError:
                 pass
+            _logger.warning(
+                "governed_draft_store: failed writing staged draft (approval_id=%s, error=%s)",
+                draft.approval_id,
+                type(exc).__name__,
+            )
             return
         os.close(fd)
         try:
             os.replace(tmp_name, file_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        except OSError:
+        except OSError as exc:
             try:
                 os.unlink(tmp_name, dir_fd=dir_fd)
             except OSError:
                 pass
-    except OSError:
+            _logger.warning(
+                "governed_draft_store: failed replacing staged draft (approval_id=%s, error=%s)",
+                draft.approval_id,
+                type(exc).__name__,
+            )
+    except OSError as exc:
+        _logger.warning(
+            "governed_draft_store: persistence error (approval_id=%s, error=%s)",
+            draft.approval_id,
+            type(exc).__name__,
+        )
         return
     finally:
         os.close(dir_fd)
@@ -347,20 +395,17 @@ class GovernedDraftStore:
 
     def put(self, draft: StagedGovernedDraft) -> None:
         key = (draft.owner_principal_id, draft.operator_session_id, draft.approval_id)
-        evicted_keys: list[tuple[str, str, str]] = []
         with self._lock:
             if key not in self._by_approval:
                 owner_keys = [k for k in self._by_approval if k[0] == draft.owner_principal_id]
+                if len(owner_keys) < _MAX_STAGED_DRAFTS_PER_OWNER and len(self._by_approval) >= _MAX_STAGED_DRAFTS_GLOBAL:
+                    raise ConnectorRefused("governed_draft_capacity_exceeded")
                 while len(owner_keys) >= _MAX_STAGED_DRAFTS_PER_OWNER:
                     evicted = owner_keys.pop(0)
                     self._by_approval.pop(evicted, None)
-                    evicted_keys.append(evicted)
-                if len(self._by_approval) >= _MAX_STAGED_DRAFTS_GLOBAL:
-                    raise ConnectorRefused("governed_draft_capacity_exceeded")
+                    _unlink_staged_draft(*evicted)
             self._by_approval[key] = draft
-        for ev_principal, ev_session, ev_approval in evicted_keys:
-            _unlink_staged_draft(ev_principal, ev_session, ev_approval)
-        _persist_staged_draft(draft)
+            _persist_staged_draft(draft)
 
     def get(
         self,
@@ -371,13 +416,12 @@ class GovernedDraftStore:
         key = (owner_principal_id, operator_session_id, approval_id)
         with self._lock:
             cached = self._by_approval.get(key)
-        if cached is not None:
-            return cached
-        loaded = _load_staged_draft(owner_principal_id, operator_session_id, approval_id)
-        if loaded is not None:
-            with self._lock:
+            if cached is not None:
+                return cached
+            loaded = _load_staged_draft(owner_principal_id, operator_session_id, approval_id)
+            if loaded is not None:
                 self._by_approval.setdefault(key, loaded)
-        return loaded
+            return loaded
 
     def pop(
         self,
@@ -388,17 +432,17 @@ class GovernedDraftStore:
         key = (owner_principal_id, operator_session_id, approval_id)
         with self._lock:
             removed = self._by_approval.pop(key, None)
-        if removed is None:
-            removed = _load_staged_draft(owner_principal_id, operator_session_id, approval_id)
-        _unlink_staged_draft(owner_principal_id, operator_session_id, approval_id)
-        return removed
+            if removed is None:
+                removed = _load_staged_draft(owner_principal_id, operator_session_id, approval_id)
+            _unlink_staged_draft(owner_principal_id, operator_session_id, approval_id)
+            return removed
 
     def clear(self) -> None:
         with self._lock:
             keys = list(self._by_approval.keys())
             self._by_approval.clear()
-        for owner_principal_id, operator_session_id, approval_id in keys:
-            _unlink_staged_draft(owner_principal_id, operator_session_id, approval_id)
+            for owner_principal_id, operator_session_id, approval_id in keys:
+                _unlink_staged_draft(owner_principal_id, operator_session_id, approval_id)
 
 
 governed_draft_store = GovernedDraftStore()
@@ -989,8 +1033,8 @@ async def execute_approved_action_async(
         )
         if staged is None:
             return _refused(
-                "draft_unavailable_after_restart",
-                "Staged local draft is no longer present in this process; re-draft and re-approve.",
+                "draft_unavailable",
+                "Staged local draft is unavailable in durable storage; re-draft and re-approve.",
             )
         recomputed = canonical_write_payload_digest(
             staged.contract.connector_id,

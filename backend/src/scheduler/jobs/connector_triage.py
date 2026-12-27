@@ -332,13 +332,13 @@ async def run_connector_triage() -> dict[str, int]:
 
     try:
         active_sessions = await list_active_operator_sessions(now)
-        active_owners: list[tuple[str, str]] = []
+        active_owners: list[tuple[str, str, str | None]] = []
         seen_principals: set[str] = set()
-        for session_id, principal_id, _identity_id in active_sessions:
+        for session_id, principal_id, identity_id in active_sessions:
             if principal_id in seen_principals:
                 continue
             seen_principals.add(principal_id)
-            active_owners.append((principal_id, session_id))
+            active_owners.append((principal_id, session_id, identity_id))
 
         if not active_owners:
             await log_scheduler_job_event(
@@ -358,7 +358,7 @@ async def run_connector_triage() -> dict[str, int]:
                 "failed_owners": 0,
             }
 
-        for owner_principal_id, owner_session_id in active_owners:
+        for owner_principal_id, owner_session_id, owner_identity_id in active_owners:
             try:
                 owners_checked += 1
                 stored_hours, stored_tz = await _read_owner_quiet_hours(
@@ -401,6 +401,7 @@ async def run_connector_triage() -> dict[str, int]:
                         rule_decision = await evaluate_active_judgment_rules(
                             owner_principal_id=owner_principal_id,
                             owner_session_id=owner_session_id,
+                            owner_identity_id=owner_identity_id,
                             scope=f"triage:{CONNECTOR_TRIAGE_SOURCE_KIND}:{candidate.connector_id.value}:{candidate.connection_id}",
                             urgent=(candidate.urgency is TriageUrgency.URGENT),
                         )

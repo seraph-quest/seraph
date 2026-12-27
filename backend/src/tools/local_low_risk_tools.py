@@ -18,10 +18,15 @@ import os
 from pathlib import Path
 from typing import Any
 
+from fastapi import HTTPException
 from smolagents import tool  # type: ignore[import-untyped]
 
 from config.settings import settings
-from src.api.local_drafts import LocalDraftChannel, persist_local_draft_for_principal
+from src.api.local_drafts import (
+    MAX_LOCAL_DRAFT_FILE_BYTES,
+    LocalDraftChannel,
+    persist_local_draft_for_principal,
+)
 from src.approval.grant_scopes import (
     GrantScopeError,
     LowRiskActionKind,
@@ -85,6 +90,41 @@ async def create_local_draft_async(
             "recipient and body must be non-blank.",
             action_kind=action_kind,
         )
+    if len(clean_recipient) > 256:
+        return _refused(
+            "draft_recipient_too_long",
+            "recipient exceeds the 256-character limit.",
+            action_kind=action_kind,
+        )
+    if len(clean_body) > 16_000:
+        return _refused(
+            "draft_body_too_long",
+            "body exceeds the 16000-character limit.",
+            action_kind=action_kind,
+        )
+    if clean_subject is not None and len(clean_subject) > 256:
+        return _refused(
+            "draft_subject_too_long",
+            "subject exceeds the 256-character limit.",
+            action_kind=action_kind,
+        )
+    approx_bytes = len(
+        json.dumps(
+            {
+                "recipient": clean_recipient,
+                "body": clean_body,
+                "subject": clean_subject,
+                "target_channel": channel.value,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    if approx_bytes + 512 > MAX_LOCAL_DRAFT_FILE_BYTES:
+        return _refused(
+            "local_draft_too_large",
+            f"Draft exceeds the {MAX_LOCAL_DRAFT_FILE_BYTES}-byte storage cap.",
+            action_kind=action_kind,
+        )
 
     async with db_engine.get_session() as db:
         await assert_live_operator_session(db, context, "create_local_draft")
@@ -101,13 +141,19 @@ async def create_local_draft_async(
             action_kind=action_kind,
         )
 
-    record = persist_local_draft_for_principal(
-        owner_principal_id=context.principal_id,
-        target_channel=channel,
-        recipient=clean_recipient,
-        subject=clean_subject,
-        body=clean_body,
-    )
+    try:
+        record = persist_local_draft_for_principal(
+            owner_principal_id=context.principal_id,
+            target_channel=channel,
+            recipient=clean_recipient,
+            subject=clean_subject,
+            body=clean_body,
+        )
+    except HTTPException as exc:
+        detail: dict[str, Any] = exc.detail if isinstance(exc.detail, dict) else {}
+        code = str(detail.get("code") or "local_draft_storage_error")
+        return _refused(code, f"Local draft refused: {code}.", action_kind=action_kind)
+    assert record is not None
 
     async with db_engine.get_session() as db:
         db.add(
@@ -191,6 +237,12 @@ async def append_local_note_async(
         return _refused(
             "invalid_note_content",
             "content must be a UTF-8 string.",
+            action_kind=action_kind,
+        )
+    if not content:
+        return _refused(
+            "note_content_empty",
+            "content must not be empty.",
             action_kind=action_kind,
         )
     encoded = content.encode("utf-8")

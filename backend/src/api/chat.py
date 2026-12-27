@@ -12,6 +12,7 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from fastapi import APIRouter, HTTPException, Request as HttpRequest
+from fastapi.responses import JSONResponse
 
 from src.approval.exceptions import ApprovalRequired
 from src.approval.metadata import approval_wire_metadata
@@ -90,6 +91,12 @@ from src.llm_runtime import (
     set_current_llm_request_id,
 )
 from src.model_fabric import NoCompliantModelRouteError
+from src.model_fabric.near_attestation_policy import StreamVerificationState
+from src.model_fabric.near_tee import (
+    AttestedStreamEvent,
+    reset_attested_stream_event_callback,
+    set_attested_stream_event_callback,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -860,6 +867,16 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                 trust_principal=chat_principal,
             )
             revocation_scope = _begin_rest_revocation_watch(http_request)
+            attested_events: list[AttestedStreamEvent] = []
+            attested_terminal: AttestedStreamEvent | None = None
+
+            def _on_attested_event(event: AttestedStreamEvent) -> None:
+                nonlocal attested_terminal
+                attested_events.append(event)
+                if event.is_terminal:
+                    attested_terminal = event
+
+            attested_token = set_attested_stream_event_callback(_on_attested_event)
             try:
                 response_text = await asyncio.wait_for(
                     run_direct_local_chat(
@@ -872,8 +889,28 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                     ),
                     timeout=direct_chat_turn_timeout(),
                 )
+                if attested_events and (
+                    attested_terminal is None
+                    or attested_terminal.verification_state is not StreamVerificationState.RECEIPT_VERIFIED
+                ):
+                    reason_code = (
+                        attested_terminal.reason_code
+                        if attested_terminal is not None and attested_terminal.reason_code
+                        else "near_tee_receipt_verification_failed"
+                    )
+                    raise HTTPException(
+                        status_code=502,
+                        detail={
+                            "code": reason_code,
+                            "verification_state": StreamVerificationState.RECEIPT_FAILED.value,
+                            "retract_stream": True,
+                            "message": "NEAR receipt verification failed; output retracted.",
+                        },
+                    )
                 response_text = await redact_secrets_in_text(response_text)
                 assert_runtime_not_revoked()
+            except HTTPException:
+                raise
             except RuntimeRevokedError as exc:
                 await cordis_blocked("native_original_root_inactive")
                 raise HTTPException(
@@ -957,13 +994,23 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                 )
                 raise HTTPException(status_code=500, detail=safe_detail)
             finally:
+                reset_attested_stream_event_callback(attested_token)
                 reset_runtime_context(auth_tokens)
                 _finish_request(llm_request_id)
                 await _end_rest_revocation_watch(revocation_scope)
 
             await ensure_authorized(revocation_scope)
             assistant_message_id = assistant_message_id_for_ingress(ingress)
-            direct_metadata = chat_assistant_metadata(ingress, message_id=assistant_message_id)
+            direct_attestation_extra = (
+                attested_terminal.to_wire_fields()
+                if attested_terminal is not None
+                else None
+            )
+            direct_metadata = chat_assistant_metadata(
+                ingress,
+                message_id=assistant_message_id,
+                extra=direct_attestation_extra,
+            )
             if cordis_turn is not None:
                 await settle_cordis(response_text, assistant_message_id, direct_metadata, direct=True)
             else:
@@ -988,7 +1035,7 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                     "runtime": "direct-openrouter-chat",
                 },
             )
-            return ChatResponse(
+            direct_chat_response = ChatResponse(
                 response=response_text,
                 session_id=session.id,
                 conversation_id=ingress.conversation_id,
@@ -1003,6 +1050,14 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                 causation_id=ingress.message_id,
                 attachment_refs=ingress.attachment_refs,
             )
+            if attested_terminal is not None:
+                return JSONResponse(
+                    content={
+                        **direct_chat_response.model_dump(),
+                        **attested_terminal.to_wire_fields(),
+                    }
+                )
+            return direct_chat_response
 
         if is_onboarding:
             agent = create_onboarding_agent(request.message)

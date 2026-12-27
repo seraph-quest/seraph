@@ -638,10 +638,30 @@ def _build_local_model_pack_manifests() -> Mapping[str, LocalModelPackSpec]:
             default_port=18090,
             context_length=8192,
             pin_status=ManifestPinStatus.PENDING_REVIEW,
+            platform_binaries={
+                LocalPackPlatform.DARWIN_ARM64: LocalPackBinaryArtifact(
+                    url="https://github.com/ggml-org/llama.cpp/releases/download/b4560/llama-b4560-bin-macos-arm64.zip",
+                    sha256=None,
+                    max_bytes=128 * 1024 * 1024,
+                    filename="llama-server",
+                ),
+                LocalPackPlatform.LINUX_X86_64: LocalPackBinaryArtifact(
+                    url="https://github.com/ggml-org/llama.cpp/releases/download/b4560/llama-b4560-bin-ubuntu-x64.zip",
+                    sha256=None,
+                    max_bytes=128 * 1024 * 1024,
+                    filename="llama-server",
+                ),
+                LocalPackPlatform.LINUX_ARM64: LocalPackBinaryArtifact(
+                    url="https://github.com/ggml-org/llama.cpp/releases/download/b4560/llama-b4560-bin-ubuntu-arm64.zip",
+                    sha256=None,
+                    max_bytes=128 * 1024 * 1024,
+                    filename="llama-server",
+                ),
+            },
             notes=(
                 "Standard upstream llama-server binary only (zero custom kernels). "
-                "Awaiting reviewed release SHA-256 digest pin before download is enabled. "
-                "Binds 127.0.0.1 only; zero silent fallback to NEAR AI."
+                "Per-platform entries remain PENDING_REVIEW awaiting operator/release-supplied SHA-256 digest pins "
+                "before download is enabled. Binds 127.0.0.1 only; zero silent fallback to NEAR AI."
             ),
         ),
     )
@@ -2299,6 +2319,165 @@ class LocalLlamaServerManager:
             await asyncio.to_thread(self._terminate_and_reap_handle, handle)
 
 
+@dataclass(frozen=True)
+class VerifiedPinEntry:
+    """Offline SHA-256 digest receipt for reviewing and pinning local pack artifacts."""
+
+    binary_path: str
+    binary_sha256: str
+    binary_size_bytes: int
+    model_path: str
+    model_sha256: str
+    model_size_bytes: int
+    verified: bool
+    pin_status: ManifestPinStatus
+
+
+def _hash_artifact_path_nofollow(
+    artifact_path: Path | str,
+    *,
+    max_bytes: int,
+    label: str,
+) -> tuple[str, int]:
+    """Open ``artifact_path`` via ``dir_fd`` + ``O_NOFOLLOW``, verify regular file, and stream SHA-256."""
+    raw = Path(artifact_path)
+    if not raw.name or raw.name in {".", ".."}:
+        raise LocalModelPackError(
+            LocalModelPackErrorCode.OUTSIDE_ALLOWED_ROOT,
+            f"Invalid {label} path",
+            status_code=400,
+        )
+    parent = raw.parent
+    dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW
+    try:
+        dir_fd = os.open(parent, dir_flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise LocalModelPackError(
+                LocalModelPackErrorCode.SYMLINK_REJECTED,
+                f"Symlink or non-directory rejected for {label} parent directory",
+                status_code=409,
+            ) from exc
+        if exc.errno == errno.ENOENT:
+            raise LocalModelPackError(
+                LocalModelPackErrorCode.NOT_INSTALLED,
+                f"{label} parent directory does not exist",
+                status_code=404,
+            ) from exc
+        raise LocalModelPackError(
+            LocalModelPackErrorCode.TAMPERED_ARTIFACT,
+            f"Unable to open {label} parent directory securely: {exc.strerror}",
+            status_code=409,
+        ) from exc
+
+    try:
+        file_flags = os.O_RDONLY | _O_NOFOLLOW
+        try:
+            fd = os.open(raw.name, file_flags, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise LocalModelPackError(
+                    LocalModelPackErrorCode.SYMLINK_REJECTED,
+                    f"Symlink rejected for {label} file",
+                    status_code=409,
+                ) from exc
+            if exc.errno == errno.ENOENT:
+                raise LocalModelPackError(
+                    LocalModelPackErrorCode.NOT_INSTALLED,
+                    f"{label} file does not exist",
+                    status_code=404,
+                ) from exc
+            raise LocalModelPackError(
+                LocalModelPackErrorCode.TAMPERED_ARTIFACT,
+                f"Unable to read {label} file: {exc.strerror}",
+                status_code=409,
+            ) from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise LocalModelPackError(
+                    LocalModelPackErrorCode.NOT_REGULAR_FILE,
+                    f"{label} path is not a regular file",
+                    status_code=409,
+                )
+            if st.st_size > max_bytes:
+                raise LocalModelPackError(
+                    LocalModelPackErrorCode.SIZE_LIMIT_EXCEEDED,
+                    f"{label} exceeds maximum allowed byte cap",
+                    status_code=409,
+                )
+            hasher = hashlib.sha256()
+            total_read = 0
+            while True:
+                chunk = os.read(fd, _HASH_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_read += len(chunk)
+                if total_read > max_bytes:
+                    raise LocalModelPackError(
+                        LocalModelPackErrorCode.SIZE_LIMIT_EXCEEDED,
+                        f"{label} exceeded maximum allowed byte cap during read",
+                        status_code=409,
+                    )
+                hasher.update(chunk)
+            if total_read != st.st_size:
+                raise LocalModelPackError(
+                    LocalModelPackErrorCode.TAMPERED_ARTIFACT,
+                    f"{label} changed while hashing",
+                    status_code=409,
+                )
+            return hasher.hexdigest(), total_read
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+
+
+def compute_and_verify_pin_entry(
+    binary_path: Path | str,
+    model_path: Path | str,
+    expected_binary_sha256: str | None = None,
+    expected_model_sha256: str | None = None,
+    *,
+    max_binary_bytes: int = 512 * 1024 * 1024,
+    max_model_bytes: int = 16 * 1024 * 1024 * 1024,
+) -> VerifiedPinEntry:
+    """Pure offline helper computing/verifying streaming SHA-256 digests with ``dir_fd``/``O_NOFOLLOW``."""
+    binary_sha256, binary_size = _hash_artifact_path_nofollow(
+        binary_path, max_bytes=max_binary_bytes, label="binary"
+    )
+    model_sha256, model_size = _hash_artifact_path_nofollow(
+        model_path, max_bytes=max_model_bytes, label="model"
+    )
+    if expected_binary_sha256 is not None:
+        normalized_bin = _validate_sha256_literal(expected_binary_sha256, label="expected_binary_sha256")
+        if not hmac.compare_digest(binary_sha256, normalized_bin):
+            raise LocalModelPackError(
+                LocalModelPackErrorCode.SHA256_MISMATCH,
+                "Local pack binary SHA-256 does not match expected digest",
+                status_code=409,
+            )
+    if expected_model_sha256 is not None:
+        normalized_model = _validate_sha256_literal(expected_model_sha256, label="expected_model_sha256")
+        if not hmac.compare_digest(model_sha256, normalized_model):
+            raise LocalModelPackError(
+                LocalModelPackErrorCode.SHA256_MISMATCH,
+                "Local pack model SHA-256 does not match expected digest",
+                status_code=409,
+            )
+    both_verified = expected_binary_sha256 is not None and expected_model_sha256 is not None
+    return VerifiedPinEntry(
+        binary_path=str(binary_path),
+        binary_sha256=binary_sha256,
+        binary_size_bytes=binary_size,
+        model_path=str(model_path),
+        model_sha256=model_sha256,
+        model_size_bytes=model_size,
+        verified=both_verified,
+        pin_status=ManifestPinStatus.PINNED if both_verified else ManifestPinStatus.PENDING_REVIEW,
+    )
+
+
 local_model_pack_manager = LocalLlamaServerManager()
 
 
@@ -2328,7 +2507,9 @@ __all__ = [
     "ManagedChildProcess",
     "ManifestPinStatus",
     "ProcessFactory",
+    "VerifiedPinEntry",
     "canonical_local_packs_root",
+    "compute_and_verify_pin_entry",
     "compute_local_onnx_bundle_sha256_from_bytes",
     "current_local_pack_platform",
     "local_model_pack_manager",

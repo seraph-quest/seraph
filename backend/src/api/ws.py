@@ -23,6 +23,12 @@ from src.model_fabric.own_server_stream_tools import (
     reset_own_server_stream_delta_callback,
     set_own_server_stream_delta_callback,
 )
+from src.model_fabric.near_attestation_policy import StreamVerificationState
+from src.model_fabric.near_tee import (
+    AttestedStreamEvent,
+    reset_attested_stream_event_callback,
+    set_attested_stream_event_callback,
+)
 from src.auth.cancellation import RuntimeRevokedError, reset_revocation_guard, set_revocation_guard
 from src.agent.exceptions import ClarificationRequired
 from src.agent.direct_chat import (
@@ -146,6 +152,28 @@ def _ws_lineage_kwargs(
 
 class _DirectStreamOutcomeUncertain(Exception):
     """A remote stream failed without a confirmed complete response."""
+
+
+class _AttestedStreamReceiptFailed(Exception):
+    """An attested plaintext SSE stream failed terminal receipt verification."""
+
+    def __init__(self, reason_code: str, terminal: AttestedStreamEvent | None = None) -> None:
+        super().__init__(reason_code)
+        self.reason_code = reason_code
+        self.terminal = terminal
+
+
+def _dump_ws_response(
+    response: WSResponse,
+    *,
+    attestation_event: AttestedStreamEvent | None = None,
+) -> str:
+    """Serialize ``WSResponse``, attaching attestation verification fields only when active."""
+    if attestation_event is None:
+        return response.model_dump_json()
+    payload = response.model_dump()
+    payload.update(attestation_event.to_wire_fields())
+    return json.dumps(payload)
 
 
 class _OperatorSessionRevoked(Exception):
@@ -1209,36 +1237,63 @@ async def websocket_chat(websocket: WebSocket):
                         )
                     streamed_parts: list[str] = []
                     emitted_safe_chars = 0
+                    attested_events: list[AttestedStreamEvent] = []
+                    attested_latest: AttestedStreamEvent | None = None
+                    attested_terminal: AttestedStreamEvent | None = None
+
+                    def _on_attested_event(event: AttestedStreamEvent) -> None:
+                        nonlocal attested_latest, attested_terminal
+                        attested_events.append(event)
+                        attested_latest = event
+                        if event.is_terminal:
+                            attested_terminal = event
 
                     async def _stream_direct_reply() -> str:
                         nonlocal emitted_safe_chars
                         # aclosing: a cancelled or disconnected turn closes the
                         # provider stream in this task, so a NEAR TEE stream
                         # still reads its billing back inside the lease.
-                        with _ws_inference_ctx(operator):
-                            async with aclosing(stream_direct_local_chat(
-                                ws_msg.message,
-                                runtime_path=direct_runtime_path,
-                                is_onboarding=direct_is_onboarding,
-                                session_id=session.id,
-                                **({"ui_context": ws_msg.ui_context} if ws_msg.ui_context is not None else {}),
-                            )) as direct_stream:
-                                async for delta in direct_stream:
-                                    streamed_parts.append(delta)
-                                    safe_delta, emitted_safe_chars = await redact_secrets_for_streaming_snapshot(
-                                        "".join(streamed_parts),
-                                        emitted_safe_chars,
-                                    )
-                                    if safe_delta:
-                                        await websocket.send_text(
-                                            WSResponse(
-                                                type="delta",
-                                                content=safe_delta,
-                                                session_id=session.id,
-                                                **_ws_lineage_kwargs(session.id, operator, ingress),
-                                                seq=_next_seq(),
-                                            ).model_dump_json()
+                        attested_token = set_attested_stream_event_callback(_on_attested_event)
+                        try:
+                            with _ws_inference_ctx(operator):
+                                async with aclosing(stream_direct_local_chat(
+                                    ws_msg.message,
+                                    runtime_path=direct_runtime_path,
+                                    is_onboarding=direct_is_onboarding,
+                                    session_id=session.id,
+                                    **({"ui_context": ws_msg.ui_context} if ws_msg.ui_context is not None else {}),
+                                )) as direct_stream:
+                                    async for delta in direct_stream:
+                                        streamed_parts.append(delta)
+                                        safe_delta, emitted_safe_chars = await redact_secrets_for_streaming_snapshot(
+                                            "".join(streamed_parts),
+                                            emitted_safe_chars,
                                         )
+                                        if safe_delta:
+                                            await websocket.send_text(
+                                                _dump_ws_response(
+                                                    WSResponse(
+                                                        type="delta",
+                                                        content=safe_delta,
+                                                        session_id=session.id,
+                                                        **_ws_lineage_kwargs(session.id, operator, ingress),
+                                                        seq=_next_seq(),
+                                                    ),
+                                                    attestation_event=attested_latest,
+                                                )
+                                            )
+                        finally:
+                            reset_attested_stream_event_callback(attested_token)
+                        if attested_events and (
+                            attested_terminal is None
+                            or attested_terminal.verification_state is not StreamVerificationState.RECEIPT_VERIFIED
+                        ):
+                            reason_code = (
+                                attested_terminal.reason_code
+                                if attested_terminal is not None and attested_terminal.reason_code
+                                else "near_tee_receipt_verification_failed"
+                            )
+                            raise _AttestedStreamReceiptFailed(reason_code, attested_terminal)
                         return "".join(streamed_parts).strip()
 
                     try:
@@ -1251,6 +1306,8 @@ async def websocket_chat(websocket: WebSocket):
                         raise
                     except _OperatorSessionRevoked:
                         raise
+                    except _AttestedStreamReceiptFailed:
+                        raise
                     except NoCompliantModelRouteError as exc:
                         # Route admission failed before an upstream request
                         # could be sent. Do not describe this as an uncertain
@@ -1258,9 +1315,63 @@ async def websocket_chat(websocket: WebSocket):
                         # that never reached OpenRouter.
                         raise exc
                     except Exception as exc:
+                        if attested_events:
+                            reason_code = (
+                                attested_terminal.reason_code
+                                if attested_terminal is not None and attested_terminal.reason_code
+                                else getattr(exc, "code", None) or "near_tee_receipt_verification_failed"
+                            )
+                            raise _AttestedStreamReceiptFailed(reason_code, attested_terminal) from exc
                         raise _DirectStreamOutcomeUncertain(str(exc)) from exc
 
                     final_result = await redact_secrets_in_text(final_result, fail_closed=True)
+                except _AttestedStreamReceiptFailed as exc:
+                    await _cordis_blocked(exc.reason_code)
+                    failed_event = exc.terminal
+                    if failed_event is None or failed_event.verification_state is not StreamVerificationState.RECEIPT_FAILED:
+                        failed_payload = {
+                            **WSResponse(
+                                type="error",
+                                content="NEAR receipt verification failed; streamed output was retracted.",
+                                session_id=session.id,
+                                reason=exc.reason_code,
+                                seq=_next_seq(),
+                            ).model_dump(),
+                            "verification_state": StreamVerificationState.RECEIPT_FAILED.value,
+                            "retract_stream": True,
+                            "reason_code": exc.reason_code,
+                        }
+                        frame_json = json.dumps(failed_payload)
+                    else:
+                        frame_json = _dump_ws_response(
+                            WSResponse(
+                                type="error",
+                                content="NEAR receipt verification failed; streamed output was retracted.",
+                                session_id=session.id,
+                                reason=exc.reason_code,
+                                seq=_next_seq(),
+                            ),
+                            attestation_event=failed_event,
+                        )
+                    await log_agent_run_event(
+                        session_id=session.id,
+                        transport="websocket",
+                        is_onboarding=direct_is_onboarding,
+                        outcome="failed",
+                        policy_mode=get_current_tool_policy_mode(),
+                        details={
+                            "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
+                            "message_length": len(ws_msg.message),
+                            "error": exc.reason_code,
+                            "request_id": llm_request_id,
+                            "runtime": "direct-openrouter-chat",
+                            "verification_state": StreamVerificationState.RECEIPT_FAILED.value,
+                            "retract_stream": True,
+                        },
+                    )
+                    active_turn_completed = True
+                    await websocket.send_text(frame_json)
+                    continue
                 except _OperatorSessionRevoked:
                     active_turn_completed = True
                     await _cordis_blocked("native_original_root_inactive")
@@ -1401,10 +1512,16 @@ async def websocket_chat(websocket: WebSocket):
                 direct_assistant_message_id = (
                     assistant_message_id_for_ingress(ingress) if ingress is not None else None
                 )
+                direct_attestation_extra = (
+                    attested_terminal.to_wire_fields()
+                    if attested_terminal is not None
+                    else None
+                )
                 direct_metadata = (
                     chat_assistant_metadata(
                         ingress,
                         message_id=direct_assistant_message_id,
+                        extra=direct_attestation_extra,
                     )
                     if ingress is not None and direct_assistant_message_id is not None
                     else None
@@ -1449,22 +1566,25 @@ async def websocket_chat(websocket: WebSocket):
                     },
                 )
                 await websocket.send_text(
-                    WSResponse(
-                        type="final",
-                        content=final_result,
-                        session_id=session.id,
-                        **_ws_lineage_kwargs(
-                            session.id,
-                            operator,
-                            ingress,
-                            message_id=(
-                                assistant_message_id_for_ingress(ingress)
-                                if ingress is not None
-                                else None
+                    _dump_ws_response(
+                        WSResponse(
+                            type="final",
+                            content=final_result,
+                            session_id=session.id,
+                            **_ws_lineage_kwargs(
+                                session.id,
+                                operator,
+                                ingress,
+                                message_id=(
+                                    assistant_message_id_for_ingress(ingress)
+                                    if ingress is not None
+                                    else None
+                                ),
                             ),
+                            seq=_next_seq(),
                         ),
-                        seq=_next_seq(),
-                    ).model_dump_json()
+                        attestation_event=attested_terminal,
+                    )
                 )
                 continue
 

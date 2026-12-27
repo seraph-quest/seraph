@@ -3137,6 +3137,7 @@ async def _near_tee_stream(
         NearTeeStreamState,
         assert_near_attested_stream_call_allowed,
         assert_near_streaming_mode_supported,
+        emit_attested_stream_event,
         near_tee_attested_plaintext_stream_transport,
         near_tee_precontact_reason,
         near_tee_stream_transport,
@@ -3187,6 +3188,7 @@ async def _near_tee_stream(
                 read_receipt=read_receipt,
                 e2ee_v4=e2ee_v4,
             ):
+                emit_attested_stream_event(event)
                 if on_verification_event is not None:
                     on_verification_event(event)
                 if not event.is_terminal and event.delta:

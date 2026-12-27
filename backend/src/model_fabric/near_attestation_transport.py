@@ -11,13 +11,16 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from hashlib import sha256
 from hmac import compare_digest
-from importlib.metadata import version
+import inspect
+from importlib.metadata import PackageNotFoundError, version
 import re
 import ssl
 from threading import Lock
 from typing import Any
 
+import httpcore
 import httpx
+from packaging.version import InvalidVersion, Version
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
@@ -39,11 +42,52 @@ _CALLER_HEADERS = frozenset({
 })
 
 
+_MIN_HTTPCORE_VERSION = Version("1.0.9")
+_MAX_HTTPCORE_VERSION_EXCLUSIVE = Version("1.1.0")
+
+
+def _verify_httpcore_hooks() -> None:
+    """Verify required httpcore async trace hooks exist before pre-write pinning."""
+    trace_mod = getattr(httpcore, "_trace", None)
+    trace_cls = getattr(trace_mod, "Trace", None)
+    if trace_cls is None or not callable(getattr(trace_cls, "atrace", None)) or not callable(getattr(trace_cls, "__aexit__", None)):
+        raise NearAttestationDenied("near_attestation_transport_incompatible")
+
+    async_mod = getattr(httpcore, "_async", None)
+    conn_mod = getattr(async_mod, "connection", None)
+    http11_mod = getattr(async_mod, "http11", None)
+    conn_cls = getattr(conn_mod, "AsyncHTTPConnection", None)
+    http11_cls = getattr(http11_mod, "AsyncHTTP11Connection", None)
+    connect_fn = getattr(conn_cls, "_connect", None)
+    send_headers_fn = getattr(http11_cls, "_send_request_headers", None)
+    if (
+        not callable(connect_fn)
+        or not callable(send_headers_fn)
+        or not hasattr(httpcore, "AsyncConnectionPool")
+        or not hasattr(httpcore, "AsyncHTTP11Connection")
+    ):
+        raise NearAttestationDenied("near_attestation_transport_incompatible")
+
+    # Best-effort source verification when source is bundled; catches renamed trace events.
+    try:
+        connect_src = inspect.getsource(connect_fn)
+        send_headers_src = inspect.getsource(send_headers_fn)
+    except (OSError, TypeError):
+        return
+    if "start_tls" not in connect_src or "send_request_headers" not in send_headers_src:
+        raise NearAttestationDenied("near_attestation_transport_incompatible")
+
+
 def require_attestation_transport_version() -> None:
-    # httpcore 1.0.9 traces are awaited before the corresponding
-    # HTTP/1.1 header write. Re-review the boundary on a dependency change.
-    if version("httpcore") != "1.0.9":
-        raise NearAttestationDenied("near_attestation_transport_version_unsupported")
+    # httpcore 1.0.9..1.0.x traces are awaited before the corresponding
+    # HTTP/1.1 header write; fail closed outside that range or if hooks drift.
+    try:
+        installed = Version(version("httpcore"))
+    except (PackageNotFoundError, InvalidVersion):
+        raise NearAttestationDenied("near_attestation_transport_incompatible") from None
+    if not (_MIN_HTTPCORE_VERSION <= installed < _MAX_HTTPCORE_VERSION_EXCLUSIVE):
+        raise NearAttestationDenied("near_attestation_transport_incompatible")
+    _verify_httpcore_hooks()
 
 
 def attestation_peer_spki(stream: Any) -> bytes:

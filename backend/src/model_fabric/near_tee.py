@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
+import contextvars
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
@@ -959,6 +960,48 @@ class AttestedStreamEvent:
                 raise NearAttestationDenied("near_attestation_stream_state_invalid")
         else:
             raise NearAttestationDenied("near_attestation_stream_state_invalid")
+
+    def to_wire_fields(self) -> dict[str, object]:
+        """Project typed stream verification fields for WS/chat wire payloads."""
+        fields: dict[str, object] = {
+            "verification_state": self.verification_state.value,
+            "retract_stream": self.retract_stream,
+            "tcb_status": self.tcb_status.value,
+            "tee_verified": self.tee_verified,
+        }
+        if self.amber_disclosure is not None:
+            fields["amber_disclosure"] = self.amber_disclosure
+        if self.reason_code is not None:
+            fields["reason_code"] = self.reason_code
+        if self.completion_id is not None:
+            fields["completion_id"] = self.completion_id
+        return fields
+
+
+_ATTESTED_STREAM_EVENT_CALLBACK: contextvars.ContextVar[
+    Callable[[AttestedStreamEvent], None] | None
+] = contextvars.ContextVar("near_attested_stream_event_callback", default=None)
+
+
+def set_attested_stream_event_callback(
+    callback: Callable[[AttestedStreamEvent], None] | None,
+) -> contextvars.Token[Callable[[AttestedStreamEvent], None] | None]:
+    """Bind a per-task callback receiving ``AttestedStreamEvent`` frames when attested streaming is active."""
+    return _ATTESTED_STREAM_EVENT_CALLBACK.set(callback)
+
+
+def reset_attested_stream_event_callback(
+    token: contextvars.Token[Callable[[AttestedStreamEvent], None] | None],
+) -> None:
+    """Restore the previous attested stream event callback binding."""
+    _ATTESTED_STREAM_EVENT_CALLBACK.reset(token)
+
+
+def emit_attested_stream_event(event: AttestedStreamEvent) -> None:
+    """Forward an ``AttestedStreamEvent`` to the active task callback, if bound."""
+    callback = _ATTESTED_STREAM_EVENT_CALLBACK.get()
+    if callback is not None:
+        callback(event)
 
 
 class AttestedStreamController:

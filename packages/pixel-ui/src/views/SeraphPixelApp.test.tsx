@@ -1561,6 +1561,15 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     expect(screen.queryByText(/SECRET_UNVERIFIED_PLAINTEXT_MUST_NOT_RENDER/)).not.toBeInTheDocument();
     unmount();
 
+    // HUD must also suppress retracted plaintext on ReceiptFailed
+    const { unmount: unmountHudRetracted } = render(<SeraphPixelApp bridge={bridge} mode="hud" />);
+    expect(await screen.findByTestId("hud-retracted-stream-message")).toHaveAttribute("role", "alert");
+    expect(screen.getByTestId("hud-retracted-stream-message")).toHaveTextContent(
+      "Verification failed — retracted",
+    );
+    expect(screen.queryByText(/SECRET_UNVERIFIED_PLAINTEXT_MUST_NOT_RENDER/)).not.toBeInTheDocument();
+    unmountHudRetracted();
+
     // Missing toolName approval in HUD must fail closed to Review in Settings
     snapshot.messages = [
       {

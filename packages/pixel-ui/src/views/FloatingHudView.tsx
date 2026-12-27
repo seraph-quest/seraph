@@ -7,6 +7,7 @@ import {
   PixelIconName,
   RpgView,
   SettingsSection,
+  StreamVerificationState,
 } from "../types";
 import {
   COMPANION_STATE_LABELS,
@@ -465,17 +466,37 @@ function isProtectedActionKind(actionKind?: string | null): boolean {
         ) : null}
 
         {visibleReply ? (
-          <div className="px-hud-bubble px-hud-bubble--reply" role="status">
-            <div className="px-hud-bubble-text">{stripInlineMarkdown(visibleReply.content)}</div>
-            <button
-              type="button"
-              className="px-hud-mini-btn"
-              aria-label="Dismiss reply"
-              onClick={() => setDismissedMsgId(visibleReply.id)}
+          visibleReply.verificationState === StreamVerificationState.ReceiptFailed ? (
+            <div
+              className="px-hud-bubble px-hud-bubble--error"
+              role="alert"
+              data-testid="hud-retracted-stream-message"
             >
-              <PixelIcon name={PixelIconName.Close} size={16} />
-            </button>
-          </div>
+              <div className="px-hud-bubble-text">
+                <strong>Verification failed — retracted:</strong> This streamed response failed receipt verification and was retracted.
+              </div>
+              <button
+                type="button"
+                className="px-hud-mini-btn"
+                aria-label="Dismiss reply"
+                onClick={() => setDismissedMsgId(visibleReply.id)}
+              >
+                <PixelIcon name={PixelIconName.Close} size={16} />
+              </button>
+            </div>
+          ) : (
+            <div className="px-hud-bubble px-hud-bubble--reply" role="status">
+              <div className="px-hud-bubble-text">{stripInlineMarkdown(visibleReply.content)}</div>
+              <button
+                type="button"
+                className="px-hud-mini-btn"
+                aria-label="Dismiss reply"
+                onClick={() => setDismissedMsgId(visibleReply.id)}
+              >
+                <PixelIcon name={PixelIconName.Close} size={16} />
+              </button>
+            </div>
+          )
         ) : null}
 
         {humanizedError ? (

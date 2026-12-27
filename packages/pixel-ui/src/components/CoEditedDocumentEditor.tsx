@@ -17,7 +17,7 @@ export enum CoEditProposalStatus {
 
 export interface DocumentRevisionItem {
   revision: number;
-  author: CoEditAuthorKind | string;
+  author: CoEditAuthorKind;
   created_at: string;
   markdown_body: string;
   note: string;
@@ -34,8 +34,8 @@ export interface DocumentProposalItem {
   proposed_body: string;
   rationale: string;
   source_ref: string;
-  author: CoEditAuthorKind | string;
-  status: CoEditProposalStatus | string;
+  author: CoEditAuthorKind;
+  status: CoEditProposalStatus;
   created_at: string;
   decided_at?: string | null;
   applied_revision?: number | null;
@@ -173,12 +173,15 @@ export function CoEditedDocumentEditor({ bridge }: CoEditedDocumentEditorProps) 
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
+  const openSeqRef = useRef(0);
+  const mutatingRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       loadSeqRef.current += 1;
+      openSeqRef.current += 1;
     };
   }, []);
 
@@ -210,6 +213,7 @@ export function CoEditedDocumentEditor({ bridge }: CoEditedDocumentEditorProps) 
   }, [loadList]);
 
   const openDocument = useCallback(async (docId: string) => {
+    const seq = ++openSeqRef.current;
     setBusyAction(`open:${docId}`);
     setError(null);
     setMessage(null);
@@ -218,52 +222,63 @@ export function CoEditedDocumentEditor({ bridge }: CoEditedDocumentEditorProps) 
       const resp = await bridge.apiFetch(`/api/documents/coedit/${encodeURIComponent(docId)}`, {
         cache: "no-store",
       });
+      if (!mountedRef.current || openSeqRef.current !== seq) return;
       if (!resp.ok) {
         const parsed = await parseErrorResponse(resp, "Could not load document");
-        if (mountedRef.current) setError(parsed.message);
+        if (mountedRef.current && openSeqRef.current === seq) setError(parsed.message);
         return;
       }
       const doc = (await resp.json()) as CoEditedDocument;
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || openSeqRef.current !== seq) return;
       setSelectedDoc(doc);
       setDraftBody(doc.markdown_body);
       setEditNote("");
     } catch (err) {
-      if (mountedRef.current) setError(humanizeError(String(err)).summary);
+      if (mountedRef.current && openSeqRef.current === seq) {
+        setError(humanizeError(String(err)).summary);
+      }
     } finally {
-      if (mountedRef.current) setBusyAction(null);
+      if (mountedRef.current && openSeqRef.current === seq) setBusyAction(null);
     }
   }, [bridge]);
 
-  const applyServerDoc = useCallback((doc: CoEditedDocument, notice: string) => {
-    setSelectedDoc(doc);
-    setDraftBody(doc.markdown_body);
-    setEditNote("");
-    setConflict(null);
-    setError(null);
-    setMessage(notice);
-    setDocuments((prev) => {
-      const pendingCount = doc.proposals.filter((p) => p.status === CoEditProposalStatus.Pending).length;
-      const nextSummary: CoEditedDocumentSummary = {
-        doc_id: doc.doc_id,
-        title: doc.title,
-        goal_id: doc.goal_id ?? null,
-        task_id: doc.task_id ?? null,
-        current_revision: doc.current_revision,
-        pending_proposal_count: pendingCount,
-        created_at: doc.created_at,
-        updated_at: doc.updated_at,
-      };
-      const others = prev.filter((item) => item.doc_id !== doc.doc_id);
-      return [nextSummary, ...others];
-    });
-  }, []);
+  const applyServerDoc = useCallback(
+    (doc: CoEditedDocument, notice: string, options?: { preserveDraft?: boolean }) => {
+      const keepDraft = options?.preserveDraft === true;
+      setSelectedDoc(doc);
+      if (!keepDraft) {
+        setDraftBody(doc.markdown_body);
+        setEditNote("");
+      }
+      setConflict(null);
+      setError(null);
+      setMessage(keepDraft ? `${notice} Unsaved editor draft preserved.` : notice);
+      setDocuments((prev) => {
+        const pendingCount = doc.proposals.filter((p) => p.status === CoEditProposalStatus.Pending).length;
+        const nextSummary: CoEditedDocumentSummary = {
+          doc_id: doc.doc_id,
+          title: doc.title,
+          goal_id: doc.goal_id ?? null,
+          task_id: doc.task_id ?? null,
+          current_revision: doc.current_revision,
+          pending_proposal_count: pendingCount,
+          created_at: doc.created_at,
+          updated_at: doc.updated_at,
+        };
+        const others = prev.filter((item) => item.doc_id !== doc.doc_id);
+        return [nextSummary, ...others];
+      });
+    },
+    [],
+  );
 
   const handleCreate = async () => {
+    if (mutatingRef.current) return;
     if (!newTitle.trim()) {
       setError("Enter a document title first.");
       return;
     }
+    mutatingRef.current = true;
     setBusyAction("create");
     setError(null);
     setMessage(null);
@@ -294,12 +309,14 @@ export function CoEditedDocumentEditor({ bridge }: CoEditedDocumentEditorProps) 
     } catch (err) {
       if (mountedRef.current) setError(humanizeError(String(err)).summary);
     } finally {
+      mutatingRef.current = false;
       if (mountedRef.current) setBusyAction(null);
     }
   };
 
   const handleSaveEdit = async () => {
-    if (!selectedDoc) return;
+    if (!selectedDoc || mutatingRef.current) return;
+    mutatingRef.current = true;
     setBusyAction("save");
     setError(null);
     setMessage(null);
@@ -337,12 +354,15 @@ export function CoEditedDocumentEditor({ bridge }: CoEditedDocumentEditorProps) 
     } catch (err) {
       if (mountedRef.current) setError(humanizeError(String(err)).summary);
     } finally {
+      mutatingRef.current = false;
       if (mountedRef.current) setBusyAction(null);
     }
   };
 
   const handleDecideProposal = async (proposal: DocumentProposalItem, accept: boolean) => {
-    if (!selectedDoc) return;
+    if (!selectedDoc || mutatingRef.current) return;
+    const isDirty = draftBody !== selectedDoc.markdown_body;
+    mutatingRef.current = true;
     setBusyAction(`proposal:${proposal.proposal_id}`);
     setError(null);
     setMessage(null);
@@ -379,17 +399,21 @@ export function CoEditedDocumentEditor({ bridge }: CoEditedDocumentEditorProps) 
           accept
             ? `Accepted patch for "${proposal.section_heading}" (rev ${updated.current_revision}).`
             : `Rejected patch for "${proposal.section_heading}".`,
+          { preserveDraft: isDirty || !accept },
         );
       }
     } catch (err) {
       if (mountedRef.current) setError(humanizeError(String(err)).summary);
     } finally {
+      mutatingRef.current = false;
       if (mountedRef.current) setBusyAction(null);
     }
   };
 
   const handleRevert = async (targetRevision: number) => {
-    if (!selectedDoc) return;
+    if (!selectedDoc || mutatingRef.current) return;
+    const isDirty = draftBody !== selectedDoc.markdown_body;
+    mutatingRef.current = true;
     setBusyAction(`revert:${targetRevision}`);
     setError(null);
     setMessage(null);
@@ -421,17 +445,23 @@ export function CoEditedDocumentEditor({ bridge }: CoEditedDocumentEditorProps) 
       }
       const updated = (await resp.json()) as CoEditedDocument;
       if (mountedRef.current) {
-        applyServerDoc(updated, `Reverted to revision ${targetRevision} (new rev ${updated.current_revision}).`);
+        applyServerDoc(
+          updated,
+          `Reverted to revision ${targetRevision} (new rev ${updated.current_revision}).`,
+          { preserveDraft: isDirty },
+        );
       }
     } catch (err) {
       if (mountedRef.current) setError(humanizeError(String(err)).summary);
     } finally {
+      mutatingRef.current = false;
       if (mountedRef.current) setBusyAction(null);
     }
   };
 
   const handleExport = async () => {
-    if (!selectedDoc) return;
+    if (!selectedDoc || mutatingRef.current) return;
+    mutatingRef.current = true;
     setBusyAction("export");
     setError(null);
     setMessage(null);
@@ -446,8 +476,10 @@ export function CoEditedDocumentEditor({ bridge }: CoEditedDocumentEditorProps) 
         return;
       }
       const rawContentType = (resp.headers.get("Content-Type") ?? "").split(";", 1)[0]?.trim().toLowerCase() ?? "";
-      if (rawContentType && rawContentType !== "text/markdown" && rawContentType !== "text/plain") {
-        if (mountedRef.current) setError(`Blocked unexpected export content type: ${rawContentType}.`);
+      if (rawContentType !== "text/markdown" && rawContentType !== "text/plain") {
+        if (mountedRef.current) {
+          setError(`Blocked unexpected export content type: ${rawContentType || "missing"}.`);
+        }
         return;
       }
       const fallbackName = sanitizeFilename(`${selectedDoc.doc_id}.md`, "document.md");
@@ -455,21 +487,21 @@ export function CoEditedDocumentEditor({ bridge }: CoEditedDocumentEditorProps) 
       const markdownText = await resp.text();
       const blob = new Blob([markdownText], { type: "text/markdown;charset=utf-8" });
       const url = URL.createObjectURL(blob);
-      try {
-        const anchor = document.createElement("a");
-        anchor.href = url;
-        anchor.download = filename;
-        anchor.rel = "noopener";
-        document.body.appendChild(anchor);
-        anchor.click();
-        anchor.remove();
-      } finally {
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = filename;
+      anchor.rel = "noopener";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => {
         URL.revokeObjectURL(url);
-      }
+      }, 1000);
       if (mountedRef.current) setMessage(`Exported ${filename}.`);
     } catch (err) {
       if (mountedRef.current) setError(err instanceof Error ? err.message : "Could not export Markdown.");
     } finally {
+      mutatingRef.current = false;
       if (mountedRef.current) setBusyAction(null);
     }
   };
@@ -588,7 +620,7 @@ export function CoEditedDocumentEditor({ bridge }: CoEditedDocumentEditorProps) 
                   ) : null}
                   <PixelButton
                     variant={selectedDoc?.doc_id === doc.doc_id ? ButtonVariant.Primary : ButtonVariant.Secondary}
-                    disabled={busyAction === `open:${doc.doc_id}`}
+                    disabled={mutatingRef.current}
                     onClick={() => void openDocument(doc.doc_id)}
                   >
                     <span>Open</span>
@@ -616,14 +648,14 @@ export function CoEditedDocumentEditor({ bridge }: CoEditedDocumentEditorProps) 
                 <PixelBadge tone={BadgeTone.Off}>rev {selectedDoc.current_revision}</PixelBadge>
                 <PixelButton
                   variant={ButtonVariant.Ghost}
-                  disabled={busyAction === "export"}
+                  disabled={busyAction !== null}
                   onClick={() => void handleExport()}
                 >
                   <span>Export Markdown</span>
                 </PixelButton>
                 <PixelButton
                   variant={ButtonVariant.Ghost}
-                  disabled={busyAction === `open:${selectedDoc.doc_id}`}
+                  disabled={busyAction !== null}
                   onClick={() => void openDocument(selectedDoc.doc_id)}
                 >
                   <span>Reload Latest</span>
@@ -667,7 +699,7 @@ export function CoEditedDocumentEditor({ bridge }: CoEditedDocumentEditorProps) 
                 />
                 <PixelButton
                   variant={ButtonVariant.Primary}
-                  disabled={busyAction === "save"}
+                  disabled={busyAction !== null}
                   onClick={() => void handleSaveEdit()}
                 >
                   <span>Save Edit</span>
@@ -704,14 +736,14 @@ export function CoEditedDocumentEditor({ bridge }: CoEditedDocumentEditorProps) 
                         <div className="px-row-gap">
                           <PixelButton
                             variant={ButtonVariant.Primary}
-                            disabled={busyAction === `proposal:${proposal.proposal_id}`}
+                            disabled={busyAction !== null}
                             onClick={() => void handleDecideProposal(proposal, true)}
                           >
                             <span>Accept Patch</span>
                           </PixelButton>
                           <PixelButton
                             variant={ButtonVariant.Ghost}
-                            disabled={busyAction === `proposal:${proposal.proposal_id}`}
+                            disabled={busyAction !== null}
                             onClick={() => void handleDecideProposal(proposal, false)}
                           >
                             <span>Reject Patch</span>
@@ -756,7 +788,7 @@ export function CoEditedDocumentEditor({ bridge }: CoEditedDocumentEditorProps) 
                         variant={ButtonVariant.Secondary}
                         disabled={
                           rev.revision === selectedDoc.current_revision
-                          || busyAction === `revert:${rev.revision}`
+                          || busyAction !== null
                         }
                         onClick={() => void handleRevert(rev.revision)}
                       >

@@ -1224,6 +1224,7 @@ async def _active_task_repo_root_sha256(
     from sqlmodel import col
     from src.db.models import WorkBoardAttempt, WorkflowRunState
     from src.workflows.general_task_guard import _history
+    from src.workflows.job_runtime import _digest
 
     attempt = await db.scalar(
         select(WorkBoardAttempt)
@@ -1254,8 +1255,13 @@ async def _active_task_repo_root_sha256(
         return None
     if len(records) != 1:
         return None
-    payload = records[0].get("payload")
-    if not isinstance(payload, dict):
+    record = records[0]
+    payload = record.get("payload")
+    if (
+        record.get("safe") is not True
+        or not isinstance(payload, dict)
+        or record.get("state_digest") != _digest(payload)
+    ):
         return None
     recorded_sha = payload.get("repo_root_sha256")
     if isinstance(recorded_sha, str) and _SHA.fullmatch(recorded_sha.strip().lower()):
@@ -1282,8 +1288,14 @@ async def _assert_repository_lane_available(
     """Fail closed if the same ``(workspace_owner, canonical_repo_root_sha256)`` lane is busy.
 
     Distinct repositories owned by the same or different operators do not block
-    each other. Legacy running rows without a recoverable ``repo_root_sha256``
-    (or callers that omit the target key) fail closed conservatively.
+    each other here. Legacy running rows without a recoverable
+    ``repo_root_sha256`` (or callers that omit the target key) fail closed
+    conservatively.
+
+    Note: end-to-end concurrent distinct-repo execution also awaits updating
+    the workspace-wide ``.repo-repair-execution.lock`` in
+    ``src.workflows.repair_capacity`` and the global reservation check in
+    ``src.workflows.job_runtime_execution.reserve_repo_repair_execution``.
     """
     from sqlalchemy import select
     from sqlmodel import col
@@ -4414,8 +4426,15 @@ def read_repository_original(run):
     required = {"schema_version", "repository_job_id", "repository_task_id", "repository_attempt_id",
         "repository_input_artifact_digest", "original_input", "compiled_input", "original_deadline_at",
         "original_max_cost_microusd", "group", "native_binding", "source_binding"}
-    if set(payload) != required or payload["schema_version"] != "repository.original.v1":
+    keys = set(payload)
+    if (keys not in (required, required | {"repo_root_sha256"})
+            or payload["schema_version"] != "repository.original.v1"):
         raise DurableJobLeaseError("original fixed repository source shape changed")
+    if "repo_root_sha256" in payload and (
+        not isinstance(payload["repo_root_sha256"], str)
+        or not _SHA.fullmatch(payload["repo_root_sha256"])
+    ):
+        raise DurableJobLeaseError("original fixed repository root digest changed")
     try:
         work = RepoWorkInput.model_validate(payload["original_input"])
         compiled = RepoRepairInput.model_validate(payload["compiled_input"])
@@ -4638,6 +4657,9 @@ async def prepare_repository_original_admission(service, db, *, native_invocatio
         payload = {"schema_version": "repository.original.v1", "repository_job_id": run.run_identity,
             "repository_task_id": task.task_id, "repository_attempt_id": attempt.attempt_id,
             "repository_input_artifact_digest": input_artifact.payload_sha256,
+            "repo_root_sha256": canonical_repo_root_sha256(
+                work.repository_ref, workspace_root=service._workspace()
+            ),
             "original_input": work.model_dump(mode="json"), "compiled_input": compiled.model_dump(mode="json"),
             "original_deadline_at": cutoff.isoformat(), "original_max_cost_microusd": work.limits.max_cost_microusd,
             "group": group.model_dump(mode="json"), "native_binding": binding.model_dump(mode="json"),

@@ -230,19 +230,137 @@ def test_coedit_lifecycle_cas_proposals_revert_and_export(monkeypatch, tmp_path,
     assert reverted.revisions[-1].reverted_from_revision == 1
     assert "Initial overview." in reverted.markdown_body
 
-    # Export is safe YAML-free Markdown even if body contains leading frontmatter.
+    # Export keeps document content intact (including horizontal rule ---) under # Title header.
     coedit.apply_operator_edit(
         rotated_owner,
         created.doc_id,
         expected_revision=5,
-        markdown_body="---\nsecret: true\n---\n\n## Summary\n\nClean body.\n",
+        markdown_body="---\n\n## Summary\n\nClean body.\n",
     )
     exported_bytes, filename = coedit.export_document_markdown(rotated_owner, created.doc_id)
     exported_text = exported_bytes.decode("utf-8")
     assert filename == "Architecture-Brief.md"
-    assert exported_text.startswith("# Architecture Brief\n\n")
-    assert "secret: true" not in exported_text
-    assert "## Summary" in exported_text
+    assert exported_text == "# Architecture Brief\n\n---\n\n## Summary\n\nClean body.\n"
+
+
+def test_coedit_stale_section_fenced_code_duplicate_heading_missing_root_and_dir_mode(monkeypatch, tmp_path):
+    # Missing workspace root returns [] / 404 cleanly (no crash).
+    missing_ws = tmp_path / "does-not-exist-workspace"
+    monkeypatch.setattr(settings, "workspace_dir", str(missing_ws))
+    owner = _owner("alice", "sess-1")
+    assert coedit.list_documents(owner) == []
+    with pytest.raises(BoardError) as missing_doc:
+        coedit.get_document(owner, "doc-abcd1234")
+    assert missing_doc.value.status_code == 404
+
+    ws = _workspace(monkeypatch, tmp_path)
+
+    # Fenced code blocks containing `# comment` lines do NOT split sections.
+    fenced_md = (
+        "## Implementation\n\n"
+        "```python\n"
+        "# not a heading\n"
+        "x = 1\n"
+        "```\n\n"
+        "~~~bash\n"
+        "# also not a heading\n"
+        "echo hi\n"
+        "~~~\n\n"
+        "## Notes\n\nTail.\n"
+    )
+    doc = coedit.create_document(owner, "Code Doc", fenced_md)
+    assert [s.heading for s in doc.sections] == ["Implementation", "Notes"]
+    assert "# not a heading" in doc.sections[0].body
+    assert "# also not a heading" in doc.sections[0].body
+
+    # Stale-section proposal fails closed with 409 coedit_proposal_stale.
+    proposed = coedit.propose_seraph_patch(
+        owner,
+        doc.doc_id,
+        expected_revision=1,
+        section_heading="Notes",
+        proposed_body="Updated tail.",
+        rationale="Refine notes.",
+    )
+    prop_id = proposed.proposals[0].proposal_id
+    coedit.apply_operator_edit(
+        owner,
+        doc.doc_id,
+        expected_revision=1,
+        markdown_body=fenced_md.replace("Tail.", "Operator rewrote tail."),
+    )
+    with pytest.raises(BoardError) as stale:
+        coedit.decide_seraph_patch(owner, doc.doc_id, prop_id, expected_revision=2, accept=True)
+    assert stale.value.code == "coedit_proposal_stale"
+    assert stale.value.status_code == 409
+
+    # Duplicate heading fails closed on propose and patch.
+    dup = coedit.create_document(owner, "Dup Doc", "## Alpha\n\none\n\n## Alpha\n\ntwo\n")
+    with pytest.raises(BoardError) as dup_err:
+        coedit.propose_seraph_patch(
+            owner,
+            dup.doc_id,
+            expected_revision=1,
+            section_heading="Alpha",
+            proposed_body="ambiguous",
+            rationale="Should fail",
+        )
+    assert dup_err.value.code == "coedit_duplicate_heading"
+    assert dup_err.value.status_code == 409
+
+    # NUL bytes rejected in note / rationale / source_ref.
+    with pytest.raises(BoardError) as nul_note:
+        coedit.apply_operator_edit(owner, doc.doc_id, expected_revision=2, markdown_body="ok", note="bad\x00note")
+    assert nul_note.value.status_code == 422
+    with pytest.raises(BoardError) as nul_rationale:
+        coedit.propose_seraph_patch(
+            owner, doc.doc_id, expected_revision=2, section_heading="Notes",
+            proposed_body="ok", rationale="bad\x00why",
+        )
+    assert nul_rationale.value.status_code == 422
+
+    # Group/world-readable coedit-documents directory fails closed.
+    coedit_root = ws / "artifacts" / "coedit-documents"
+    coedit_root.chmod(0o755)
+    try:
+        with pytest.raises(BoardError) as bad_mode:
+            coedit.list_documents(owner)
+        assert bad_mode.value.code == "coedit_storage_unsafe"
+        assert bad_mode.value.status_code == 409
+    finally:
+        coedit_root.chmod(0o700)
+
+
+def test_state_registry_denies_coedit_documents_and_seam_exempts_coedit_routes(tmp_path):
+    from src.workspace.state_registry import (
+        AgentWorkspaceAccess,
+        WorkspaceConfig,
+        WorkspaceIdentity,
+        WorkspacePathSpec,
+        WorkspaceStateClass,
+        WorkspaceStateRegistry,
+    )
+    from src.runtime_plugins.documents import documents_seam
+
+    registry = WorkspaceStateRegistry(
+        WorkspaceConfig(
+            identity=WorkspaceIdentity("synthetic-test", tmp_path),
+            declared_paths=(
+                WorkspacePathSpec("seraph.db", WorkspaceStateClass.CANONICAL),
+                WorkspacePathSpec("artifacts", WorkspaceStateClass.CANONICAL),
+            ),
+        )
+    )
+    assert registry.agent_workspace_access("artifacts/coedit-documents") == AgentWorkspaceAccess.DENIED
+    assert (
+        registry.agent_workspace_access("artifacts/coedit-documents/abc/doc-1234.json")
+        == AgentWorkspaceAccess.DENIED
+    )
+    assert documents_seam.exempt("GET", "/api/documents/coedit")
+    assert documents_seam.exempt("POST", "/api/documents/coedit")
+    assert documents_seam.exempt("PUT", "/api/documents/coedit/doc-1234")
+    assert documents_seam.exempt("POST", "/api/documents/coedit/doc-1234/proposals")
+    assert not documents_seam.exempt("POST", "/api/documents/read")
 
 
 def test_coedit_rejects_symlink_storage(monkeypatch, tmp_path):
@@ -327,6 +445,21 @@ def test_coedit_api_routes_require_auth_and_roundtrip(monkeypatch, tmp_path):
     assert export_resp.headers["content-type"].startswith("text/markdown")
     assert export_resp.text.startswith("# Spec Note\n\n")
 
+    # Strict integer revision guard rejects string/bool.
+    bad_rev = client.put(
+        f"/api/documents/coedit/{doc_id}",
+        json={"expected_revision": "4", "markdown_body": "nope"},
+    )
+    assert bad_rev.status_code == 422
+
+    # Streaming body bound rejects oversized payloads with 413.
+    oversized = client.post(
+        f"/api/documents/coedit/{doc_id}/revert",
+        json={"expected_revision": 4, "target_revision": 1, "pad": "x" * 9000},
+    )
+    assert oversized.status_code == 413
+    assert oversized.json()["detail"]["code"] == "coedit_request_bound"
+
 
 # ------------------------- 2. macOS Seatbelt RSS & wall-clock watchdog
 
@@ -394,12 +527,24 @@ def test_macos_document_sandbox_posture_and_fail_closed_missing_binary(tmp_path)
     assert posture.network_denied is True
 
 
-def test_macos_rss_watchdog_kills_on_rss_breach_wall_clock_and_reports_truthfully(tmp_path):
+def test_macos_rss_watchdog_kills_on_rss_breach_wall_clock_and_reports_truthfully(monkeypatch, tmp_path):
+    import signal
+    from src.execution import process_isolation as pi
+
     fake_exec = tmp_path / "sandbox-exec"
     fake_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     fake_exec.chmod(0o755)
 
     captured: list[_FakeProc] = []
+    killed_groups: list[tuple[int, int]] = []
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        killed_groups.append((pgid, sig))
+        for proc in captured:
+            if proc.pid == pgid:
+                proc.kill()
+
+    monkeypatch.setattr(pi.os, "killpg", fake_killpg)
 
     def make_rss_proc(argv, **_kwargs):
         proc = _FakeProc(argv, polls_before_exit=100)
@@ -422,6 +567,7 @@ def test_macos_rss_watchdog_kills_on_rss_breach_wall_clock_and_reports_truthfull
     assert result.rlimit_as_enforced is False
     assert result.peak_rss_bytes == 600 * 1024 * 1024
     assert captured[0]._killed is True
+    assert killed_groups[-1] == (captured[0].pid, signal.SIGKILL)
     assert captured[0].argv[0] == str(fake_exec)
     assert captured[0].argv[1] == "-p"
 
@@ -463,6 +609,65 @@ def test_macos_rss_watchdog_kills_on_rss_breach_wall_clock_and_reports_truthfull
     assert clean.peak_rss_bytes == 4096
     assert clean.posture_dict()["isolation_variant"] == "macos_seatbelt_rss_watchdog"
     assert clean.posture_dict()["rlimit_as_enforced"] is False
+
+
+def test_macos_watchdog_rejects_allow_default_nan_clock_and_kills_pg_on_reader_exception(monkeypatch, tmp_path):
+    from src.execution import process_isolation as pi
+
+    fake_exec = tmp_path / "sandbox-exec"
+    fake_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_exec.chmod(0o755)
+
+    # Reject (allow default) and missing (deny process-fork).
+    with pytest.raises(ValueError, match="allow default"):
+        run_under_macos_seatbelt_rss_watchdog(
+            ["/usr/bin/true"],
+            profile="(version 1)(allow default)(deny network*)(deny process-fork)",
+            sandbox_exec_path=str(fake_exec),
+            popen_factory=lambda argv, **_kwargs: _FakeProc(argv),
+        )
+    with pytest.raises(ValueError, match="process-fork"):
+        run_under_macos_seatbelt_rss_watchdog(
+            ["/usr/bin/true"],
+            profile="(version 1)(deny default)(deny network*)",
+            sandbox_exec_path=str(fake_exec),
+            popen_factory=lambda argv, **_kwargs: _FakeProc(argv),
+        )
+
+    # Reject NaN / Inf wall_clock_seconds.
+    for bad_wall in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite"):
+            probe_document_sandbox_posture(
+                platform="darwin", sandbox_exec_path=str(fake_exec), wall_clock_seconds=bad_wall
+            )
+
+    # Linux posture fails closed when libseccomp is unavailable.
+    monkeypatch.setattr(pi, "_linux_rlimit_seccomp_available", lambda: (False, "libseccomp_unavailable"))
+    linux_posture = probe_document_sandbox_posture(platform="linux")
+    assert not linux_posture.available
+    assert linux_posture.reason == "libseccomp_unavailable"
+
+    # When rss_reader raises, killpg is called and streams are closed cleanly.
+    killed_groups: list[tuple[int, int]] = []
+    monkeypatch.setattr(pi.os, "killpg", lambda pgid, sig: killed_groups.append((pgid, sig)))
+    proc_holder: list[_FakeProc] = []
+
+    def boom_reader(_pid: int) -> int:
+        raise RuntimeError("rss read boom")
+
+    with pytest.raises(RuntimeError, match="rss read boom"):
+        run_under_macos_seatbelt_rss_watchdog(
+            ["/usr/bin/python3", "-c", "pass"],
+            sandbox_exec_path=str(fake_exec),
+            poll_interval_seconds=0.001,
+            rss_reader=boom_reader,
+            popen_factory=lambda argv, **_kwargs: (proc_holder.append(_FakeProc(argv, polls_before_exit=100)) or proc_holder[-1]),
+            clock=_FakeClock(step=0.01),
+        )
+    assert killed_groups and killed_groups[0][0] == proc_holder[0].pid
+    assert proc_holder[0].stdout.closed
+    assert proc_holder[0].stderr.closed
+    assert proc_holder[0].stdin.closed
 
 
 # ----------------------------- 3. Per-repository repository_work leases
@@ -530,8 +735,14 @@ async def _seed_running_repo_task(
                 payload["original_input"] = {"repository_ref": repository_ref}
             if repo_root_sha256 is not None:
                 payload["repo_root_sha256"] = repo_root_sha256
+            from src.workflows.job_runtime import _digest
             history = (
-                [{"checkpoint_id": "repository:original:v1", "safe": True, "payload": payload}]
+                [{
+                    "checkpoint_id": "repository:original:v1",
+                    "safe": True,
+                    "state_digest": _digest(payload),
+                    "payload": payload,
+                }]
                 if include_original_checkpoint
                 else []
             )
@@ -648,3 +859,86 @@ async def test_per_repo_lease_allows_distinct_repos_blocks_same_and_symlink_and_
             repo_root_sha256=sha_b,
         )
     assert legacy_busy.value.code == "repository_execution_busy"
+
+
+@pytest.mark.asyncio
+async def test_per_repo_lease_fails_closed_on_tampered_state_digest(db, tmp_path):
+    ws = tmp_path / "workspace"
+    repo_a = ws / "repos" / "alpha"
+    repo_b = ws / "repos" / "beta"
+    repo_a.mkdir(parents=True)
+    repo_b.mkdir(parents=True)
+    sha_b = canonical_repo_root_sha256("repos/beta", workspace_root=ws)
+
+    now = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+    async with db() as session:
+        session.add(
+            WorkBoardTask(
+                task_id="task-tampered",
+                owner_principal_id="alice",
+                owner_session_id="sess-1",
+                goal_id="goal-1",
+                goal_revision=1,
+                title="Tampered task",
+                capability_id="engineering.repo-repair.v1",
+                idempotency_key="idem-tampered",
+                status=WorkBoardStatus.running,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        await session.flush()
+        session.add(
+            WorkBoardAttempt(
+                attempt_id="attempt-tampered",
+                task_id="task-tampered",
+                workflow_run_id="run-tampered",
+                fencing_token=1,
+                started_at=now,
+            )
+        )
+        session.add(
+            WorkflowRunState(
+                run_identity="run-tampered",
+                root_run_identity="run-tampered",
+                workflow_name="engineering.repo-repair.v1",
+                owner_kind="user",
+                owner_principal_id="alice",
+                operator_session_id="sess-1",
+                session_id=None,
+                goal_id="goal-1",
+                goal_revision=1,
+                job_kind="engineering.repo-repair.v1",
+                capability_version="1",
+                service_id="repo-repair",
+                idempotency_scope="original-repository-child",
+                idempotency_key="child-tampered",
+                idempotency_binding="bind-tampered",
+                input_digest="a" * 64,
+                authority_digest="b" * 64,
+                run_fingerprint="c" * 64,
+                status="running",
+                fencing_token=1,
+                deadline_at=now + timedelta(hours=1),
+                checkpoint_receipts_json=json.dumps([
+                    {
+                        "checkpoint_id": "repository:original:v1",
+                        "safe": True,
+                        "state_digest": "0" * 64,
+                        "payload": {"original_input": {"repository_ref": "repos/alpha"}},
+                    }
+                ]),
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        await session.commit()
+
+    with pytest.raises(BoardError) as tampered_busy:
+        await _assert_repository_lane_available(
+            db_factory=db,
+            workspace_owner="alice",
+            workspace_root=ws,
+            repo_root_sha256=sha_b,
+        )
+    assert tampered_busy.value.code == "repository_execution_busy"

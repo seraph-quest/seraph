@@ -1,6 +1,11 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CoEditedDocumentEditor, type CoEditedDocument } from "./CoEditedDocumentEditor";
+import {
+  CoEditAuthorKind,
+  CoEditedDocumentEditor,
+  CoEditProposalStatus,
+  type CoEditedDocument,
+} from "./CoEditedDocumentEditor";
 import type { ChatSnapshot, SeraphHostBridge } from "../runtime/hostBridge";
 import { AudioOwnership, CompanionState, HostPlatform, ThemeMode } from "../types";
 
@@ -63,7 +68,7 @@ function sampleDoc(overrides?: Partial<CoEditedDocument>): CoEditedDocument {
     revisions: [
       {
         revision: 1,
-        author: "operator",
+        author: CoEditAuthorKind.Operator,
         created_at: "2026-12-27T08:00:00Z",
         markdown_body: "## Overview\n\nInitial text.\n",
         note: "Initial draft",
@@ -71,7 +76,7 @@ function sampleDoc(overrides?: Partial<CoEditedDocument>): CoEditedDocument {
       },
       {
         revision: 2,
-        author: "operator",
+        author: CoEditAuthorKind.Operator,
         created_at: "2026-12-27T08:05:00Z",
         markdown_body: "## Overview\n\nCurrent text.\n",
         note: "Refined",
@@ -87,8 +92,8 @@ function sampleDoc(overrides?: Partial<CoEditedDocument>): CoEditedDocument {
         proposed_body: "Proposed text.",
         rationale: "Tighten wording",
         source_ref: "note:1",
-        author: "seraph",
-        status: "pending",
+        author: CoEditAuthorKind.Seraph,
+        status: CoEditProposalStatus.Pending,
         created_at: "2026-12-27T08:06:00Z",
       },
     ],
@@ -222,7 +227,7 @@ describe("CoEditedDocumentEditor", () => {
             proposals: [
               {
                 ...sampleDoc().proposals[0],
-                status: "accepted",
+                status: CoEditProposalStatus.Accepted,
                 decided_at: "2026-12-27T08:10:00Z",
                 applied_revision: 3,
               },
@@ -282,7 +287,122 @@ describe("CoEditedDocumentEditor", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Export Markdown" }));
     expect(await screen.findByText("Exported Architecture-Spec.md.")).toBeTruthy();
-    expect(revokeObjectURL).toHaveBeenCalled();
+    // Deferred revocation: not revoked synchronously on click.
+    expect(revokeObjectURL).not.toHaveBeenCalled();
+  });
+
+  it("refuses export with missing Content-Type header", async () => {
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/documents/coedit") {
+        return jsonResp({
+          documents: [
+            {
+              doc_id: "doc-1234abcd",
+              title: "Architecture Spec",
+              goal_id: null,
+              task_id: null,
+              current_revision: 2,
+              pending_proposal_count: 0,
+              created_at: "2026-12-27T08:00:00Z",
+              updated_at: "2026-12-27T08:06:00Z",
+            },
+          ],
+        });
+      }
+      if (path === "/api/documents/coedit/doc-1234abcd") {
+        return jsonResp(sampleDoc({ proposals: [] }));
+      }
+      if (path === "/api/documents/coedit/doc-1234abcd/export") {
+        // Use a minimal Response-like object because Fetch auto-adds text/plain to string bodies.
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => "# Architecture Spec\n",
+        } as unknown as Response;
+      }
+      return jsonResp({}, 404);
+    });
+
+    render(<CoEditedDocumentEditor bridge={makeBridge(apiFetch)} />);
+    expect(await screen.findByText("Architecture Spec")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    await screen.findByTestId("coedit-markdown-textarea");
+
+    fireEvent.click(screen.getByRole("button", { name: "Export Markdown" }));
+    expect(await screen.findByTestId("coedit-error")).toBeTruthy();
+    expect(createObjectURL).not.toHaveBeenCalled();
+  });
+
+  it("preserves dirty draft when rejecting a proposal and guards stale openDocument responses", async () => {
+    let resolveSlowA!: (resp: Response) => void;
+    const slowA = new Promise<Response>((resolve) => {
+      resolveSlowA = resolve;
+    });
+
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      if (path === "/api/documents/coedit" && method === "GET") {
+        return jsonResp({
+          documents: [
+            {
+              doc_id: "doc-aaaa1111",
+              title: "Doc A",
+              current_revision: 2,
+              pending_proposal_count: 1,
+              created_at: "2026-12-27T08:00:00Z",
+              updated_at: "2026-12-27T08:06:00Z",
+            },
+            {
+              doc_id: "doc-bbbb2222",
+              title: "Doc B",
+              current_revision: 2,
+              pending_proposal_count: 1,
+              created_at: "2026-12-27T08:00:00Z",
+              updated_at: "2026-12-27T08:07:00Z",
+            },
+          ],
+        });
+      }
+      if (path === "/api/documents/coedit/doc-aaaa1111") {
+        return slowA;
+      }
+      if (path === "/api/documents/coedit/doc-bbbb2222" && method === "GET") {
+        return jsonResp(sampleDoc({ doc_id: "doc-bbbb2222", title: "Doc B", markdown_body: "## B\n\nBody B.\n" }));
+      }
+      if (path === "/api/documents/coedit/doc-bbbb2222/proposals/prop-9999aaaa/decide") {
+        return jsonResp(
+          sampleDoc({
+            doc_id: "doc-bbbb2222",
+            title: "Doc B",
+            markdown_body: "## B\n\nBody B.\n",
+            proposals: [
+              { ...sampleDoc().proposals[0], status: CoEditProposalStatus.Rejected },
+            ],
+          }),
+        );
+      }
+      return jsonResp({}, 404);
+    });
+
+    render(<CoEditedDocumentEditor bridge={makeBridge(apiFetch)} />);
+    const openButtons = await screen.findAllByRole("button", { name: "Open" });
+    fireEvent.click(openButtons[0]); // slow Doc A starts
+    fireEvent.click(openButtons[1]); // fast Doc B starts and wins
+    const textarea = (await screen.findByTestId("coedit-markdown-textarea")) as HTMLTextAreaElement;
+    expect(textarea.value).toContain("Body B.");
+
+    // Late response from Doc A arrives and must be ignored.
+    resolveSlowA(jsonResp(sampleDoc({ doc_id: "doc-aaaa1111", title: "Doc A", markdown_body: "## A\n\nBody A.\n" })));
+    await waitFor(() => {
+      expect(textarea.value).toContain("Body B.");
+      expect(textarea.value).not.toContain("Body A.");
+    });
+
+    fireEvent.change(textarea, { target: { value: "## B\n\nUnsaved operator edit.\n" } });
+    fireEvent.click(screen.getByRole("button", { name: "Reject Patch" }));
+    expect(await screen.findByText(/Unsaved editor draft preserved/i)).toBeTruthy();
+    expect(textarea.value).toContain("Unsaved operator edit.");
   });
 
   it("creates a new document", async () => {

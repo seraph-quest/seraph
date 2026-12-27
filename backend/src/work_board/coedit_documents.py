@@ -48,10 +48,12 @@ MAX_SOURCE_REF_LENGTH = 500
 MAX_ID_LENGTH = 64
 MAX_REVISIONS = 500
 MAX_PROPOSALS = 200
+MAX_DOCUMENTS_PER_PRINCIPAL = 200
 MAX_DOC_JSON_BYTES = 16 * 1024 * 1024
 
 _ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{3,63}$")
 _HEADING_PATTERN = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
+_FENCE_PATTERN = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -156,7 +158,7 @@ class CoEditDocumentCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: str = Field(min_length=1, max_length=MAX_TITLE_LENGTH)
-    initial_markdown: str = ""
+    initial_markdown: str = Field(default="", max_length=MAX_MARKDOWN_BYTES)
     goal_id: str | None = Field(default=None, max_length=MAX_ID_LENGTH)
     task_id: str | None = Field(default=None, max_length=MAX_ID_LENGTH)
 
@@ -166,8 +168,8 @@ class CoEditOperatorEditRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    expected_revision: int = Field(ge=1)
-    markdown_body: str
+    expected_revision: int = Field(ge=1, strict=True)
+    markdown_body: str = Field(max_length=MAX_MARKDOWN_BYTES)
     note: str = Field(default="", max_length=MAX_NOTE_LENGTH)
 
 
@@ -176,9 +178,9 @@ class CoEditProposalCreateRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    expected_revision: int = Field(ge=1)
+    expected_revision: int = Field(ge=1, strict=True)
     section_heading: str = Field(min_length=1, max_length=MAX_TITLE_LENGTH)
-    proposed_body: str
+    proposed_body: str = Field(max_length=MAX_PROPOSED_BODY_BYTES)
     rationale: str = Field(min_length=1, max_length=MAX_RATIONALE_LENGTH)
     source_ref: str = Field(default="", max_length=MAX_SOURCE_REF_LENGTH)
 
@@ -188,7 +190,7 @@ class CoEditProposalDecisionRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    expected_revision: int = Field(ge=1)
+    expected_revision: int = Field(ge=1, strict=True)
     accept: bool
 
 
@@ -197,8 +199,8 @@ class CoEditRevertRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    expected_revision: int = Field(ge=1)
-    target_revision: int = Field(ge=1)
+    expected_revision: int = Field(ge=1, strict=True)
+    target_revision: int = Field(ge=1, strict=True)
 
 
 def _now_iso() -> str:
@@ -277,14 +279,52 @@ def _clean_optional_ref(value: str | None) -> str | None:
     return clean
 
 
+def _validate_single_line_or_text(value: str, *, field_name: str, max_length: int, allow_empty: bool = True) -> str:
+    if not isinstance(value, str) or "\x00" in value:
+        raise BoardError(
+            "coedit_content_invalid",
+            f"{field_name} must not contain NUL bytes",
+            status_code=422,
+        )
+    clean = value.strip()
+    if (not allow_empty and not clean) or len(clean) > max_length:
+        raise BoardError(
+            "coedit_content_invalid",
+            f"{field_name} must be within {max_length} characters",
+            status_code=422,
+        )
+    return clean
+
+
+def _update_fence_state(line: str, active_fence: tuple[str, int] | None) -> tuple[str, int] | None:
+    """Track Markdown triple-backtick / tilde fenced code blocks."""
+    match = _FENCE_PATTERN.match(line)
+    if not match:
+        return active_fence
+    marker = match.group(1)
+    fence_char, fence_len = marker[0], len(marker)
+    if active_fence is None:
+        return (fence_char, fence_len)
+    open_char, open_len = active_fence
+    if fence_char == open_char and fence_len >= open_len and line.strip() == marker:
+        return None
+    return active_fence
+
+
 def parse_markdown_sections(markdown_body: str) -> list[DocumentSection]:
-    """Split Markdown into ordered sections by ATX headings (``#``..``######``)."""
+    """Split Markdown into ordered sections by ATX headings outside fenced code blocks."""
     if not markdown_body:
         return []
     sections: list[DocumentSection] = []
     current_heading = ""
     current_lines: list[str] = []
+    active_fence: tuple[str, int] | None = None
     for line in markdown_body.splitlines():
+        next_fence = _update_fence_state(line, active_fence)
+        if active_fence is not None or next_fence is not None:
+            active_fence = next_fence
+            current_lines.append(line)
+            continue
         match = _HEADING_PATTERN.match(line)
         if match:
             if current_heading or any(item.strip() for item in current_lines):
@@ -308,39 +348,62 @@ def parse_markdown_sections(markdown_body: str) -> list[DocumentSection]:
     return sections
 
 
-def _find_section_body(markdown_body: str, section_heading: str) -> str:
+def _heading_spans(markdown_body: str, section_heading: str) -> list[tuple[int, int]]:
+    """Return ``(start_line_idx, end_line_idx)`` for every exact heading match outside fences."""
     target = section_heading.strip()
-    for section in parse_markdown_sections(markdown_body):
-        if section.heading == target:
-            return section.body
-    return ""
+    lines = markdown_body.splitlines()
+    headings: list[tuple[int, str]] = []
+    active_fence: tuple[str, int] | None = None
+    for index, line in enumerate(lines):
+        next_fence = _update_fence_state(line, active_fence)
+        if active_fence is not None or next_fence is not None:
+            active_fence = next_fence
+            continue
+        match = _HEADING_PATTERN.match(line)
+        if match:
+            headings.append((index, match.group(2).strip()))
+    spans: list[tuple[int, int]] = []
+    for pos, (start_idx, heading_text) in enumerate(headings):
+        if heading_text == target:
+            end_idx = headings[pos + 1][0] if pos + 1 < len(headings) else len(lines)
+            spans.append((start_idx, end_idx))
+    return spans
+
+
+def _find_section_body(markdown_body: str, section_heading: str) -> str:
+    spans = _heading_spans(markdown_body, section_heading)
+    if len(spans) > 1:
+        raise BoardError(
+            "coedit_duplicate_heading",
+            f"Section heading '{section_heading.strip()}' appears multiple times and cannot be patched unambiguously",
+            status_code=409,
+        )
+    if not spans:
+        return ""
+    start_idx, end_idx = spans[0]
+    lines = markdown_body.splitlines()
+    return "\n".join(lines[start_idx + 1 : end_idx]).strip()
 
 
 def apply_section_patch(markdown_body: str, section_heading: str, proposed_body: str) -> str:
-    """Replace the body of ``section_heading`` (exact match) or append a new ``##`` section."""
+    """Replace the body of ``section_heading`` (exact unique match outside fences) or append ``##``."""
     target = section_heading.strip()
     if not target or "\n" in target or "\r" in target or "\x00" in target:
         raise BoardError("coedit_heading_invalid", "Section heading must be a single non-empty line", status_code=422)
+    spans = _heading_spans(markdown_body, target)
+    if len(spans) > 1:
+        raise BoardError(
+            "coedit_duplicate_heading",
+            f"Section heading '{target}' appears multiple times and cannot be patched unambiguously",
+            status_code=409,
+        )
     replacement = proposed_body.strip()
-    lines = markdown_body.splitlines()
-    start_idx: int | None = None
-    end_idx: int | None = None
-    for index, line in enumerate(lines):
-        match = _HEADING_PATTERN.match(line)
-        if not match:
-            continue
-        heading_text = match.group(2).strip()
-        if start_idx is None:
-            if heading_text == target:
-                start_idx = index
-        else:
-            end_idx = index
-            break
-    if start_idx is None:
+    if not spans:
         prefix = markdown_body.rstrip()
         block = f"## {target}\n\n{replacement}\n" if replacement else f"## {target}\n"
         return f"{prefix}\n\n{block}" if prefix else block
-    tail_idx = len(lines) if end_idx is None else end_idx
+    lines = markdown_body.splitlines()
+    start_idx, tail_idx = spans[0]
     before = lines[: start_idx + 1]
     after = lines[tail_idx:]
     middle = ["", replacement, ""] if replacement else [""]
@@ -362,11 +425,17 @@ def _summary(doc: CoEditedDocument) -> CoEditedDocumentSummary:
     )
 
 
-def _ensure_safe_dir_fd(parent_fd: int, name: str, *, mode: int = 0o700) -> int:
+def _ensure_safe_dir_fd(parent_fd: int, name: str, *, mode: int = 0o700, require_private: bool = False) -> int:
     try:
         os.mkdir(name, mode, dir_fd=parent_fd)
     except FileExistsError:
         pass
+    except OSError as exc:
+        raise BoardError(
+            "coedit_storage_unavailable",
+            "Co-edited document storage directory could not be created",
+            status_code=503,
+        ) from exc
     try:
         child_fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
     except OSError as exc:
@@ -382,11 +451,15 @@ def _ensure_safe_dir_fd(parent_fd: int, name: str, *, mode: int = 0o700) -> int:
             status_code=503,
         ) from exc
     metadata = os.fstat(child_fd)
-    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid():
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or metadata.st_uid != os.getuid()
+        or (require_private and stat.S_IMODE(metadata.st_mode) & 0o077)
+    ):
         os.close(child_fd)
         raise BoardError(
             "coedit_storage_unsafe",
-            "Co-edited document storage directory ownership or type is unsafe",
+            "Co-edited document storage directory ownership, type, or permissions are unsafe",
             status_code=409,
         )
     return child_fd
@@ -395,13 +468,43 @@ def _ensure_safe_dir_fd(parent_fd: int, name: str, *, mode: int = 0o700) -> int:
 def _open_principal_dir_fd(owner: WorkBoardOwner, *, create: bool = True) -> int | None:
     root = canonical_workspace_root(settings.workspace_dir)
     if create:
-        root.mkdir(parents=True, exist_ok=True)
-    current_fd = os.open(os.fspath(root), _DIR_FLAGS)
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise BoardError(
+                "coedit_storage_unavailable",
+                "Co-edited document workspace root could not be created",
+                status_code=503,
+            ) from exc
+    try:
+        current_fd = os.open(os.fspath(root), _DIR_FLAGS)
+    except FileNotFoundError:
+        if not create:
+            return None
+        raise BoardError(
+            "coedit_storage_unavailable",
+            "Co-edited document workspace root is unavailable",
+            status_code=503,
+        ) from None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise BoardError(
+                "coedit_storage_unsafe",
+                "Co-edited document workspace root cannot be a symlink",
+                status_code=409,
+            ) from exc
+        raise BoardError(
+            "coedit_storage_unavailable",
+            "Co-edited document workspace root could not be opened",
+            status_code=503,
+        ) from exc
     segments = (*COEDIT_ROOT_PARTS, _principal_digest(owner))
     try:
-        for segment in segments:
+        for index, segment in enumerate(segments):
+            # Enforce 0o700-only (no group/other bits) on coedit-documents and <principal_digest>.
+            require_private = index >= 1
             if create:
-                next_fd = _ensure_safe_dir_fd(current_fd, segment, mode=0o700)
+                next_fd = _ensure_safe_dir_fd(current_fd, segment, mode=0o700, require_private=require_private)
             else:
                 try:
                     next_fd = os.open(segment, _DIR_FLAGS, dir_fd=current_fd)
@@ -416,14 +519,22 @@ def _open_principal_dir_fd(owner: WorkBoardOwner, *, create: bool = True) -> int
                             "Co-edited document storage path cannot be a symlink",
                             status_code=409,
                         ) from exc
-                    raise
+                    raise BoardError(
+                        "coedit_storage_unavailable",
+                        "Co-edited document storage directory could not be opened",
+                        status_code=503,
+                    ) from exc
                 metadata = os.fstat(next_fd)
-                if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid():
+                if (
+                    not stat.S_ISDIR(metadata.st_mode)
+                    or metadata.st_uid != os.getuid()
+                    or (require_private and stat.S_IMODE(metadata.st_mode) & 0o077)
+                ):
                     os.close(next_fd)
                     os.close(current_fd)
                     raise BoardError(
                         "coedit_storage_unsafe",
-                        "Co-edited document storage directory ownership or type is unsafe",
+                        "Co-edited document storage directory ownership, type, or permissions are unsafe",
                         status_code=409,
                     )
             os.close(current_fd)
@@ -615,6 +726,16 @@ def create_document(
     assert dir_fd is not None
     try:
         with _principal_lock(dir_fd):
+            existing_count = sum(
+                1 for entry in os.listdir(dir_fd)
+                if entry.endswith(".json") and not entry.startswith(".")
+            )
+            if existing_count >= MAX_DOCUMENTS_PER_PRINCIPAL:
+                raise BoardError(
+                    "coedit_document_limit_reached",
+                    f"Reached the maximum of {MAX_DOCUMENTS_PER_PRINCIPAL} co-edited documents",
+                    status_code=409,
+                )
             _write_doc_to_dir(dir_fd, doc)
     finally:
         os.close(dir_fd)
@@ -667,7 +788,7 @@ def apply_operator_edit(
     """Commit an operator edit under CAS revision matching."""
     clean_id = _validate_identifier(doc_id, field_name="doc_id")
     clean_markdown = _validate_markdown(markdown_body)
-    clean_note = str(note or "").strip()[:MAX_NOTE_LENGTH]
+    clean_note = _validate_single_line_or_text(note, field_name="note", max_length=MAX_NOTE_LENGTH)
     dir_fd = _open_principal_dir_fd(owner, create=False)
     if dir_fd is None:
         raise BoardError("coedit_document_not_found", "Co-edited document not found", status_code=404)
@@ -721,10 +842,12 @@ def propose_seraph_patch(
     if not clean_heading or len(clean_heading) > MAX_TITLE_LENGTH or "\n" in clean_heading or "\r" in clean_heading or "\x00" in clean_heading:
         raise BoardError("coedit_heading_invalid", "Section heading must be a single non-empty line", status_code=422)
     clean_body = _validate_markdown(proposed_body, max_bytes=MAX_PROPOSED_BODY_BYTES, field_name="proposed_body")
-    clean_rationale = str(rationale or "").strip()
-    if not clean_rationale or len(clean_rationale) > MAX_RATIONALE_LENGTH:
-        raise BoardError("coedit_rationale_invalid", "Proposal rationale must be non-empty and bounded", status_code=422)
-    clean_source_ref = str(source_ref or "").strip()[:MAX_SOURCE_REF_LENGTH]
+    clean_rationale = _validate_single_line_or_text(
+        rationale, field_name="rationale", max_length=MAX_RATIONALE_LENGTH, allow_empty=False
+    )
+    clean_source_ref = _validate_single_line_or_text(
+        source_ref, field_name="source_ref", max_length=MAX_SOURCE_REF_LENGTH
+    )
     dir_fd = _open_principal_dir_fd(owner, create=False)
     if dir_fd is None:
         raise BoardError("coedit_document_not_found", "Co-edited document not found", status_code=404)
@@ -810,6 +933,16 @@ def decide_seraph_patch(
                     "coedit_revision_limit_reached",
                     f"Document reached the maximum of {MAX_REVISIONS} revisions",
                     status_code=409,
+                )
+            current_section_body = _find_section_body(doc.markdown_body, proposal.section_heading)
+            if current_section_body != proposal.base_section_body:
+                raise BoardError(
+                    "coedit_proposal_stale",
+                    f"Section '{proposal.section_heading}' changed since proposal was created at revision {proposal.base_revision}",
+                    status_code=409,
+                    proposal_id=proposal.proposal_id,
+                    base_revision=proposal.base_revision,
+                    current_revision=doc.current_revision,
                 )
             next_markdown = _validate_markdown(
                 apply_section_patch(doc.markdown_body, proposal.section_heading, proposal.proposed_body)
@@ -902,16 +1035,9 @@ def revert_to_revision(
 
 
 def export_document_markdown(owner: WorkBoardOwner, doc_id: str) -> tuple[bytes, str]:
-    """Export the document as safe YAML-free Markdown bytes plus a sanitized filename."""
+    """Export the document as safe Markdown bytes plus a sanitized filename."""
     doc = get_document(owner, doc_id)
     body = doc.markdown_body.rstrip()
-    # Strip any accidental leading YAML frontmatter fence so export remains YAML-free.
-    if body.startswith("---\n") or body.startswith("---\r\n"):
-        lines = body.splitlines()
-        for idx in range(1, len(lines)):
-            if lines[idx].strip() == "---":
-                body = "\n".join(lines[idx + 1 :]).lstrip()
-                break
     rendered = f"# {doc.title}\n\n{body}\n" if body else f"# {doc.title}\n"
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", doc.title).strip("-._")[:64] or doc.doc_id
     return rendered.encode("utf-8"), f"{slug}.md"

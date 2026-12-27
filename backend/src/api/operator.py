@@ -3905,12 +3905,16 @@ async def _retired_eval_route_handler() -> JSONResponse:
     )
 
 
-for _retired_method, _retired_path in RETIRED_EVAL_ROUTES:
-    router.add_api_route(
-        _retired_path,
-        _retired_eval_route_handler,
-        methods=[_retired_method.value],
-    )
+def _register_retired_eval_routes() -> None:
+    for retired_method, retired_path in RETIRED_EVAL_ROUTES:
+        router.add_api_route(
+            retired_path,
+            _retired_eval_route_handler,
+            methods=[retired_method.value],
+        )
+
+
+_register_retired_eval_routes()
 
 
 @router.get("/operator/production-orchestration-hard-guarantees")

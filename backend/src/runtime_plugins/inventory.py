@@ -419,6 +419,7 @@ OWNERS = (*OWNERS,
         "src.integrations.project_source:project_source_router": "router",
         "src.workflows.repo_publication:router": "router",
         "src.workflows.routines:routine_router": "router",
+        "src.api.operator:_register_retired_eval_routes": "router",
         # REST chat: the agent turn thread, the session-memory flush and the
         # revocation watcher, like their WebSocket equivalents.
         "src.api.chat:chat": "background_task thread",

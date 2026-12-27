@@ -2682,18 +2682,29 @@ def run_under_macos_seatbelt_rss_watchdog(
     active_clock = get_clock() if clock is None else clock
     monotonic = getattr(active_clock, "monotonic")
     reader = read_process_rss_bytes if rss_reader is None else rss_reader
-    launcher = subprocess.Popen if popen_factory is None else popen_factory
     argv = [posture.sandbox_exec_path, "-p", active_profile, *target]
     started = float(monotonic())
-    process = launcher(
-        argv,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env={} if env is None else dict(env),
-        close_fds=True,
-        start_new_session=True,
-    )
+    child_env = {} if env is None else dict(env)
+    if popen_factory is None:
+        process = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=child_env,
+            close_fds=True,
+            start_new_session=True,
+        )
+    else:
+        process = popen_factory(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=child_env,
+            close_fds=True,
+            start_new_session=True,
+        )
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
     stdout_thread = threading.Thread(

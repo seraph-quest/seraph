@@ -492,7 +492,37 @@ async def _assess_personal_connectors(operator: AuthenticatedOperator) -> list[C
             )
         )
 
-    # 3. Telegram transport readiness (pure DB read, zero external calls)
+    # 3. Native Python SDK connectors (Slack & M365; honestly gated on OAuth client ID & enabled flag)
+    for connector_id, label, client_id_attr, enabled_attr in (
+        ("slack", "Slack", "slack_oauth_client_id", "slack_connector_enabled"),
+        ("m365", "Microsoft 365", "m365_oauth_client_id", "m365_connector_enabled"),
+    ):
+        sdk_entries = sdk_by_connector.get(connector_id, [])
+        enabled = bool(getattr(settings, enabled_attr, False))
+        client_id = str(getattr(settings, client_id_attr, "") or "").strip()
+        if sdk_failed:
+            c_status, c_detail = ReadinessState.OFFLINE, f"{label} status is currently unavailable."
+        elif not enabled:
+            c_status, c_detail = ReadinessState.NEEDS_SETUP, f"{label} connector is disabled until enabled in settings."
+        elif not client_id:
+            c_status, c_detail = ReadinessState.NEEDS_SETUP, f"{label} OAuth client ID is not configured yet."
+        else:
+            c_status, c_detail = _combine_connector_status(
+                sdk_entries=sdk_entries,
+                legacy_summary=None,
+            )
+        items.append(
+            ConnectorReadinessItem(
+                id=connector_id,
+                label=label,
+                status=c_status,
+                detail=c_detail,
+                target_section="connectors",
+                focus_target=connector_id,
+            )
+        )
+
+    # 4. Telegram transport readiness (pure DB read, zero external calls)
     try:
         tg_payload = await default_telegram_transport.status(
             owner_principal_id=operator.principal.principal_id,
@@ -618,14 +648,9 @@ def _compute_overall_status(
     daily_loop: ProactiveDailyLoopReadiness,
 ) -> ReadinessState:
     any_connector_ready = any(item.status is ReadinessState.READY for item in connectors)
-    if (
-        edge.status is ReadinessState.READY
-        and pack.status is ReadinessState.READY
-        and daily_loop.status is ReadinessState.READY
-        and any_connector_ready
-    ):
+    if daily_loop.status is ReadinessState.READY and any_connector_ready:
         return ReadinessState.READY
-    pillar_states = (edge.status, pack.status, daily_loop.status)
+    pillar_states = (daily_loop.status, edge.status, pack.status)
     if (
         ReadinessState.OFFLINE in pillar_states
         and ReadinessState.NEEDS_SETUP not in pillar_states

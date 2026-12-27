@@ -44,7 +44,7 @@ _MAX_FEED_ITEMS = 50
 _MAX_TEXT_FIELD_CHARS = 500
 _MAX_HTML_TAG_TEXT_CHARS = 2048
 _DEFAULT_HTTP_TIMEOUT_SECONDS = 10.0
-_CONNECTOR_ALLOWED_READERS = frozenset({"github", "gmail", "calendar"})
+_CONNECTOR_ALLOWED_READERS = frozenset({"github", "gmail", "calendar", "slack", "m365"})
 _DEFAULT_CONNECTOR_LIMIT = 20
 _FAILED_SKIP_STATUSES = frozenset(
     {
@@ -640,7 +640,95 @@ async def _read_local_connectors_async(
     if connector_name in {"gmail", "calendar"}:
         return await _read_google_connector_bindings(connector_name, principal, limit)
 
+    if connector_name in {"slack", "m365"}:
+        return await _read_native_sdk_connector_evidence(connector_name, principal, limit)
+
     return ResearchSourceStatus.UNCONFIGURED, [], f"unsupported_connector:{connector_name}"
+
+
+async def _read_native_sdk_connector_evidence(
+    connector_name: str,
+    principal: Any,
+    limit: int,
+) -> tuple[ResearchSourceStatus, list[dict[str, Any]], str]:
+    """Read-only metadata snapshot from local ConnectorEvidence for Slack/M365 (zero external contact)."""
+    from sqlalchemy import select as sa_select
+    from sqlmodel import col, select
+
+    from config.settings import settings
+    from src.db import engine as db_engine
+    from src.db.models import ConnectorConnection, ConnectorEvidence, ConnectorGrant
+
+    enabled_attr = f"{connector_name}_connector_enabled"
+    if not bool(getattr(settings, enabled_attr, False)):
+        return ResearchSourceStatus.UNCONFIGURED, [], f"{connector_name}_connector_disabled"
+
+    principal_id = str(getattr(principal, "principal_id", "") or "").strip()
+    operator_session_id = str(getattr(principal, "operator_session_id", "") or "").strip()
+    if not principal_id or not operator_session_id:
+        return ResearchSourceStatus.UNCONFIGURED, [], f"{connector_name}_operator_binding_missing"
+
+    async with db_engine.get_session() as db:
+        conns = (
+            await db.execute(
+                select(ConnectorConnection).where(
+                    col(ConnectorConnection.owner_principal_id) == principal_id,
+                    col(ConnectorConnection.connector_id) == connector_name,
+                    col(ConnectorConnection.state) == "ready",
+                )
+            )
+        ).scalars().all()
+        if not conns:
+            return ResearchSourceStatus.UNCONFIGURED, [], f"{connector_name}_not_connected"
+        conn_ids = {c.connection_id for c in conns}
+        grants = (
+            await db.execute(
+                select(ConnectorGrant).where(
+                    col(ConnectorGrant.owner_principal_id) == principal_id,
+                    col(ConnectorGrant.connector_id) == connector_name,
+                    col(ConnectorGrant.connection_id).in_(conn_ids),
+                    col(ConnectorGrant.state) == "active",
+                )
+            )
+        ).scalars().all()
+        if not grants:
+            return ResearchSourceStatus.UNCONFIGURED, [], f"{connector_name}_read_consent_required"
+        granted_conn_ids = {g.connection_id for g in grants}
+        rows = (
+            await db.execute(
+                sa_select(
+                    col(ConnectorEvidence.evidence_id),
+                    col(ConnectorEvidence.connection_id),
+                    col(ConnectorEvidence.capability_id),
+                    col(ConnectorEvidence.data_class),
+                    col(ConnectorEvidence.dedupe_digest),
+                    col(ConnectorEvidence.created_at),
+                )
+                .where(
+                    col(ConnectorEvidence.owner_principal_id) == principal_id,
+                    col(ConnectorEvidence.connector_id) == connector_name,
+                    col(ConnectorEvidence.connection_id).in_(granted_conn_ids),
+                    col(ConnectorEvidence.purged_at).is_(None),
+                )
+                .order_by(col(ConnectorEvidence.created_at).desc(), col(ConnectorEvidence.evidence_id).asc())
+                .limit(limit)
+            )
+        ).all()
+        items = [
+            {
+                "id": str(row[0]),
+                "title": f"{connector_name} {row[2]} update",
+                "connector": connector_name,
+                "connection_id": str(row[1]),
+                "capability_id": str(row[2]),
+                "data_class": str(row[3]),
+                "dedupe_digest": str(row[4]),
+                "created_at": row[5].isoformat() if row[5] is not None else None,
+            }
+            for row in rows
+        ]
+    status = ResearchSourceStatus.COLLECTED if items else ResearchSourceStatus.EMPTY
+    return status, items, f"{connector_name}:{len(items)}_item(s)"
 
 
 async def _read_google_connector_bindings(

@@ -16,14 +16,19 @@ Exposes three typed native tools for single-thread chat write governance:
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import hmac
 import json
+import os
 import re
+import stat
 import threading
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import timezone
+from pathlib import Path
 from typing import Any
 
 from smolagents import tool  # type: ignore[import-untyped]
@@ -101,12 +106,239 @@ GovernedWriteExecutor = Callable[
 ]
 
 
-class GovernedDraftStore:
-    """Thread-safe process-local store for staged governed external write drafts.
+_DIR_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_FILE_READ_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+)
+_FILE_CREATE_FLAGS = (
+    os.O_WRONLY
+    | os.O_CREAT
+    | os.O_EXCL
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_MAX_PERSISTED_DRAFT_BYTES = 256 * 1024
 
-    Staged payloads are intentionally process-local so unexecuted drafts cannot
-    be replayed across a restart. Eviction is strictly scoped per owner so one
-    operator can never evict another operator's pending draft.
+
+def _governed_draft_scope_digest(owner_principal_id: str, operator_session_id: str) -> str:
+    canonical = json.dumps(
+        [owner_principal_id.strip(), operator_session_id.strip()],
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()[:32]
+
+
+def _governed_draft_file_name(approval_id: str) -> str:
+    digest = hashlib.sha256(approval_id.strip().encode("utf-8")).hexdigest()[:32]
+    return f"gd_{digest}.json"
+
+
+def _open_governed_drafts_dir_fd(
+    owner_principal_id: str,
+    operator_session_id: str,
+    *,
+    create: bool,
+) -> int | None:
+    from config.settings import settings
+    from src.workspace import canonical_workspace_root
+
+    root = canonical_workspace_root(settings.workspace_dir)
+    if create:
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+    try:
+        cur_fd = os.open(root, _DIR_OPEN_FLAGS)
+    except OSError:
+        return None
+    scope_digest = _governed_draft_scope_digest(owner_principal_id, operator_session_id)
+    for segment, mode in (("artifacts", 0o755), ("governed-drafts", 0o700), (scope_digest, 0o700)):
+        next_fd = -1
+        try:
+            try:
+                next_fd = os.open(segment, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    return None
+                try:
+                    os.mkdir(segment, mode=mode, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(segment, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+                if mode == 0o700:
+                    try:
+                        os.fchmod(next_fd, 0o700)
+                    except OSError:
+                        pass
+            if not stat.S_ISDIR(os.fstat(next_fd).st_mode):
+                os.close(next_fd)
+                return None
+        except OSError as exc:
+            if next_fd >= 0:
+                os.close(next_fd)
+            if exc.errno in {errno.ELOOP, errno.ENOTDIR, getattr(errno, "EMLINK", -1)}:
+                return None
+            return None
+        finally:
+            os.close(cur_fd)
+        cur_fd = next_fd
+    return cur_fd
+
+
+def _persist_staged_draft(draft: StagedGovernedDraft) -> None:
+    dir_fd = _open_governed_drafts_dir_fd(
+        draft.owner_principal_id,
+        draft.operator_session_id,
+        create=True,
+    )
+    if dir_fd is None:
+        return
+    file_name = _governed_draft_file_name(draft.approval_id)
+    tmp_name = f".{file_name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    encoded = json.dumps(
+        {
+            "owner_principal_id": draft.owner_principal_id,
+            "operator_session_id": draft.operator_session_id,
+            "approval_id": draft.approval_id,
+            "job_id": draft.job_id,
+            "connector_id": draft.contract.connector_id,
+            "action_kind": draft.contract.action_kind.value,
+            "card": draft.card.model_dump(mode="json"),
+            "payload": dict(draft.payload),
+            "idempotency_key": draft.idempotency_key,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    try:
+        if len(encoded) > _MAX_PERSISTED_DRAFT_BYTES:
+            return
+        fd = os.open(tmp_name, _FILE_CREATE_FLAGS, 0o600, dir_fd=dir_fd)
+        try:
+            view = memoryview(encoded)
+            written = 0
+            while written < len(encoded):
+                chunk = os.write(fd, view[written:])
+                if chunk <= 0:
+                    raise OSError("short write")
+                written += chunk
+            os.fsync(fd)
+        except Exception:
+            os.close(fd)
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            return
+        os.close(fd)
+        try:
+            os.replace(tmp_name, file_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except OSError:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+    except OSError:
+        return
+    finally:
+        os.close(dir_fd)
+
+
+def _load_staged_draft(
+    owner_principal_id: str,
+    operator_session_id: str,
+    approval_id: str,
+) -> StagedGovernedDraft | None:
+    dir_fd = _open_governed_drafts_dir_fd(
+        owner_principal_id,
+        operator_session_id,
+        create=False,
+    )
+    if dir_fd is None:
+        return None
+    file_name = _governed_draft_file_name(approval_id)
+    fd = -1
+    try:
+        fd = os.open(file_name, _FILE_READ_FLAGS, dir_fd=dir_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_PERSISTED_DRAFT_BYTES:
+            return None
+        chunks = bytearray()
+        while len(chunks) <= _MAX_PERSISTED_DRAFT_BYTES:
+            block = os.read(fd, min(16_384, _MAX_PERSISTED_DRAFT_BYTES + 1 - len(chunks)))
+            if not block:
+                break
+            chunks.extend(block)
+        if len(chunks) > _MAX_PERSISTED_DRAFT_BYTES:
+            return None
+        raw = json.loads(bytes(chunks).decode("utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        if (
+            raw.get("owner_principal_id") != owner_principal_id
+            or raw.get("operator_session_id") != operator_session_id
+            or raw.get("approval_id") != approval_id
+        ):
+            return None
+        contract = get_write_contract(str(raw["connector_id"]), str(raw["action_kind"]))
+        card = ActionApprovalCard.model_validate(raw["card"])
+        payload = raw.get("payload")
+        if not isinstance(payload, dict):
+            return None
+        return StagedGovernedDraft(
+            owner_principal_id=owner_principal_id,
+            operator_session_id=operator_session_id,
+            approval_id=approval_id,
+            job_id=str(raw["job_id"]),
+            contract=contract,
+            card=card,
+            payload=payload,
+            idempotency_key=str(raw.get("idempotency_key") or ""),
+        )
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, ConnectorRefused):
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        os.close(dir_fd)
+
+
+def _unlink_staged_draft(
+    owner_principal_id: str,
+    operator_session_id: str,
+    approval_id: str,
+) -> None:
+    dir_fd = _open_governed_drafts_dir_fd(
+        owner_principal_id,
+        operator_session_id,
+        create=False,
+    )
+    if dir_fd is None:
+        return
+    try:
+        os.unlink(_governed_draft_file_name(approval_id), dir_fd=dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+class GovernedDraftStore:
+    """Thread-safe durable owner-scoped store for staged governed external write drafts.
+
+    Persists staged payloads as ``0600`` owner-scoped JSON files via ``dir_fd`` +
+    ``O_NOFOLLOW`` so pending/approved approval cards survive process restarts.
+    Eviction is strictly scoped per owner so one operator can never evict
+    another operator's pending draft.
     """
 
     def __init__(self) -> None:
@@ -115,15 +347,20 @@ class GovernedDraftStore:
 
     def put(self, draft: StagedGovernedDraft) -> None:
         key = (draft.owner_principal_id, draft.operator_session_id, draft.approval_id)
+        evicted_keys: list[tuple[str, str, str]] = []
         with self._lock:
             if key not in self._by_approval:
                 owner_keys = [k for k in self._by_approval if k[0] == draft.owner_principal_id]
                 while len(owner_keys) >= _MAX_STAGED_DRAFTS_PER_OWNER:
                     evicted = owner_keys.pop(0)
                     self._by_approval.pop(evicted, None)
+                    evicted_keys.append(evicted)
                 if len(self._by_approval) >= _MAX_STAGED_DRAFTS_GLOBAL:
                     raise ConnectorRefused("governed_draft_capacity_exceeded")
             self._by_approval[key] = draft
+        for ev_principal, ev_session, ev_approval in evicted_keys:
+            _unlink_staged_draft(ev_principal, ev_session, ev_approval)
+        _persist_staged_draft(draft)
 
     def get(
         self,
@@ -133,7 +370,14 @@ class GovernedDraftStore:
     ) -> StagedGovernedDraft | None:
         key = (owner_principal_id, operator_session_id, approval_id)
         with self._lock:
-            return self._by_approval.get(key)
+            cached = self._by_approval.get(key)
+        if cached is not None:
+            return cached
+        loaded = _load_staged_draft(owner_principal_id, operator_session_id, approval_id)
+        if loaded is not None:
+            with self._lock:
+                self._by_approval.setdefault(key, loaded)
+        return loaded
 
     def pop(
         self,
@@ -143,11 +387,18 @@ class GovernedDraftStore:
     ) -> StagedGovernedDraft | None:
         key = (owner_principal_id, operator_session_id, approval_id)
         with self._lock:
-            return self._by_approval.pop(key, None)
+            removed = self._by_approval.pop(key, None)
+        if removed is None:
+            removed = _load_staged_draft(owner_principal_id, operator_session_id, approval_id)
+        _unlink_staged_draft(owner_principal_id, operator_session_id, approval_id)
+        return removed
 
     def clear(self) -> None:
         with self._lock:
+            keys = list(self._by_approval.keys())
             self._by_approval.clear()
+        for owner_principal_id, operator_session_id, approval_id in keys:
+            _unlink_staged_draft(owner_principal_id, operator_session_id, approval_id)
 
 
 governed_draft_store = GovernedDraftStore()

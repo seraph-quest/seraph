@@ -37,6 +37,7 @@ from src.db.models import (
     WorkBoardStatus,
 )
 from src.goals.repository import deserialize_admission_budget
+from src.utils.clock import get_clock
 from src.vault import redaction as vault_redaction
 from src.work_board.contracts import WorkBoardOwner, WorkBoardTaskCreate
 from src.work_board.repository import (
@@ -48,6 +49,7 @@ from src.work_board.repository import (
 
 SOURCE_KIND = "source_packet"
 MAIL_SOURCE_KIND = "mail_notice"
+CONNECTOR_TRIAGE_SOURCE_KIND = "connector_triage"
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_KEY = re.compile(r"^[A-Za-z0-9_.:-]{1,256}$")
 _MAX_CURSOR_BYTES = 512
@@ -1430,6 +1432,49 @@ async def list_owned_items(
         from src.guardian.opportunities import project_item
         for disposition, opportunity in opportunity_rows[:limit]:
             items.append(await project_item(db, opportunity, disposition, operator=operator))
+
+        triage_query = (
+            select(GuardianInboxDisposition)
+            .where(
+                GuardianInboxDisposition.owner_principal_id == owner_principal_id,
+                GuardianInboxDisposition.owner_session_id == owner_session_id,
+                GuardianInboxDisposition.source_kind == CONNECTOR_TRIAGE_SOURCE_KIND,
+            )
+            .order_by(GuardianInboxDisposition.created_at.asc(), GuardianInboxDisposition.id.asc())
+            .limit(limit + 1)
+        )
+        if cursor_value is not None:
+            cursor_at, cursor_id = cursor_value
+            triage_query = triage_query.where(
+                or_(
+                    GuardianInboxDisposition.created_at > cursor_at,
+                    and_(
+                        GuardianInboxDisposition.created_at == cursor_at,
+                        GuardianInboxDisposition.id > cursor_id,
+                    ),
+                )
+            )
+        triage_rows = list((await db.execute(triage_query)).scalars().all())
+        if triage_rows:
+            from src.memory.dreaming_promotion import evaluate_active_judgment_rules
+
+            owner_identity_id = str(getattr(operator, "operator_identity_id", "") or "").strip() or None
+            for disposition in triage_rows[:limit]:
+                scope = f"triage:{CONNECTOR_TRIAGE_SOURCE_KIND}:{disposition.watch_id}"
+                rule_decision = await evaluate_active_judgment_rules(
+                    owner_principal_id=owner_principal_id,
+                    owner_session_id=owner_session_id,
+                    owner_identity_id=owner_identity_id,
+                    scope=scope,
+                    urgent=False,
+                )
+                items.append(
+                    _project_connector_triage_item(
+                        disposition,
+                        now=now,
+                        rule_decision=rule_decision,
+                    )
+                )
         items.sort(
             key=lambda item: (
                 _utc(datetime.fromisoformat(str(item.get("created_at"))))
@@ -1438,7 +1483,13 @@ async def list_owned_items(
                 str(item.get("id") or ""),
             )
         )
-        has_more = len(items) > limit or len(rows) > limit or len(mail_rows) > limit or len(opportunity_rows) > limit
+        has_more = (
+            len(items) > limit
+            or len(rows) > limit
+            or len(mail_rows) > limit
+            or len(opportunity_rows) > limit
+            or len(triage_rows) > limit
+        )
         page_items = items[:limit]
         next_cursor = None
         if has_more and page_items:
@@ -1500,6 +1551,44 @@ async def get_owned_item(
                 detail=detail,
                 action_history=action_history,
                 action_history_truncated=action_history_truncated,
+            )
+        triage_disposition = (
+            await db.execute(
+                select(GuardianInboxDisposition).where(
+                    GuardianInboxDisposition.id == item_id,
+                    GuardianInboxDisposition.source_kind == CONNECTOR_TRIAGE_SOURCE_KIND,
+                    GuardianInboxDisposition.owner_principal_id == owner_principal_id,
+                    GuardianInboxDisposition.owner_session_id == owner_session_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if triage_disposition is not None:
+            from src.memory.dreaming_promotion import evaluate_active_judgment_rules
+
+            if detail:
+                action_history, action_history_truncated = await _load_action_history(
+                    db,
+                    owner_principal_id=owner_principal_id,
+                    owner_session_id=owner_session_id,
+                    item_id=triage_disposition.id,
+                )
+            else:
+                action_history, action_history_truncated = [], False
+            owner_identity_id = str(getattr(operator, "operator_identity_id", "") or "").strip() or None
+            rule_decision = await evaluate_active_judgment_rules(
+                owner_principal_id=owner_principal_id,
+                owner_session_id=owner_session_id,
+                owner_identity_id=owner_identity_id,
+                scope=f"triage:{CONNECTOR_TRIAGE_SOURCE_KIND}:{triage_disposition.watch_id}",
+                urgent=False,
+            )
+            return _project_connector_triage_item(
+                triage_disposition,
+                now=_now(),
+                detail=detail,
+                action_history=action_history,
+                action_history_truncated=action_history_truncated,
+                rule_decision=rule_decision,
             )
         row = await _load_projection_row(
             db,
@@ -2079,6 +2168,17 @@ async def apply_action(
             until=until,
             reason=reason,
         )
+    if source_kind == CONNECTOR_TRIAGE_SOURCE_KIND:
+        return await _apply_connector_triage_action(
+            owner_principal_id=owner_principal_id,
+            owner_session_id=owner_session_id,
+            item_id=item_id,
+            action=action,
+            expected_revision=expected_revision,
+            idempotency_key=idempotency_key,
+            until=until,
+            reason=reason,
+        )
     if source_kind == "guardian_opportunity":
         from src.guardian.opportunities import apply_inbox_action
         return await apply_inbox_action(owner=owner_principal_id, root_id=owner_session_id,
@@ -2172,7 +2272,7 @@ async def apply_action(
         if row is None:
             raise InboxError("inbox_item_not_found", "The inbox item does not exist", status_code=404)
         disposition, packet, watch, goal = row
-        now = _now()
+        now = _utc(get_clock().now(timezone.utc))
         if action == "snooze":
             assert normalized_until is not None
             if normalized_until < now + timedelta(minutes=15) or normalized_until > now + timedelta(days=7):
@@ -2353,7 +2453,271 @@ async def apply_action(
         return result
 
 
+def _project_connector_triage_item(
+    disposition: GuardianInboxDisposition,
+    *,
+    now: datetime,
+    detail: bool = False,
+    action_history: list[dict[str, Any]] | None = None,
+    action_history_truncated: bool = False,
+    rule_decision: Any | None = None,
+) -> dict[str, Any]:
+    """Project a metadata-only connector triage disposition into the Guardian Inbox."""
+    watch_id = str(disposition.watch_id or "")
+    connector_id = watch_id.split(":", 1)[0].strip() if ":" in watch_id else (watch_id or "connector")
+    safe_connector_label = connector_id.upper() if connector_id == "m365" else connector_id.capitalize()
+    expires_at = _utc(disposition.expires_at)
+    snoozed_until = _utc(disposition.snoozed_until)
+    state = str(disposition.state or "pending")
+    if state in {"pending", "snoozed"} and expires_at is not None and expires_at <= now:
+        state = "expired"
+    snooze_active = state == "snoozed" and snoozed_until is not None and snoozed_until > now
+
+    effect_value = str(getattr(getattr(rule_decision, "effect", None), "value", "allow"))
+    rule_reason = str(getattr(rule_decision, "reason", "no_matching_rule"))
+    matched_rule_ids = list(getattr(rule_decision, "matched_rule_ids", ()))
+
+    if effect_value == "suppress" and state in {"pending", "snoozed"}:
+        outcome = "stay_silent"
+        outcome_reason = rule_reason
+    elif snooze_active:
+        outcome = "stay_silent"
+        outcome_reason = "deferred_quiet_hours"
+    elif effect_value == "deprioritize" and state == "pending":
+        outcome = "follow_up"
+        outcome_reason = rule_reason
+    elif state in {"pending", "snoozed"}:
+        outcome = "tell_now"
+        outcome_reason = "connector_triage_pending"
+    elif state == "accepted":
+        outcome = "prepare"
+        outcome_reason = "accepted_for_followup"
+    else:
+        outcome = "stay_silent"
+        outcome_reason = state
+
+    allowed_actions: list[str]
+    if state == "pending" or (state == "snoozed" and not snooze_active):
+        allowed_actions = ["accept_followup", "snooze", "dismiss"]
+    elif snooze_active:
+        allowed_actions = ["dismiss"]
+    else:
+        allowed_actions = []
+
+    item: dict[str, Any] = {
+        "id": disposition.id,
+        "source_kind": CONNECTOR_TRIAGE_SOURCE_KIND,
+        "source_id": str(disposition.source_id or ""),
+        "source_digest": str(disposition.source_digest or ""),
+        "watch_id": watch_id,
+        "connector_id": connector_id,
+        "state": state,
+        "revision": int(disposition.revision or 1),
+        "title": f"{safe_connector_label} triage update",
+        "headline": f"{safe_connector_label} triage update",
+        "summary": f"Metadata-only update from {safe_connector_label} ({outcome_reason}).",
+        "why_now": f"{safe_connector_label} evidence queued for review ({outcome_reason}).",
+        "outcome": outcome,
+        "outcome_reason": outcome_reason,
+        "judgment_rule_effect": effect_value,
+        "judgment_rule_reason": rule_reason,
+        "matched_rule_ids": matched_rule_ids,
+        "allowed_actions": allowed_actions,
+        "snoozed_until": _iso(snoozed_until),
+        "expires_at": _iso(expires_at),
+        "task_id": _safe_id(disposition.task_id),
+        "created_at": _iso(disposition.created_at),
+        "updated_at": _iso(disposition.updated_at or disposition.created_at),
+    }
+    if detail:
+        item["action_history"] = list(action_history or [])
+        item["action_history_truncated"] = bool(action_history_truncated)
+    return item
+
+
+async def _apply_connector_triage_action(
+    *,
+    owner_principal_id: str,
+    owner_session_id: str,
+    item_id: str,
+    action: str,
+    expected_revision: int,
+    idempotency_key: str,
+    until: datetime | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Apply accept_followup, snooze, or dismiss to one owner-fenced connector_triage item."""
+    normalized_until = _utc(until)
+    normalized_reason = _safe_action_reason(reason)
+    payload_digest = _digest(
+        _json(
+            {
+                "action": action,
+                "expected_revision": expected_revision,
+                "idempotency_key": idempotency_key,
+                "item_id": item_id,
+                "reason": normalized_reason,
+                "until": _iso(normalized_until),
+            }
+        )
+    )
+    if action == "snooze":
+        if normalized_until is None:
+            raise InboxError("snooze_until_required", "Snooze requires until", status_code=422)
+        now_check = _utc(get_clock().now(timezone.utc)) or _now()
+        if normalized_until < now_check + timedelta(minutes=15) or normalized_until > now_check + timedelta(days=7):
+            raise InboxError("invalid_snooze_window", "Snooze must be between 15 minutes and 7 days", status_code=422)
+
+    safe_reason = normalized_reason
+    if safe_reason:
+        safe_reason = await vault_redaction.redact_secrets_in_text(safe_reason, fail_closed=True)
+        safe_reason = str(safe_reason)[:500]
+
+    owner = WorkBoardOwner(principal_id=owner_principal_id, session_id=owner_session_id)
+    async with db_engine.get_session() as db:
+        await _begin_sqlite_immediate(db)
+        replay = (
+            await db.execute(
+                select(GuardianInboxAction).where(
+                    GuardianInboxAction.owner_principal_id == owner_principal_id,
+                    GuardianInboxAction.owner_session_id == owner_session_id,
+                    GuardianInboxAction.idempotency_key == idempotency_key,
+                )
+            )
+        ).scalars().first()
+        if replay is not None:
+            if replay.item_id != item_id or replay.payload_digest != payload_digest:
+                raise InboxError("idempotency_conflict", "The idempotency key was used with another payload")
+            return json.loads(replay.safe_result_json or "{}")
+
+        disposition = (
+            await db.execute(
+                select(GuardianInboxDisposition).where(
+                    GuardianInboxDisposition.id == item_id,
+                    GuardianInboxDisposition.source_kind == CONNECTOR_TRIAGE_SOURCE_KIND,
+                    GuardianInboxDisposition.owner_principal_id == owner_principal_id,
+                    GuardianInboxDisposition.owner_session_id == owner_session_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if disposition is None:
+            raise InboxError("inbox_item_not_found", "The inbox item does not exist", status_code=404)
+
+        now = _utc(get_clock().now(timezone.utc)) or _now()
+        if action == "snooze":
+            assert normalized_until is not None
+            if normalized_until < now + timedelta(minutes=15) or normalized_until > now + timedelta(days=7):
+                raise InboxError("invalid_snooze_window", "Snooze must be between 15 minutes and 7 days", status_code=422)
+        if disposition.revision != expected_revision:
+            raise InboxError(
+                "stale_revision",
+                "The inbox item changed before this action was applied",
+                current_revision=disposition.revision,
+                state=disposition.state,
+                recovery_action="refresh_inbox",
+            )
+        expires_at = _utc(disposition.expires_at)
+        if disposition.state in {"pending", "snoozed"} and expires_at is not None and expires_at <= now:
+            disposition.state = "expired"
+            disposition.revision += 1
+            disposition.updated_at = now
+            db.add(disposition)
+            await db.flush()
+            await db.commit()
+            raise InboxError(
+                "expired",
+                "The inbox item has expired",
+                recovery_action="refresh_inbox",
+                state="expired",
+                current_revision=disposition.revision,
+            )
+        snoozed_until = _utc(disposition.snoozed_until)
+        snooze_active = disposition.state == "snoozed" and snoozed_until is not None and snoozed_until > now
+        if action == "accept_followup" and snooze_active:
+            raise InboxError(
+                "snoozed",
+                "The inbox item is snoozed until its next review time",
+                recovery_action="wait_for_snooze",
+                state="snoozed",
+                current_revision=disposition.revision,
+            )
+        if disposition.state not in {"pending", "snoozed"}:
+            raise InboxError(
+                "inbox_item_unavailable",
+                "The inbox item has already been resolved",
+                state=disposition.state,
+                recovery_action="open_task" if disposition.task_id else "refresh_inbox",
+                current_revision=disposition.revision,
+            )
+
+        if action == "snooze":
+            assert normalized_until is not None
+            if expires_at is not None and normalized_until > expires_at:
+                raise InboxError("snooze_exceeds_expiry", "Snooze cannot outlive the inbox item expiry")
+            result_state = "snoozed"
+            task_id = None
+        elif action == "dismiss":
+            result_state = "dismissed"
+            task_id = None
+        else:
+            watch_id = str(disposition.watch_id or "")
+            connector_id = watch_id.split(":", 1)[0].strip() if ":" in watch_id else "connector"
+            task_request = WorkBoardTaskCreate(
+                title=f"Review {connector_id} triage item",
+                body=(
+                    "Metadata-only connector triage item accepted for follow-up. "
+                    f"source_id={disposition.source_id}; source_digest={disposition.source_digest}."
+                ),
+                goal_id=str(disposition.goal_id or ""),
+                goal_revision=int(disposition.goal_revision or 1),
+                status=WorkBoardStatus.triage,
+                idempotency_scope=f"guardian-inbox:{disposition.id}",
+                idempotency_key="accept",
+            )
+            try:
+                mutation = await WorkBoardRepository().create_task(db, owner, task_request)
+            except BoardError as exc:
+                raise InboxError(exc.code, exc.message, status_code=exc.status_code) from exc
+            task_id = mutation.task.task_id
+            result_state = "accepted"
+
+        result_revision = int(disposition.revision) + 1
+        receipt = GuardianInboxAction(
+            owner_principal_id=owner_principal_id,
+            owner_session_id=owner_session_id,
+            item_id=disposition.id,
+            idempotency_key=idempotency_key,
+            payload_digest=payload_digest,
+            action=action,
+            prior_revision=disposition.revision,
+            result_revision=result_revision,
+            task_id=task_id,
+            safe_result_json="{}",
+            safe_reason=safe_reason,
+        )
+        result = {
+            "id": disposition.id,
+            "revision": result_revision,
+            "state": result_state,
+            "task_id": task_id,
+            "receipt_id": receipt.id,
+            "recovery_action": "open_task" if task_id else None,
+        }
+        receipt.safe_result_json = _json(result)
+        disposition.state = result_state
+        disposition.revision = result_revision
+        disposition.snoozed_until = normalized_until if action == "snooze" else None
+        disposition.task_id = task_id or disposition.task_id
+        disposition.last_action_receipt_id = receipt.id
+        disposition.updated_at = now
+        db.add(receipt)
+        db.add(disposition)
+        await db.flush()
+        return result
+
+
 __all__ = [
+    "CONNECTOR_TRIAGE_SOURCE_KIND",
     "InboxError",
     "apply_action",
     "ensure_inbox_disposition",

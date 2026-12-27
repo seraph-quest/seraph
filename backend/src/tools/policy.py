@@ -103,6 +103,10 @@ def get_tool_risk_level(tool_name: str, *, is_mcp: bool = False) -> str:
     if metadata is None:
         return "high"
 
+    explicit_risk = metadata.get("risk_level")
+    if explicit_risk in {"low", "medium", "high"}:
+        return str(explicit_risk)
+
     modes = metadata.get("policy_modes", [])
     if modes == ["full"]:
         return "high"

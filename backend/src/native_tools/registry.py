@@ -518,11 +518,44 @@ TOOL_METADATA: dict[str, dict] = {
     },
     "execute_approved_action": {
         "description": "Consume an exact operator-approved ActionApprovalCard once and execute with readback receipt",
-        "policy_modes": ["full"],
+        "policy_modes": ["balanced", "full"],
+        "risk_level": "high",
         # Exact SHA-256 digest-bound approval is enforced fail-closed inside execute_approved_action
         # via approval_repository.consume_exact_in_session (no second blind approval prompt).
         "approval_behavior": "never",
         "execution_boundaries": ["external_write", "exact_approval_consume"],
+    },
+    # ADR-044 SESSION_LOW_RISK native tools
+    "create_local_draft": {
+        "description": "Create a local-only unsent draft (action_kind=local_unsent_draft, risk_tier=low_risk_reversible)",
+        "policy_modes": ["safe", "balanced", "full"],
+        "risk_level": "low",
+        "approval_behavior": "never",
+        "execution_boundaries": ["local_draft_only"],
+    },
+    "append_local_note": {
+        "description": "Append bounded UTF-8 text (<=32 KiB) to a .md/.txt file inside settings.note_vault_root",
+        "policy_modes": ["safe", "balanced", "full"],
+        "risk_level": "low",
+        "approval_behavior": "never",
+        "execution_boundaries": ["bounded_local_note_append"],
+    },
+    # Entity Wiki read-only native tools (#1313)
+    "wiki_search": {
+        "description": "Search the authenticated operator's owner-scoped Entity Wiki pages (read-only)",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["memory_read"],
+    },
+    "wiki_get_page": {
+        "description": "Read one owner-scoped Entity Wiki Markdown page with citations and graph edges (read-only)",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["memory_read"],
+    },
+    # Trace-to-SKILL.md review draft tool (#1321)
+    "propose_skill_draft_from_trace": {
+        "description": "Create an operator-reviewable PENDING_REVIEW SKILL.md draft from a completed trace (never auto-activates)",
+        "policy_modes": ["balanced", "full"],
+        "execution_boundaries": ["workspace_write", "local_compute"],
     },
 }
 

@@ -27,7 +27,14 @@ from src.auth.service import _aware, list_active_operator_sessions
 from src.db.engine import get_session
 from src.db.models import (
     ConnectorEvidence,
+    Goal,
     GuardianInboxDisposition,
+)
+from src.goals.repository import deserialize_admission_budget
+from src.guardian.inbox import CONNECTOR_TRIAGE_SOURCE_KIND
+from src.memory.dreaming_promotion import (
+    JudgmentRuleEffect,
+    evaluate_active_judgment_rules,
 )
 from src.runtime_plugins.lifecycle import (
     LifecycleBlocked,
@@ -42,13 +49,13 @@ from src.work_board.triage import (
     TriageCandidate,
     TriageDisposition,
     TriageSourceConnector,
+    TriageUrgency,
     ingest_connector_triage_items,
 )
 
 logger = logging.getLogger(__name__)
 
 CONNECTOR_TRIAGE_JOB_ID = "connector_triage_ingest"
-CONNECTOR_TRIAGE_SOURCE_KIND = "connector_triage"
 CONNECTOR_TRIAGE_INTERVAL_MINUTES = 10
 CONNECTOR_TRIAGE_TTL_DAYS = 7
 CONNECTOR_TRIAGE_BATCH_SIZE = 50
@@ -101,11 +108,54 @@ def load_owner_quiet_hours_policy(
     *,
     owner_principal_id: str,
     owner_session_id: str,
+    stored_quiet_hours: tuple[int, int] | None = None,
+    timezone_name: str | None = None,
 ) -> QuietHoursPolicy:
-    """Load the owner's quiet-hours policy, failing closed to default 22:00-08:00."""
+    """Load the owner's quiet-hours policy, falling back to user_timezone 22:00-08:00 when unset."""
     _ = (owner_principal_id, owner_session_id)
-    tz_name = _safe_timezone_name(getattr(settings, "user_timezone", "UTC"))
+    tz_name = _safe_timezone_name(timezone_name or getattr(settings, "user_timezone", "UTC"))
+    if stored_quiet_hours is not None:
+        start_hour, end_hour = stored_quiet_hours
+        if 0 <= int(start_hour) <= 23 and 0 <= int(end_hour) <= 23:
+            return QuietHoursPolicy(
+                timezone_name=tz_name,
+                start_hour=int(start_hour),
+                end_hour=int(end_hour),
+            )
     return QuietHoursPolicy(timezone_name=tz_name)
+
+
+async def _read_owner_quiet_hours(
+    *,
+    owner_principal_id: str,
+    owner_session_id: str,
+) -> tuple[tuple[int, int] | None, str | None]:
+    """Read per-owner stored quiet hours from active Goal admission budgets when present."""
+    async with get_session() as db:
+        goals = (
+            await db.execute(
+                select(Goal)
+                .where(
+                    col(Goal.owner_principal_id) == owner_principal_id,
+                    col(Goal.owner_session_id) == owner_session_id,
+                    col(Goal.admission_budget_json).is_not(None),
+                )
+                .order_by(col(Goal.updated_at).desc(), col(Goal.id).asc())
+                .limit(20)
+            )
+        ).scalars().all()
+    for goal in goals:
+        if str(getattr(goal.status, "value", goal.status) or "") != "active":
+            continue
+        budget = deserialize_admission_budget(goal)
+        if budget is None:
+            continue
+        start = getattr(budget, "quiet_hours_start", None)
+        end = getattr(budget, "quiet_hours_end", None)
+        tz_raw = getattr(budget, "timezone", None)
+        if start is not None and end is not None:
+            return (int(start), int(end)), (str(tz_raw).strip() if tz_raw else None)
+    return None, None
 
 
 async def _fetch_pending_evidence_batch(
@@ -311,10 +361,22 @@ async def run_connector_triage() -> dict[str, int]:
         for owner_principal_id, owner_session_id in active_owners:
             try:
                 owners_checked += 1
-                policy = load_owner_quiet_hours_policy(
+                stored_hours, stored_tz = await _read_owner_quiet_hours(
                     owner_principal_id=owner_principal_id,
                     owner_session_id=owner_session_id,
                 )
+                if stored_hours is not None or stored_tz is not None:
+                    policy = load_owner_quiet_hours_policy(
+                        owner_principal_id=owner_principal_id,
+                        owner_session_id=owner_session_id,
+                        stored_quiet_hours=stored_hours,
+                        timezone_name=stored_tz,
+                    )
+                else:
+                    policy = load_owner_quiet_hours_policy(
+                        owner_principal_id=owner_principal_id,
+                        owner_session_id=owner_session_id,
+                    )
                 cursor: tuple[datetime, str] | None = None
                 for _ in range(CONNECTOR_TRIAGE_MAX_BATCHES_PER_OWNER):
                     async with get_session() as read_db:
@@ -332,8 +394,21 @@ async def run_connector_triage() -> dict[str, int]:
                         max_items=CONNECTOR_TRIAGE_BATCH_SIZE,
                         owner_principal_id=owner_principal_id,
                     )
-                    candidates = (*batch.immediate, *batch.deferred)
+                    raw_candidates = (*batch.immediate, *batch.deferred)
                     skipped_count += batch.skipped_count
+                    allowed_candidates: list[TriageCandidate] = []
+                    for candidate in raw_candidates:
+                        rule_decision = await evaluate_active_judgment_rules(
+                            owner_principal_id=owner_principal_id,
+                            owner_session_id=owner_session_id,
+                            scope=f"triage:{CONNECTOR_TRIAGE_SOURCE_KIND}:{candidate.connector_id.value}:{candidate.connection_id}",
+                            urgent=(candidate.urgency is TriageUrgency.URGENT),
+                        )
+                        if rule_decision.effect is JudgmentRuleEffect.SUPPRESS:
+                            skipped_count += 1
+                            continue
+                        allowed_candidates.append(candidate)
+                    candidates = tuple(allowed_candidates)
                     if candidates:
                         if current_tick() is not None:
                             async with get_session() as fence_db:

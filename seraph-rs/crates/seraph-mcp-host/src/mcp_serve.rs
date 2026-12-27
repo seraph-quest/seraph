@@ -72,6 +72,10 @@ const SENSITIVE_KEY_COMPOUNDS: &[&str] = &[
     "access_key",
     "session_key",
     "auth_header",
+    "client_secret",
+    "access_token",
+    "refresh_token",
+    "bearer_token",
 ];
 
 const SENSITIVE_VALUE_MARKERS_LOWER: &[&str] = &[
@@ -82,11 +86,20 @@ const SENSITIVE_VALUE_MARKERS_LOWER: &[&str] = &[
     "bearer ",
     "basic ",
     "xoxb-",
+    "xoxp-",
+    "xoxs-",
     "xapp-",
     "xoxe-",
     "sk-",
+    "sk_live_",
+    "sk_test_",
+    "rk_live_",
     "ghp_",
     "github_pat_",
+    "glpat-",
+    "hf_",
+    "npm_",
+    "-----begin ",
 ];
 
 #[derive(Debug, Error)]
@@ -622,17 +635,55 @@ fn is_safe_path_segment(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
 }
 
+/// Split identifiers on separators (`_`, `-`, `.`, `/`, `:`, whitespace) and
+/// camelCase/PascalCase/acronym boundaries (`accessToken`, `APIKey`, `myAuthHeader`).
+fn tokenize_key_identifier(key: &str) -> Vec<String> {
+    let chars: Vec<char> = key.chars().collect();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+
+    let flush = |buf: &mut String, out: &mut Vec<String>| {
+        if !buf.is_empty() {
+            out.push(buf.to_ascii_lowercase());
+            buf.clear();
+        }
+    };
+
+    for (i, &ch) in chars.iter().enumerate() {
+        if matches!(ch, '_' | '-' | '.' | '/' | ':') || ch.is_whitespace() {
+            flush(&mut current, &mut tokens);
+            continue;
+        }
+        if ch.is_ascii_uppercase() && !current.is_empty() {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
+            if prev.is_ascii_lowercase() || prev.is_ascii_digit() || (prev.is_ascii_uppercase() && next_is_lower) {
+                flush(&mut current, &mut tokens);
+            }
+        }
+        current.push(ch);
+    }
+    flush(&mut current, &mut tokens);
+    tokens
+}
+
 fn is_sensitive_key(key: &str) -> bool {
-    let lowered = key.to_ascii_lowercase();
-    if SENSITIVE_KEY_COMPOUNDS
+    let tokens = tokenize_key_identifier(key);
+    if tokens
         .iter()
-        .any(|compound| lowered.contains(compound))
+        .any(|seg| SENSITIVE_KEY_SEGMENTS.contains(&seg.as_str()))
     {
         return true;
     }
-    lowered
-        .split(['_', '-', '.'])
-        .any(|seg| SENSITIVE_KEY_SEGMENTS.contains(&seg))
+    let normalized_snake = tokens.join("_");
+    let compact: String = tokens.concat();
+    SENSITIVE_KEY_COMPOUNDS.iter().any(|compound| {
+        if normalized_snake.contains(compound) {
+            return true;
+        }
+        let compound_compact: String = compound.chars().filter(|&c| c != '_').collect();
+        compact.contains(&compound_compact)
+    })
 }
 
 fn contains_token_bounded_marker(haystack_lower: &str, marker: &str) -> bool {
@@ -652,12 +703,155 @@ fn contains_token_bounded_marker(haystack_lower: &str, marker: &str) -> bool {
     false
 }
 
+fn is_token_boundary(b: u8) -> bool {
+    !(b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Detect Google API key shapes (`AIza...`, case-insensitive) without matching prose words.
+fn has_google_api_key_pattern(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut offset = 0;
+    while let Some(rel_idx) = lower[offset..].find("aiza") {
+        let idx = offset + rel_idx;
+        let left_ok = idx == 0 || is_token_boundary(bytes[idx - 1]);
+        if left_ok {
+            let rest = &raw.as_bytes()[idx + 4..];
+            let tail_len = rest
+                .iter()
+                .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                .count();
+            if tail_len >= 10 {
+                return true;
+            }
+        }
+        offset = idx + 4;
+    }
+    false
+}
+
+/// Detect AWS access key IDs (`AKIA...` / `ASIA...` uppercase) without matching "Asia/Tokyo".
+fn has_aws_access_key_pattern(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    for prefix in ["AKIA", "ASIA"] {
+        let mut offset = 0;
+        while let Some(rel_idx) = raw[offset..].find(prefix) {
+            let idx = offset + rel_idx;
+            let left_ok = idx == 0 || is_token_boundary(bytes[idx - 1]);
+            if left_ok {
+                let tail_len = bytes[idx + 4..]
+                    .iter()
+                    .take_while(|&&b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    .count();
+                if tail_len >= 12 {
+                    return true;
+                }
+            }
+            offset = idx + 4;
+        }
+    }
+    false
+}
+
+fn is_base64url_bytes(segment: &[u8], allow_padding: bool) -> bool {
+    if segment.is_empty() {
+        return false;
+    }
+    let trimmed = if allow_padding {
+        let mut end = segment.len();
+        while end > 0 && segment[end - 1] == b'=' {
+            end -= 1;
+        }
+        if segment.len() - end > 2 {
+            return false;
+        }
+        &segment[..end]
+    } else {
+        segment
+    };
+    !trimmed.is_empty()
+        && trimmed
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Detect 3-segment base64url JWTs (`eyJ<hdr>.<payload>.<sig>`).
+fn has_jwt_pattern(raw: &str) -> bool {
+    for token in raw.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            )
+    }) {
+        if !token.starts_with("eyJ") {
+            continue;
+        }
+        let mut parts = token.split('.');
+        let (Some(header), Some(payload), Some(sig), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if header.len() >= 10
+            && payload.len() >= 10
+            && sig.len() >= 8
+            && is_base64url_bytes(header.as_bytes(), false)
+            && is_base64url_bytes(payload.as_bytes(), false)
+            && is_base64url_bytes(sig.as_bytes(), true)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect URL userinfo credentials (`scheme://user:pass@host` or `scheme://:pass@host`).
+fn has_url_userinfo_credential(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut offset = 0;
+    while let Some(rel_idx) = raw[offset..].find("://") {
+        let idx = offset + rel_idx;
+        let scheme_start = bytes[..idx]
+            .iter()
+            .rposition(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+            .map_or(0, |pos| pos + 1);
+        let scheme = &bytes[scheme_start..idx];
+        let valid_scheme = scheme.first().is_some_and(u8::is_ascii_alphabetic);
+        if valid_scheme {
+            let after = &raw[idx + 3..];
+            let auth_end = after
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | ']' | '>' | ',')
+                })
+                .unwrap_or(after.len());
+            let authority = &after[..auth_end];
+            if let Some((userinfo, host)) = authority.rsplit_once('@') {
+                if !host.is_empty() {
+                    if let Some((_user, pass)) = userinfo.split_once(':') {
+                        if !pass.is_empty() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        offset = idx + 3;
+    }
+    false
+}
+
 fn sanitize_string_value(raw: &str, secrets: &[String]) -> String {
     let redacted = redact_secrets(raw, secrets);
     let lowered = redacted.to_ascii_lowercase();
     if SENSITIVE_VALUE_MARKERS_LOWER
         .iter()
         .any(|marker| contains_token_bounded_marker(&lowered, marker))
+        || has_google_api_key_pattern(&redacted)
+        || has_aws_access_key_pattern(&redacted)
+        || has_jwt_pattern(&redacted)
+        || has_url_userinfo_credential(&redacted)
     {
         return "[REDACTED_SECRET_REFERENCE]".to_string();
     }
@@ -2394,5 +2588,89 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn redacts_camelcase_keys_and_expanded_secret_value_patterns() {
+        let payload = json!({
+            "title": "Safe Title",
+            "author": "Alice",
+            "idempotency_key": "idem-123",
+            "timezone": "Asia/Tokyo",
+            "profileUrl": "https://example.com/@alice",
+            "accessToken": "tok-1",
+            "apiKey": "key-1",
+            "APIKey": "key-2",
+            "refreshToken": "ref-1",
+            "clientSecret": "sec-1",
+            "bearerToken": "bt-1",
+            "authHeader": "ah-1",
+            "privateKey": "pk-1",
+            "signingKey": "sk-1",
+            "sessionKey": "sess-1",
+            "accesskey": "flat-1",
+            "authheader": "flat-2",
+            "nested": {
+                "my_apiKey": "nested-1",
+                "summary": "normal text",
+                "glpat": "token glpat-abcdefghij12345",
+                "xoxp": "xoxp-1234-5678-9012",
+                "xoxs": "xoxs-1234-5678-9012",
+                "hf": "hf_AbCdEfGhIjKlMnOpQrStUv",
+                "npm": "npm_1234567890abcdefgh",
+                "skLive": "sk_live_51abcdef123456789",
+                "skTest": "sk_test_51abcdef123456789",
+                "rkLive": "rk_live_51abcdef123456789",
+                "pem": "-----BEGIN RSA PRIVATE KEY-----\nMIIE...",
+                "gcp": "AIzaSyDummyKey1234567890",
+                "awsAkia": "AKIAIOSFODNN7EXAMPLE",
+                "awsAsia": "ASIAIOSFODNN7EXAMPLE",
+                "jwt": "Bearer_not_needed eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+                "dsn": "postgres://admin:supersecret@db.internal:5432/seraph"
+            }
+        });
+
+        let sanitized = sanitize_json_value(payload, &[]);
+        // Safe fields survive intact (including "Asia/Tokyo" and "author").
+        assert_eq!(sanitized["title"], "Safe Title");
+        assert_eq!(sanitized["author"], "Alice");
+        assert_eq!(sanitized["idempotency_key"], "idem-123");
+        assert_eq!(sanitized["timezone"], "Asia/Tokyo");
+        assert_eq!(sanitized["profileUrl"], "https://example.com/@alice");
+        assert_eq!(sanitized["nested"]["summary"], "normal text");
+
+        // All camelCase/PascalCase/compound sensitive keys are stripped.
+        for stripped_key in [
+            "accessToken",
+            "apiKey",
+            "APIKey",
+            "refreshToken",
+            "clientSecret",
+            "bearerToken",
+            "authHeader",
+            "privateKey",
+            "signingKey",
+            "sessionKey",
+            "accesskey",
+            "authheader",
+        ] {
+            assert!(
+                sanitized.get(stripped_key).is_none(),
+                "expected sensitive key to be stripped: {stripped_key}"
+            );
+        }
+        assert!(sanitized["nested"].get("my_apiKey").is_none());
+
+        // All expanded secret value patterns are redacted.
+        for redacted_field in [
+            "glpat", "xoxp", "xoxs", "hf", "npm", "skLive", "skTest", "rkLive", "pem", "gcp",
+            "awsAkia", "awsAsia", "jwt", "dsn",
+        ] {
+            assert_eq!(
+                sanitized["nested"][redacted_field],
+                "[REDACTED_SECRET_REFERENCE]",
+                "expected secret value pattern to be redacted for field {redacted_field}"
+            );
+        }
     }
 }

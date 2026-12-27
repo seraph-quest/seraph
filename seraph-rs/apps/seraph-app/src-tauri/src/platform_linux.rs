@@ -21,9 +21,42 @@ static LINUX_APP: OnceLock<AppHandle> = OnceLock::new();
 static LINUX_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
 static PLAYBACK_TX: OnceLock<Sender<Vec<u8>>> = OnceLock::new();
 static LINUX_VOCABULARY: OnceLock<Mutex<VocabularyConfig>> = OnceLock::new();
+static LINUX_VOICE_LANGUAGE: OnceLock<Mutex<String>> = OnceLock::new();
+static REGISTERED_HOTKEY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 fn vocabulary_store() -> &'static Mutex<VocabularyConfig> {
     LINUX_VOCABULARY.get_or_init(|| Mutex::new(VocabularyConfig::default()))
+}
+
+fn voice_language_store() -> &'static Mutex<String> {
+    LINUX_VOICE_LANGUAGE.get_or_init(|| Mutex::new("auto".to_string()))
+}
+
+fn registered_hotkey_store() -> &'static Mutex<Option<String>> {
+    REGISTERED_HOTKEY.get_or_init(|| Mutex::new(None))
+}
+
+fn normalize_voice_language(lang: &str) -> String {
+    let cleaned = lang.trim().to_ascii_lowercase();
+    if cleaned.is_empty() {
+        "auto".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn set_voice_language(lang: &str) {
+    let normalized = normalize_voice_language(lang);
+    if let Ok(mut guard) = voice_language_store().lock() {
+        *guard = normalized;
+    }
+}
+
+pub fn current_voice_language() -> String {
+    voice_language_store()
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_else(|_| "auto".to_string())
 }
 
 struct LinuxAudioHandle {
@@ -44,11 +77,17 @@ fn audio_handle() -> &'static LinuxAudioHandle {
     })
 }
 
-pub fn init_linux_bridge(app: &AppHandle, state: Arc<AppState>, hotkey: &str) {
+pub fn init_linux_bridge(
+    app: &AppHandle,
+    state: Arc<AppState>,
+    hotkey: &str,
+    voice_language: &str,
+) {
     let _ = LINUX_APP.set(app.clone());
     if let Ok(vocab) = state.vocabulary.try_read() {
         push_vocabulary(&vocab);
     }
+    set_voice_language(voice_language);
     let _ = LINUX_STATE.set(Arc::clone(&state));
     if !register_hotkey(app, hotkey) {
         state.set_hotkey_status(
@@ -65,9 +104,7 @@ pub fn init_linux_bridge(app: &AppHandle, state: Arc<AppState>, hotkey: &str) {
     }
 }
 
-pub fn register_hotkey(app: &AppHandle, hotkey: &str) -> bool {
-    let shortcut_str = hotkey.trim();
-    let _ = app.global_shortcut().unregister_all();
+fn bind_hud_shortcut(app: &AppHandle, shortcut_str: &str) -> bool {
     let app_handle = app.clone();
     app.global_shortcut()
         .on_shortcut(shortcut_str, move |_app, _shortcut, event| {
@@ -76,6 +113,38 @@ pub fn register_hotkey(app: &AppHandle, hotkey: &str) -> bool {
             }
         })
         .is_ok()
+}
+
+pub fn register_hotkey(app: &AppHandle, hotkey: &str) -> bool {
+    let shortcut_str = hotkey.trim();
+    if shortcut_str.is_empty() {
+        return false;
+    }
+    let previous = registered_hotkey_store()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if previous.as_deref() == Some(shortcut_str) {
+        return true;
+    }
+    // Unregister only Seraph's previously bound shortcut — never wipe unrelated shortcuts.
+    if let Some(prev) = previous.as_deref() {
+        let _ = app.global_shortcut().unregister(prev);
+    }
+    if bind_hud_shortcut(app, shortcut_str) {
+        if let Ok(mut guard) = registered_hotkey_store().lock() {
+            *guard = Some(shortcut_str.to_string());
+        }
+        return true;
+    }
+    if let Some(prev) = previous.as_deref() {
+        if !bind_hud_shortcut(app, prev) {
+            if let Ok(mut guard) = registered_hotkey_store().lock() {
+                *guard = None;
+            }
+        }
+    }
+    false
 }
 
 pub fn toggle_hud(app: &AppHandle) -> f64 {
@@ -464,5 +533,13 @@ mod tests {
         vocab.replacements.insert("saraf".to_string(), "Seraph".to_string());
         push_vocabulary(&vocab);
         assert_eq!(apply_linux_vocabulary("hello saraf!"), "hello Seraph!");
+    }
+
+    #[test]
+    fn linux_voice_language_store_normalizes_and_defaults_to_auto() {
+        set_voice_language("  EN-US  ");
+        assert_eq!(current_voice_language(), "en-us");
+        set_voice_language("   ");
+        assert_eq!(current_voice_language(), "auto");
     }
 }

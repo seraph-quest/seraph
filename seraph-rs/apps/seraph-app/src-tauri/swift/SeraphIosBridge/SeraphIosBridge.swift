@@ -811,6 +811,38 @@ public func seraph_ios_schedule_local_reminder(_ hour: Int32, _ minute: Int32, _
     return resultBox.get()
 }
 
+/// Opt-in local 6-day SideStore re-sign reminder (`UNTimeIntervalNotificationTrigger`, zero APNs).
+/// Pass `enabled = false` to cancel any pending reminder.
+@_cdecl("seraph_ios_schedule_sidestore_expiry_reminder")
+public func seraph_ios_schedule_sidestore_expiry_reminder(_ enabled: Bool) -> Bool {
+    let center = UNUserNotificationCenter.current()
+    let id = "quest.seraph.sidestore.expiry"
+    if !enabled {
+        center.removePendingNotificationRequests(withIdentifiers: [id])
+        return true
+    }
+    let sem = DispatchSemaphore(value: 0)
+    let resultBox = ReminderResultBox()
+    center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+        guard granted else {
+            sem.signal()
+            return
+        }
+        let content = UNMutableNotificationContent()
+        content.title = "Seraph"
+        content.body = "SideStore signing expires soon — open SideStore to refresh Seraph."
+        content.sound = .default
+        let sixDaysSeconds: TimeInterval = 6 * 24 * 60 * 60
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: sixDaysSeconds, repeats: false)
+        center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger)) { err in
+            resultBox.set(err == nil)
+            sem.signal()
+        }
+    }
+    _ = sem.wait(timeout: .now() + 15.0)
+    return resultBox.get()
+}
+
 @_cdecl("seraph_ios_keychain_save")
 public func seraph_ios_keychain_save(_ valuePtr: UnsafePointer<CChar>?) -> Bool {
     guard let p = valuePtr, let data = String(cString: p).data(using: .utf8) else { return false }
@@ -1001,15 +1033,35 @@ public func seraph_ios_set_open_url_callback(_ cb: SeraphIosOpenUrlCallback?) {
     iosLinkLock.unlock()
 }
 
-/// Validates that incoming URLs use `seraph://pair#` before forwarding to Rust for confirmation.
-/// Note: in-app QR scanning (`seraph_ios_scan_qr_code`) is the primary wired iOS pairing flow;
-/// external `seraph://pair#` URL delivery requires wiring `application(_:open:options:)` in the
-/// generated Tauri `gen/apple` delegate (not yet automated in `build_ios_sidestore_ipa.sh`).
+private let maxPairingOpenUrlBytes = 4096
+
+/// Strict check for `seraph://pair#<non-empty-fragment>` deep links before Rust confirmation.
+public func isValidPairingOpenUrl(_ raw: String) -> Bool {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.utf8.count <= maxPairingOpenUrlBytes else { return false }
+    guard trimmed.lowercased().hasPrefix("seraph://pair#") else { return false }
+    let fragmentIndex = trimmed.index(trimmed.startIndex, offsetBy: "seraph://pair#".count)
+    let fragment = trimmed[fragmentIndex...]
+    guard !fragment.isEmpty else { return false }
+    return !trimmed.unicodeScalars.contains { scalar in
+        CharacterSet.whitespacesAndNewlines.contains(scalar) || scalar.value < 0x20 || scalar.value == 0x7F
+    }
+}
+
+/// Forward an incoming `URL` from `UIApplicationDelegate`/`UISceneDelegate` open-URL hooks.
+public func forwardPairingOpenURL(_ url: URL) -> Bool {
+    return url.absoluteString.withCString { seraph_ios_deliver_open_url($0) }
+}
+
+/// Validates that incoming URLs use `seraph://pair#<payload>` before forwarding to Rust for confirmation.
+/// `build_ios_sidestore_ipa.sh` verifies the `seraph` URL scheme is present in the merged `Info.plist`.
+/// External delivery from iOS calls `forwardPairingOpenURL(_:)` / `seraph_ios_deliver_open_url(_:)`
+/// from the app/scene delegate; in-app QR scanning (`seraph_ios_scan_qr_code`) remains the primary flow.
 @_cdecl("seraph_ios_deliver_open_url")
 public func seraph_ios_deliver_open_url(_ urlPtr: UnsafePointer<CChar>?) -> Bool {
     guard let ptr = urlPtr,
           let raw = String(validatingUTF8: ptr)?.trimmingCharacters(in: .whitespacesAndNewlines),
-          raw.lowercased().hasPrefix("seraph://pair#") else {
+          isValidPairingOpenUrl(raw) else {
         return false
     }
     iosLinkLock.lock()

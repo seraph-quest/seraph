@@ -41,6 +41,22 @@ fi
 python3 "${SCRIPT_DIR}/strip_push_entitlement.py" \
   --merge-plist "${APP_DIR}/src-tauri/Info.ios.plist" "${INFO_PLIST}"
 
+# Fail closed if the merged Info.plist does not declare the `seraph` URL scheme for `seraph://pair#`.
+python3 - "${INFO_PLIST}" <<'PY'
+import plistlib, sys
+from pathlib import Path
+data = plistlib.loads(Path(sys.argv[1]).read_bytes())
+schemes = {
+    s.lower()
+    for entry in (data.get("CFBundleURLTypes") or [])
+    if isinstance(entry, dict)
+    for s in (entry.get("CFBundleURLSchemes") or [])
+    if isinstance(s, str)
+}
+if "seraph" not in schemes:
+    raise SystemExit(f"Error: merged Info.plist missing 'seraph' URL scheme: {sys.argv[1]}")
+PY
+
 strip_entitlements() {
   local found=0
   for ent in "${IOS_TARGET_DIR}"/*.entitlements; do

@@ -754,8 +754,9 @@ fn has_aws_access_key_pattern(raw: &str) -> bool {
 }
 
 /// Detect HuggingFace (`hf_...`) and npm (`npm_...`) tokens requiring >= 16 trailing
-/// ASCII alphanumeric/`_` characters so benign identifiers (`npm_config_registry`,
-/// `npm_package`, `hf_hub_offline=1`, `hf_transfer`) are not falsely redacted.
+/// ASCII alphanumeric characters (excluding `_`) so benign env/config names like
+/// `npm_config_user_agent`, `npm_config_registry`, `hf_inference_endpoint`,
+/// `hf_hub_offline=1`, and `hf_transfer` are not falsely redacted.
 fn has_hf_or_npm_token_pattern(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -767,7 +768,7 @@ fn has_hf_or_npm_token_pattern(raw: &str) -> bool {
             if left_ok {
                 let tail_len = bytes[idx + prefix.len()..]
                     .iter()
-                    .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_')
+                    .take_while(|&&b| b.is_ascii_alphanumeric())
                     .count();
                 if tail_len >= 16 {
                     return true;
@@ -2661,8 +2662,10 @@ mod tests {
             "jwtBacktick": "token `eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c`",
             "jwtTrailingDot": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c.",
             "benignNpmCfg": "npm_config_registry",
+            "benignNpmUa": "npm_config_user_agent",
             "benignNpmPkg": "npm_package",
             "benignHfOffline": "hf_hub_offline=1",
+            "benignHfEndpoint": "hf_inference_endpoint",
             "benignHfTransfer": "hf_transfer",
             "dsn": "postgres://admin:supersecret@db.internal:5432/seraph"
         });
@@ -2696,8 +2699,10 @@ mod tests {
         assert_eq!(sanitized["profileUrl"], "https://example.com/@alice");
         assert_eq!(sanitized["nested"]["summary"], "normal text");
         assert_eq!(sanitized["nested"]["benignNpmCfg"], "npm_config_registry");
+        assert_eq!(sanitized["nested"]["benignNpmUa"], "npm_config_user_agent");
         assert_eq!(sanitized["nested"]["benignNpmPkg"], "npm_package");
         assert_eq!(sanitized["nested"]["benignHfOffline"], "hf_hub_offline=1");
+        assert_eq!(sanitized["nested"]["benignHfEndpoint"], "hf_inference_endpoint");
         assert_eq!(sanitized["nested"]["benignHfTransfer"], "hf_transfer");
 
         // All camelCase/PascalCase/compound sensitive keys are stripped.

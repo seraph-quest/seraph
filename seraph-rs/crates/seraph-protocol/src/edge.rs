@@ -649,7 +649,7 @@ pub fn parse_rfc3339_unix_secs(raw: &str) -> Result<f64, String> {
 pub const MAX_APPROVAL_UNIX_SECS: f64 = 253_402_300_799.0;
 
 fn validate_positive_unix_secs(val: f64) -> Result<f64, String> {
-    if !val.is_finite() || val <= 0.0 || val > MAX_APPROVAL_UNIX_SECS {
+    if !val.is_finite() || val < 1.0 || val > MAX_APPROVAL_UNIX_SECS {
         return Err(
             "approval_expires_at must be a finite Unix timestamp within 1..=253402300799"
                 .to_string(),

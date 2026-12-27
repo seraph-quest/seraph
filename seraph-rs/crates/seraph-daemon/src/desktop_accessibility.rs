@@ -418,6 +418,7 @@ pub fn dispatch_desktop_rpc_at(
                 Err(err) => {
                     // Release reservation ONLY on guaranteed pre-execution refusals so
                     // allowlist/policy/TCC probes cannot exhaust replay-guard capacity.
+                    // Never release on `KillSwitchRevoked` (it can fire mid-typing or after AXPress).
                     if matches!(
                         err,
                         DesktopError::AdapterUnavailable(_)
@@ -426,7 +427,6 @@ pub fn dispatch_desktop_rpc_at(
                             | DesktopError::SensitiveAppBlocked(_)
                             | DesktopError::AppNotFound(_)
                             | DesktopError::ElementNotFound(_)
-                            | DesktopError::KillSwitchRevoked
                             | DesktopError::InvalidCommand(_)
                     ) {
                         replay_guard.release(&cmd.idempotency_key);
@@ -1149,5 +1149,57 @@ mod tests {
             now,
         );
         assert!(matches!(ok, DesktopRpcResponse::Ok { .. }));
+    }
+
+    #[test]
+    fn kill_switch_revoked_keeps_idempotency_key_reserved() {
+        let policy = DesktopDriverPolicy::new(true, vec!["com.example.notes".to_string()]);
+        let driver = FakeDesktopDriver::new(policy, true, "com.example.notes");
+        driver.insert_tree(sample_tree());
+        driver.revoke();
+        let guard = IdempotencyReplayGuard::default();
+        let now = 1_800_000_000.0;
+        let tok = "a".repeat(64);
+
+        let revoked_resp = dispatch_desktop_rpc_at(
+            &driver,
+            DesktopRpcRequest::PerformAction(approved_cmd(
+                DesktopActionKind::TypeText,
+                "editor-1",
+                "hello",
+                "revoked-key",
+                Some(tok.clone()),
+                Some(now + 60.0),
+            )),
+            &guard,
+            now,
+        );
+        assert!(matches!(
+            revoked_resp,
+            DesktopRpcResponse::Error { ref code, .. } if code == "kill_switch_revoked"
+        ));
+
+        // Even after resetting the kill-switch, retrying the same key MUST fail as duplicate
+        // because KillSwitchRevoked can fire after partial typing or post-AXPress.
+        driver.reset_revoke();
+        let retry_resp = dispatch_desktop_rpc_at(
+            &driver,
+            DesktopRpcRequest::PerformAction(approved_cmd(
+                DesktopActionKind::TypeText,
+                "editor-1",
+                "hello",
+                "revoked-key",
+                Some(tok),
+                Some(now + 60.0),
+            )),
+            &guard,
+            now,
+        );
+        assert!(matches!(
+            retry_resp,
+            DesktopRpcResponse::Error { ref code, ref message }
+                if code == "invalid_command" && message.contains("duplicate_idempotency_key")
+        ));
+        assert!(driver.typed_text().is_empty());
     }
 }

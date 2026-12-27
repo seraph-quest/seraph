@@ -455,8 +455,8 @@ def _default_promote_payload(
         return {"channel": draft.recipient, "text": draft.body}
     if connector_id == "m365" and action_kind == "m365.mail.send":
         return {
-            "label": draft.recipient,
-            "conversation": draft.subject or draft.draft_id,
+            "label": "SentItems",
+            "conversation": draft.recipient,
             "subject": draft.subject or "(no subject)",
             "body": draft.body,
         }

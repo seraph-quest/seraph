@@ -942,7 +942,11 @@ async def test_pro_review_regressions_security_and_contracts(
     )
     assert draft_rec is not None
     m365_payload = _default_promote_payload(draft_rec, connector_id="m365", action_kind="m365.mail.send")
-    assert m365_payload is not None and {"label", "conversation", "subject", "body"} <= set(m365_payload)
+    assert m365_payload is not None
+    assert m365_payload["label"] == "SentItems"
+    assert m365_payload["conversation"] == draft_rec.recipient
+    assert m365_payload["subject"] == "Status"
+    assert m365_payload["body"] == "All green."
     assert _default_promote_payload(draft_rec, connector_id="slack", action_kind="slack.message.reply") is None
     assert _default_promote_payload(draft_rec, connector_id="gmail", action_kind="gmail.reply.send") is None
 

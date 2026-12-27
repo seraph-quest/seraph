@@ -1244,9 +1244,53 @@ async def websocket_chat(websocket: WebSocket):
                     def _on_attested_event(event: AttestedStreamEvent) -> None:
                         nonlocal attested_latest, attested_terminal
                         attested_events.append(event)
+                        if (
+                            attested_terminal is not None
+                            and attested_terminal.verification_state is StreamVerificationState.RECEIPT_FAILED
+                        ):
+                            return
                         attested_latest = event
                         if event.is_terminal:
-                            attested_terminal = event
+                            if attested_terminal is not None:
+                                attested_terminal = AttestedStreamEvent(
+                                    verification_state=StreamVerificationState.RECEIPT_FAILED,
+                                    is_terminal=True,
+                                    retract_stream=True,
+                                    reason_code="near_attestation_stream_duplicate_terminal",
+                                    tcb_status=event.tcb_status,
+                                    amber_disclosure=event.amber_disclosure,
+                                    completion_id=event.completion_id,
+                                )
+                                attested_latest = attested_terminal
+                            else:
+                                attested_terminal = event
+
+                    async def _send_attested_retraction(reason_code: str, failed_event: AttestedStreamEvent | None = None) -> None:
+                        if failed_event is not None and failed_event.verification_state is StreamVerificationState.RECEIPT_FAILED:
+                            frame = _dump_ws_response(
+                                WSResponse(
+                                    type="error",
+                                    content="NEAR receipt verification failed; streamed output was retracted.",
+                                    session_id=session.id,
+                                    reason=reason_code,
+                                    seq=_next_seq(),
+                                ),
+                                attestation_event=failed_event,
+                            )
+                        else:
+                            frame = json.dumps({
+                                **WSResponse(
+                                    type="error",
+                                    content="NEAR receipt verification failed; streamed output was retracted.",
+                                    session_id=session.id,
+                                    reason=reason_code,
+                                    seq=_next_seq(),
+                                ).model_dump(),
+                                "verification_state": StreamVerificationState.RECEIPT_FAILED.value,
+                                "retract_stream": True,
+                                "reason_code": reason_code,
+                            })
+                        await websocket.send_text(frame)
 
                     async def _stream_direct_reply() -> str:
                         nonlocal emitted_safe_chars
@@ -1264,6 +1308,8 @@ async def websocket_chat(websocket: WebSocket):
                                     **({"ui_context": ws_msg.ui_context} if ws_msg.ui_context is not None else {}),
                                 )) as direct_stream:
                                     async for delta in direct_stream:
+                                        if attested_terminal is not None:
+                                            continue
                                         streamed_parts.append(delta)
                                         safe_delta, emitted_safe_chars = await redact_secrets_for_streaming_snapshot(
                                             "".join(streamed_parts),
@@ -1302,6 +1348,8 @@ async def websocket_chat(websocket: WebSocket):
                             auth_revoked,
                             timeout=direct_chat_turn_timeout(),
                         )
+                    except WebSocketDisconnect:
+                        raise
                     except asyncio.TimeoutError:
                         raise
                     except _OperatorSessionRevoked:
@@ -1325,34 +1373,12 @@ async def websocket_chat(websocket: WebSocket):
                         raise _DirectStreamOutcomeUncertain(str(exc)) from exc
 
                     final_result = await redact_secrets_in_text(final_result, fail_closed=True)
+                except WebSocketDisconnect:
+                    active_turn_completed = True
+                    await _cordis_blocked("websocket_disconnected")
+                    raise
                 except _AttestedStreamReceiptFailed as exc:
                     await _cordis_blocked(exc.reason_code)
-                    failed_event = exc.terminal
-                    if failed_event is None or failed_event.verification_state is not StreamVerificationState.RECEIPT_FAILED:
-                        failed_payload = {
-                            **WSResponse(
-                                type="error",
-                                content="NEAR receipt verification failed; streamed output was retracted.",
-                                session_id=session.id,
-                                reason=exc.reason_code,
-                                seq=_next_seq(),
-                            ).model_dump(),
-                            "verification_state": StreamVerificationState.RECEIPT_FAILED.value,
-                            "retract_stream": True,
-                            "reason_code": exc.reason_code,
-                        }
-                        frame_json = json.dumps(failed_payload)
-                    else:
-                        frame_json = _dump_ws_response(
-                            WSResponse(
-                                type="error",
-                                content="NEAR receipt verification failed; streamed output was retracted.",
-                                session_id=session.id,
-                                reason=exc.reason_code,
-                                seq=_next_seq(),
-                            ),
-                            attestation_event=failed_event,
-                        )
                     await log_agent_run_event(
                         session_id=session.id,
                         transport="websocket",
@@ -1370,38 +1396,47 @@ async def websocket_chat(websocket: WebSocket):
                         },
                     )
                     active_turn_completed = True
-                    await websocket.send_text(frame_json)
+                    await _send_attested_retraction(exc.reason_code, exc.terminal)
                     continue
                 except _OperatorSessionRevoked:
                     active_turn_completed = True
                     await _cordis_blocked("native_original_root_inactive")
+                    if attested_events:
+                        await _send_attested_retraction("native_original_root_inactive", attested_terminal)
                     raise
                 except asyncio.TimeoutError:
                     await _cordis_blocked("agent_turn_timed_out")
                     _mark_request_timed_out(llm_request_id)
+                    timeout_details = {
+                        "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
+                        "message_length": len(ws_msg.message),
+                        "timeout_seconds": direct_chat_turn_timeout(),
+                        "request_id": llm_request_id,
+                        "runtime": "direct-openrouter-chat",
+                    }
+                    if attested_events:
+                        timeout_details["verification_state"] = StreamVerificationState.RECEIPT_FAILED.value
+                        timeout_details["retract_stream"] = True
                     await log_agent_run_event(
                         session_id=session.id,
                         transport="websocket",
                         is_onboarding=direct_is_onboarding,
                         outcome="timed_out",
                         policy_mode=get_current_tool_policy_mode(),
-                        details={
-                            "duration_ms": int((get_clock().perf_counter() - started_at) * 1000),
-                            "message_length": len(ws_msg.message),
-                            "timeout_seconds": direct_chat_turn_timeout(),
-                            "request_id": llm_request_id,
-                            "runtime": "direct-openrouter-chat",
-                        },
+                        details=timeout_details,
                     )
                     active_turn_completed = True
-                    await websocket.send_text(
-                        WSResponse(
-                            type="error",
-                            content=chat_timeout_message(await current_chat_route()),
-                            session_id=session.id,
-                            seq=_next_seq(),
-                        ).model_dump_json()
-                    )
+                    if attested_events:
+                        await _send_attested_retraction("agent_turn_timed_out", attested_terminal)
+                    else:
+                        await websocket.send_text(
+                            WSResponse(
+                                type="error",
+                                content=chat_timeout_message(await current_chat_route()),
+                                session_id=session.id,
+                                seq=_next_seq(),
+                            ).model_dump_json()
+                        )
                     continue
                 except NoCompliantModelRouteError as exc:
                     await _cordis_blocked(NoCompliantModelRouteError.code)

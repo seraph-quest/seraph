@@ -74,6 +74,17 @@ _BINDING_BYTES = 32
 _MEASUREMENT_BYTES = 48
 _REPORT_DATA_BYTES = 64
 _TEE_TCB_SVN_BYTES = 16
+_ZERO_QE_PAD_BYTES = b"\x00" * 32
+_MIN_RSA_EXPONENT = 65537
+_P256_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+_P384_ORDER = (
+    0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973
+)
+_ALLOWED_X509_HASH_TYPES = (hashes.SHA256, hashes.SHA384, hashes.SHA512)
+_CURVE_ORDER_BY_COORD_BYTES = {
+    32: _P256_ORDER,
+    48: _P384_ORDER,
+}
 
 
 class NrasJwtAlgorithm(StrEnum):
@@ -108,11 +119,15 @@ class TdxTcbCollateral:
     tcb_status_rules: tuple[TdxTcbLevelRule, ...] = ()
     revoked_pck_serials: frozenset[int] = frozenset()
     crl_pems: tuple[bytes, ...] = ()
+    expires_at_unix: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tcb_status_rules", tuple(self.tcb_status_rules))
         object.__setattr__(self, "revoked_pck_serials", frozenset(self.revoked_pck_serials))
         object.__setattr__(self, "crl_pems", tuple(self.crl_pems))
+        if self.expires_at_unix is not None:
+            parsed = _coerce_finite_timestamp(self.expires_at_unix, error_code="near_attestation_collateral_invalid")
+            object.__setattr__(self, "expires_at_unix", parsed)
 
 
 @dataclass(frozen=True)
@@ -259,21 +274,28 @@ def _load_p256_public_key_raw(raw_xy: bytes) -> ec.EllipticCurvePublicKey:
 def _raw_sig_to_der(raw_sig: bytes, *, coord_bytes: int, error_code: str) -> bytes:
     if len(raw_sig) != coord_bytes * 2:
         raise NearAttestationDenied(error_code)
+    order = _CURVE_ORDER_BY_COORD_BYTES.get(coord_bytes)
+    if order is None:
+        raise NearAttestationDenied(error_code)
     r_int = int.from_bytes(raw_sig[:coord_bytes], "big")
     s_int = int.from_bytes(raw_sig[coord_bytes:], "big")
-    if r_int <= 0 or s_int <= 0:
+    if not (1 <= r_int < order and 1 <= s_int < order):
         raise NearAttestationDenied(error_code)
     return encode_dss_signature(r_int, s_int)
 
 
+def _is_allowed_x509_hash(sig_hash: hashes.HashAlgorithm | None) -> bool:
+    return isinstance(sig_hash, _ALLOWED_X509_HASH_TYPES)
+
+
 def _verify_cert_signature(cert: x509.Certificate, issuer_pub: object) -> None:
     sig_hash = cert.signature_hash_algorithm
+    if sig_hash is None or not _is_allowed_x509_hash(sig_hash):
+        raise NearAttestationDenied("near_attestation_pck_chain_invalid")
     if isinstance(issuer_pub, ec.EllipticCurvePublicKey):
-        if sig_hash is None:
-            raise NearAttestationDenied("near_attestation_pck_chain_invalid")
         issuer_pub.verify(cert.signature, cert.tbs_certificate_bytes, ec.ECDSA(sig_hash))
     elif isinstance(issuer_pub, rsa.RSAPublicKey):
-        if issuer_pub.key_size < MIN_RSA_KEY_BITS or sig_hash is None:
+        if issuer_pub.key_size < MIN_RSA_KEY_BITS:
             raise NearAttestationDenied("near_attestation_pck_chain_invalid")
         issuer_pub.verify(cert.signature, cert.tbs_certificate_bytes, PKCS1v15(), sig_hash)
     else:
@@ -282,11 +304,13 @@ def _verify_cert_signature(cert: x509.Certificate, issuer_pub: object) -> None:
 
 def _verify_crl_signature(crl: x509.CertificateRevocationList, issuer_pub: object) -> bool:
     sig_hash = crl.signature_hash_algorithm
+    if sig_hash is None or not _is_allowed_x509_hash(sig_hash):
+        return False
     try:
-        if isinstance(issuer_pub, ec.EllipticCurvePublicKey) and sig_hash is not None:
+        if isinstance(issuer_pub, ec.EllipticCurvePublicKey):
             issuer_pub.verify(crl.signature, crl.tbs_certlist_bytes, ec.ECDSA(sig_hash))
             return True
-        if isinstance(issuer_pub, rsa.RSAPublicKey) and issuer_pub.key_size >= MIN_RSA_KEY_BITS and sig_hash is not None:
+        if isinstance(issuer_pub, rsa.RSAPublicKey) and issuer_pub.key_size >= MIN_RSA_KEY_BITS:
             issuer_pub.verify(crl.signature, crl.tbs_certlist_bytes, PKCS1v15(), sig_hash)
             return True
     except InvalidSignature:
@@ -306,9 +330,38 @@ def _assert_ca_cert(cert: x509.Certificate, *, intermediates_below: int) -> None
     try:
         key_usage = cert.extensions.get_extension_for_oid(ExtensionOID.KEY_USAGE).value
     except x509.ExtensionNotFound:
-        return
-    if isinstance(key_usage, x509.KeyUsage) and key_usage.key_cert_sign is not True:
+        raise NearAttestationDenied("near_attestation_pck_chain_invalid") from None
+    if not isinstance(key_usage, x509.KeyUsage) or key_usage.key_cert_sign is not True:
         raise NearAttestationDenied("near_attestation_pck_chain_invalid")
+
+
+def _assert_leaf_cert(cert: x509.Certificate) -> None:
+    try:
+        basic = cert.extensions.get_extension_for_oid(ExtensionOID.BASIC_CONSTRAINTS).value
+    except x509.ExtensionNotFound:
+        basic = None
+    if isinstance(basic, x509.BasicConstraints) and basic.ca is True:
+        raise NearAttestationDenied("near_attestation_pck_chain_invalid")
+    try:
+        key_usage = cert.extensions.get_extension_for_oid(ExtensionOID.KEY_USAGE).value
+    except x509.ExtensionNotFound:
+        return
+    if isinstance(key_usage, x509.KeyUsage) and key_usage.digital_signature is not True:
+        raise NearAttestationDenied("near_attestation_pck_chain_invalid")
+
+
+def _assert_crl_issuer_cert(cert: x509.Certificate) -> bool:
+    try:
+        basic = cert.extensions.get_extension_for_oid(ExtensionOID.BASIC_CONSTRAINTS).value
+        key_usage = cert.extensions.get_extension_for_oid(ExtensionOID.KEY_USAGE).value
+    except x509.ExtensionNotFound:
+        return False
+    return (
+        isinstance(basic, x509.BasicConstraints)
+        and basic.ca is True
+        and isinstance(key_usage, x509.KeyUsage)
+        and key_usage.crl_sign is True
+    )
 
 
 def _assert_cert_valid_at(cert: x509.Certificate, now_dt: datetime) -> None:
@@ -453,6 +506,7 @@ def _verify_pck_chain(
 
     for cert in chain:
         _assert_cert_valid_at(cert, now_dt)
+    _assert_leaf_cert(chain[0])
 
     for idx in range(len(chain) - 1):
         child = chain[idx]
@@ -508,13 +562,15 @@ def _check_chain_revoked(
             return True
     if not collateral.crl_pems:
         return False
-    trusted_issuers = [*chain[1:], *trusted_roots]
+    trusted_issuers = [issuer for issuer in (*chain[1:], *trusted_roots) if _assert_crl_issuer_cert(issuer)]
     for crl_pem in collateral.crl_pems:
         try:
             crl = x509.load_pem_x509_crl(crl_pem)
         except ValueError:
             raise NearAttestationDenied("near_attestation_collateral_invalid") from None
-        if crl.next_update_utc is not None and now_dt > crl.next_update_utc:
+        if crl.next_update_utc is None or crl.last_update_utc is None:
+            raise NearAttestationDenied("near_attestation_collateral_invalid")
+        if now_dt < crl.last_update_utc or now_dt > crl.next_update_utc:
             raise NearAttestationDenied("near_attestation_collateral_expired")
         verified = any(
             crl.issuer == issuer.subject and _verify_crl_signature(crl, issuer.public_key())
@@ -522,10 +578,21 @@ def _check_chain_revoked(
         )
         if not verified:
             raise NearAttestationDenied("near_attestation_collateral_invalid")
+        # Match serial numbers strictly against the issuing CA's own CRL (never across CAs).
         for cert in chain[:-1]:
-            if crl.get_revoked_certificate_by_serial_number(cert.serial_number) is not None:
+            if cert.issuer == crl.issuer and crl.get_revoked_certificate_by_serial_number(cert.serial_number) is not None:
                 return True
     return False
+
+
+_TCB_RULE_PRIORITY: dict[TcbVerificationStatus, int] = {
+    TcbVerificationStatus.DEBUG_ENABLED: 5,
+    TcbVerificationStatus.REVOKED: 4,
+    TcbVerificationStatus.INVALID: 3,
+    TcbVerificationStatus.UNVERIFIED: 2,
+    TcbVerificationStatus.OUT_OF_DATE: 1,
+    TcbVerificationStatus.UP_TO_DATE: 0,
+}
 
 
 def _classify_tcb_status(
@@ -534,6 +601,7 @@ def _classify_tcb_status(
     debug_enabled: bool,
     revoked: bool,
     collateral: TdxTcbCollateral | None,
+    now_unix: float,
 ) -> TcbVerificationStatus:
     if debug_enabled:
         return TcbVerificationStatus.DEBUG_ENABLED
@@ -541,10 +609,23 @@ def _classify_tcb_status(
         return TcbVerificationStatus.REVOKED
     if collateral is None or not collateral.tcb_status_rules:
         return TcbVerificationStatus.UNVERIFIED
-    for rule in collateral.tcb_status_rules:
-        if all(actual >= required for actual, required in zip(tee_tcb_svn, rule.tee_tcb_svn, strict=True)):
-            return rule.status
-    return TcbVerificationStatus.UNVERIFIED
+    if collateral.expires_at_unix is not None and now_unix > collateral.expires_at_unix:
+        return TcbVerificationStatus.UNVERIFIED
+    matched = [
+        rule
+        for rule in collateral.tcb_status_rules
+        if all(actual >= required for actual, required in zip(tee_tcb_svn, rule.tee_tcb_svn, strict=True))
+    ]
+    if not matched:
+        return TcbVerificationStatus.UNVERIFIED
+    # Precedence-safe selection independent of rule ordering:
+    # severe statuses (DEBUG_ENABLED/REVOKED/INVALID/UNVERIFIED) always dominate;
+    # among non-severe tiers, pick the highest-SVN matching rule (ties prefer safer status).
+    severe = [rule for rule in matched if _TCB_RULE_PRIORITY.get(rule.status, 3) >= 2]
+    if severe:
+        return max(severe, key=lambda rule: _TCB_RULE_PRIORITY.get(rule.status, 3)).status
+    best = max(matched, key=lambda rule: (rule.tee_tcb_svn, _TCB_RULE_PRIORITY.get(rule.status, 3)))
+    return best.status
 
 
 def verify_tdx_v4_quote(
@@ -572,7 +653,10 @@ def verify_tdx_v4_quote(
 
     trusted_roots = _load_trusted_root_cas(trusted_root_ca_pems)
     parsed = parse_tdx_v4_quote(quote_bytes)
-    checked_unix = get_clock().time() if now_unix is None else float(now_unix)
+    checked_unix = _coerce_finite_timestamp(
+        get_clock().time() if now_unix is None else now_unix,
+        error_code="near_attestation_timestamp_invalid",
+    )
     now_dt = datetime.fromtimestamp(checked_unix, tz=timezone.utc)
 
     pck_leaf, verified_chain = _verify_pck_chain(
@@ -591,9 +675,11 @@ def verify_tdx_v4_quote(
     except InvalidSignature:
         raise NearAttestationDenied("near_attestation_qe_signature_invalid") from None
 
-    # Verify QE report binds SHA256(attestation_key || qe_auth_data).
+    # Verify QE report binds SHA256(attestation_key || qe_auth_data) and zero-pads bytes 32..64.
     expected_qe_hash = sha256(parsed.attestation_key + parsed.qe_auth_data).digest()
     if not compare_digest(parsed.qe_report_data[:32], expected_qe_hash):
+        raise NearAttestationDenied("near_attestation_qe_report_data_mismatch")
+    if not compare_digest(parsed.qe_report_data[32:], _ZERO_QE_PAD_BYTES):
         raise NearAttestationDenied("near_attestation_qe_report_data_mismatch")
 
     # Verify quote signature over header + body under the ECDSA-P256 attestation key.
@@ -639,6 +725,7 @@ def verify_tdx_v4_quote(
         debug_enabled=debug_enabled,
         revoked=revoked,
         collateral=collateral,
+        now_unix=checked_unix,
     )
     verified_quote = VerifiedTdxReport(
         report_data=parsed.report_data,
@@ -701,8 +788,12 @@ def parse_nras_jwks(jwks_input: NrasTrustedJwks | Mapping[str, object] | bytes) 
         pub_key: ec.EllipticCurvePublicKey | rsa.RSAPublicKey
         if kty == "EC":
             crv = entry.get("crv")
-            x_raw = _b64url_decode(str(entry.get("x", "")), error_code="attestation_trust_anchors_unconfigured")
-            y_raw = _b64url_decode(str(entry.get("y", "")), error_code="attestation_trust_anchors_unconfigured")
+            x_val = entry.get("x")
+            y_val = entry.get("y")
+            if not isinstance(x_val, str) or not isinstance(y_val, str):
+                raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+            x_raw = _b64url_decode(x_val, error_code="attestation_trust_anchors_unconfigured")
+            y_raw = _b64url_decode(y_val, error_code="attestation_trust_anchors_unconfigured")
             if alg is NrasJwtAlgorithm.ES256 and crv == "P-256" and len(x_raw) == 32 and len(y_raw) == 32:
                 curve: ec.EllipticCurve = ec.SECP256R1()
             elif alg is NrasJwtAlgorithm.ES384 and crv == "P-384" and len(x_raw) == 48 and len(y_raw) == 48:
@@ -718,11 +809,18 @@ def parse_nras_jwks(jwks_input: NrasTrustedJwks | Mapping[str, object] | bytes) 
             except ValueError:
                 raise NearAttestationDenied("attestation_trust_anchors_unconfigured") from None
         elif kty == "RSA" and alg is NrasJwtAlgorithm.RS256:
-            n_raw = _b64url_decode(str(entry.get("n", "")), error_code="attestation_trust_anchors_unconfigured")
-            e_raw = _b64url_decode(str(entry.get("e", "")), error_code="attestation_trust_anchors_unconfigured")
+            n_val = entry.get("n")
+            e_val = entry.get("e")
+            if not isinstance(n_val, str) or not isinstance(e_val, str):
+                raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+            n_raw = _b64url_decode(n_val, error_code="attestation_trust_anchors_unconfigured")
+            e_raw = _b64url_decode(e_val, error_code="attestation_trust_anchors_unconfigured")
+            exponent = int.from_bytes(e_raw, "big")
+            if exponent < _MIN_RSA_EXPONENT or exponent % 2 == 0:
+                raise NearAttestationDenied("near_attestation_gpu_key_mismatch")
             try:
                 rsa_pub = rsa.RSAPublicNumbers(
-                    int.from_bytes(e_raw, "big"),
+                    exponent,
                     int.from_bytes(n_raw, "big"),
                 ).public_key()
             except ValueError:
@@ -739,7 +837,24 @@ def parse_nras_jwks(jwks_input: NrasTrustedJwks | Mapping[str, object] | bytes) 
 
 
 def _is_numeric_timestamp(value: object) -> TypeGuard[int | float]:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _coerce_finite_timestamp(value: object, *, error_code: str) -> float:
+    if not _is_numeric_timestamp(value):
+        raise NearAttestationDenied(error_code)
+    try:
+        converted = float(value)
+    except OverflowError:
+        raise NearAttestationDenied(error_code) from None
+    if not math.isfinite(converted):
+        raise NearAttestationDenied(error_code)
+    return converted
 
 
 def verify_nras_verdict(
@@ -754,7 +869,8 @@ def verify_nras_verdict(
     """Verify a compact JWS/JWT NVIDIA NRAS verdict offline against pinned JWKS."""
     if not isinstance(expected_nonce, bytes) or len(expected_nonce) != _NONCE_BYTES:
         raise NearAttestationDenied("near_attestation_nonce_invalid")
-    if clock_skew_seconds < 0:
+    skew = _coerce_finite_timestamp(clock_skew_seconds, error_code="near_attestation_gpu_invalid")
+    if skew < 0:
         raise NearAttestationDenied("near_attestation_gpu_invalid")
     if not isinstance(jwt_token, str) or not 0 < len(jwt_token) <= MAX_NRAS_JWT_BYTES:
         raise NearAttestationDenied("near_attestation_gpu_invalid")
@@ -777,6 +893,9 @@ def verify_nras_verdict(
     if not isinstance(header, dict) or not isinstance(payload, dict):
         raise NearAttestationDenied("near_attestation_gpu_invalid")
 
+    if "crit" in header:
+        # RFC 7515 §4.1.11: reject any critical header extension we do not implement.
+        raise NearAttestationDenied("near_attestation_gpu_header_unsupported")
     raw_alg = header.get("alg")
     raw_kid = header.get("kid")
     if not isinstance(raw_alg, str) or raw_alg not in _ALLOWED_NRAS_ALGS:
@@ -813,21 +932,18 @@ def verify_nras_verdict(
     except InvalidSignature:
         raise NearAttestationDenied("near_attestation_gpu_signature_invalid") from None
 
-    checked_unix = get_clock().time() if now_unix is None else float(now_unix)
-    exp = payload.get("exp")
-    if not _is_numeric_timestamp(exp):
-        raise NearAttestationDenied("near_attestation_gpu_claims_invalid")
-    exp_float = float(exp)
-    if checked_unix >= exp_float + clock_skew_seconds:
+    checked_unix = _coerce_finite_timestamp(
+        get_clock().time() if now_unix is None else now_unix,
+        error_code="near_attestation_gpu_claims_invalid",
+    )
+    exp_float = _coerce_finite_timestamp(payload.get("exp"), error_code="near_attestation_gpu_claims_invalid")
+    if checked_unix >= exp_float + skew:
         raise NearAttestationDenied("near_attestation_gpu_verdict_expired")
 
     nbf_float: float | None = None
     if "nbf" in payload:
-        nbf = payload.get("nbf")
-        if not _is_numeric_timestamp(nbf):
-            raise NearAttestationDenied("near_attestation_gpu_claims_invalid")
-        nbf_float = float(nbf)
-        if checked_unix + clock_skew_seconds < nbf_float:
+        nbf_float = _coerce_finite_timestamp(payload.get("nbf"), error_code="near_attestation_gpu_claims_invalid")
+        if checked_unix + skew < nbf_float:
             raise NearAttestationDenied("near_attestation_gpu_verdict_not_yet_valid")
 
     raw_iss = payload.get("iss")
@@ -915,7 +1031,13 @@ def build_pinned_attestation_verifiers(
     clock_fn: Callable[[], float] | None = None,
 ) -> PinnedAttestationVerifiers:
     """Build pinned offline gateway/model verifier callbacks; fail closed when unconfigured."""
-    if not intel_root_ca_pems or tdx_collateral is None or nras_jwks is None:
+    if (
+        not intel_root_ca_pems
+        or tdx_collateral is None
+        or nras_jwks is None
+        or not isinstance(expected_nras_issuer, str)
+        or not expected_nras_issuer.strip()
+    ):
         raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
     pinned_roots = tuple(intel_root_ca_pems)
     _load_trusted_root_cas(pinned_roots)
@@ -923,8 +1045,9 @@ def build_pinned_attestation_verifiers(
     now_provider = (lambda: get_clock().time()) if clock_fn is None else clock_fn
 
     async def verify_gateway(raw: bytes, nonce: bytes, deadline_at: float) -> VerifiedGatewayReport:
-        now_unix = float(now_provider())
-        if deadline_at <= now_unix:
+        now_unix = _coerce_finite_timestamp(now_provider(), error_code="near_attestation_timestamp_invalid")
+        checked_deadline = _coerce_finite_timestamp(deadline_at, error_code="near_attestation_deadline_expired")
+        if checked_deadline <= now_unix:
             raise NearAttestationDenied("near_attestation_deadline_expired")
         try:
             decoded = strict_json_object(raw)
@@ -959,8 +1082,9 @@ def build_pinned_attestation_verifiers(
         )
 
     async def verify_model(raw: bytes, nonce: bytes, deadline_at: float) -> VerifiedModelReport:
-        now_unix = float(now_provider())
-        if deadline_at <= now_unix:
+        now_unix = _coerce_finite_timestamp(now_provider(), error_code="near_attestation_timestamp_invalid")
+        checked_deadline = _coerce_finite_timestamp(deadline_at, error_code="near_attestation_deadline_expired")
+        if checked_deadline <= now_unix:
             raise NearAttestationDenied("near_attestation_deadline_expired")
         try:
             decoded = strict_json_object(raw)

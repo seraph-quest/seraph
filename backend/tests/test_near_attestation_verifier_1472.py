@@ -17,6 +17,8 @@ import base64
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+import math
+import os
 from pathlib import Path
 import struct
 from types import SimpleNamespace
@@ -702,8 +704,16 @@ async def test_build_pinned_attestation_verifiers_fails_closed_and_binds_reports
         tdx_collateral=_default_collateral(),
         nras_jwks={"keys": [jwk]},
         expected_mr_td=FIXED_MR_TD,
+        expected_nras_issuer="https://nras.attestation.nvidia.com",
         clock_fn=lambda: FIXED_NOW_UNIX,
     )
+
+    with pytest.raises(NearAttestationDenied, match="attestation_trust_anchors_unconfigured"):
+        build_pinned_attestation_verifiers(
+            intel_root_ca_pems=(chain["root_pem"],),
+            tdx_collateral=_default_collateral(),
+            nras_jwks={"keys": [jwk]},
+        )
 
     gw_quote = _build_synthetic_tdx_v4_quote(
         chain,
@@ -737,6 +747,7 @@ async def test_build_pinned_attestation_verifiers_fails_closed_and_binds_reports
         alg="ES256",
         kid="nras-prod-1",
         payload={
+            "iss": "https://nras.attestation.nvidia.com",
             "exp": int(FIXED_NOW_UNIX) + 60,
             "eat_nonce": FIXED_NONCE.hex(),
             "x-nvidia-overall-att-result": True,
@@ -784,10 +795,21 @@ def test_httpcore_compatibility_range_and_structural_hook_check(monkeypatch):
     monkeypatch.setattr(near_attestation_transport, "version", lambda _name: "1.0.12")
     near_attestation_transport.require_attestation_transport_version()
 
-    for bad_ver in ("1.0.8", "1.1.0", "2.0.0", "not-a-version"):
+    for bad_ver in ("1.0.8", "1.0.9rc1", "1.0.9.dev1", "1.1.0", "2.0.0", "not-a-version"):
         monkeypatch.setattr(near_attestation_transport, "version", lambda _name, v=bad_ver: v)
         with pytest.raises(NearAttestationDenied, match="near_attestation_transport_incompatible"):
             near_attestation_transport.require_attestation_transport_version()
+
+    # Unreadable source fails closed.
+    monkeypatch.setattr(near_attestation_transport, "version", lambda _name: "1.0.9")
+
+    def _raise_oserror(_obj):
+        raise OSError("source stripped")
+
+    monkeypatch.setattr(near_attestation_transport.inspect, "getsource", _raise_oserror)
+    with pytest.raises(NearAttestationDenied, match="near_attestation_transport_incompatible"):
+        near_attestation_transport.require_attestation_transport_version()
+    monkeypatch.undo()
 
     # Missing structural hook fails closed even inside allowed version range.
     monkeypatch.setattr(near_attestation_transport, "version", lambda _name: "1.0.9")
@@ -872,7 +894,9 @@ def test_attested_stream_event_wire_projection_and_callback_seam():
 # ── 6. Per-platform platform_binaries & offline compute_and_verify_pin_entry ──
 
 
-def test_default_llama_pack_has_unpinned_platform_binaries_and_offline_pin_helper(tmp_path: Path):
+def test_default_llama_pack_has_unpinned_platform_binaries_and_offline_pin_helper(
+    tmp_path: Path, monkeypatch
+):
     spec = LOCAL_MODEL_PACK_MANIFESTS["llama-qwen2.5-3b-q4"]
     assert spec.pin_status is ManifestPinStatus.PENDING_REVIEW
     assert spec.binary_sha256 is None
@@ -889,10 +913,11 @@ def test_default_llama_pack_has_unpinned_platform_binaries_and_offline_pin_helpe
         assert artifact.sha256 is None, f"Unpinned platform {plat.value} must never carry a fake digest"
         assert artifact.max_bytes > 0
 
+    monkeypatch.chdir(tmp_path)
     bin_bytes = b"#!/bin/sh\necho synthetic-llama-server\n"
     model_bytes = b"GGUF\x03\x00\x00\x00synthetic-weights"
-    bin_file = tmp_path / "llama-server"
-    model_file = tmp_path / "model.gguf"
+    bin_file = Path("llama-server")
+    model_file = Path("model.gguf")
     bin_file.write_bytes(bin_bytes)
     model_file.write_bytes(model_bytes)
     expected_bin = sha256(bin_bytes).hexdigest()
@@ -928,17 +953,465 @@ def test_default_llama_pack_has_unpinned_platform_binaries_and_offline_pin_helpe
     assert bad_model.value.code is LocalModelPackErrorCode.SHA256_MISMATCH
 
     # Symlink artifact & symlink parent dir fail closed with SYMLINK_REJECTED.
-    symlink_bin = tmp_path / "llama-link"
+    symlink_bin = Path("llama-link")
     symlink_bin.symlink_to(bin_file)
     with pytest.raises(LocalModelPackError) as sym_exc:
         compute_and_verify_pin_entry(symlink_bin, model_file)
     assert sym_exc.value.code is LocalModelPackErrorCode.SYMLINK_REJECTED
 
-    symlink_dir = tmp_path / "dir-link"
-    real_dir = tmp_path / "real-dir"
+    symlink_dir = Path("dir-link")
+    real_dir = Path("real-dir")
     real_dir.mkdir()
     (real_dir / "llama-server").write_bytes(bin_bytes)
     symlink_dir.symlink_to(real_dir)
     with pytest.raises(LocalModelPackError) as sym_dir_exc:
         compute_and_verify_pin_entry(symlink_dir / "llama-server", model_file)
     assert sym_dir_exc.value.code is LocalModelPackErrorCode.SYMLINK_REJECTED
+
+    # Ancestor symlink (grandparent) also fails closed via dir_fd walk.
+    nested_real = real_dir / "nested"
+    nested_real.mkdir()
+    (nested_real / "llama-server").write_bytes(bin_bytes)
+    with pytest.raises(LocalModelPackError) as anc_exc:
+        compute_and_verify_pin_entry(symlink_dir / "nested" / "llama-server", model_file)
+    assert anc_exc.value.code is LocalModelPackErrorCode.SYMLINK_REJECTED
+
+    # Non-regular file (FIFO) fails closed without blocking thanks to O_NONBLOCK.
+    fifo_path = Path("named-pipe")
+    os.mkfifo(fifo_path)
+    with pytest.raises(LocalModelPackError) as fifo_exc:
+        compute_and_verify_pin_entry(fifo_path, model_file)
+    assert fifo_exc.value.code is LocalModelPackErrorCode.NOT_REGULAR_FILE
+
+
+# ── 7. Security-review regression tests (#1472) ───────────────────────────────
+
+
+def test_review_regressions_x509_crl_collateral_and_qe_padding():
+    chain = _build_synthetic_pck_chain()
+    valid_quote = _build_synthetic_tdx_v4_quote(chain, signing_key_binding=FIXED_SIGNER)
+
+    # 1. CRL issuer mismatch: root CRL listing PCK leaf serial MUST NOT match cert issued by intermediate.
+    root_crl_with_leaf_serial = _build_synthetic_crl(
+        chain["root_key"], chain["root_cert"], revoked_serials=(chain["pck_cert"].serial_number,)
+    )
+    res_mismatch = verify_tdx_v4_quote(
+        valid_quote,
+        trusted_root_ca_pems=(chain["root_pem"],),
+        expected_nonce=FIXED_NONCE,
+        expected_signing_key=FIXED_SIGNER,
+        collateral=TdxTcbCollateral(
+            tcb_status_rules=_default_collateral().tcb_status_rules,
+            crl_pems=(root_crl_with_leaf_serial,),
+        ),
+        now_unix=FIXED_NOW_UNIX,
+    )
+    assert res_mismatch.tcb_status is TcbVerificationStatus.UP_TO_DATE
+
+    # 2. Missing CRL next_update fails closed.
+    from src.model_fabric import near_attestation_verifier as verifier_mod
+
+    class _NoNextUpdateCrl:
+        next_update_utc = None
+        last_update_utc = FIXED_NOW_DT - timedelta(days=1)
+
+    real_load_crl = verifier_mod.x509.load_pem_x509_crl
+    signed_crl = _build_synthetic_crl(chain["inter_key"], chain["inter_cert"])
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(verifier_mod.x509, "load_pem_x509_crl", lambda _pem: _NoNextUpdateCrl())
+        with pytest.raises(NearAttestationDenied, match="near_attestation_collateral_invalid"):
+            verify_tdx_v4_quote(
+                valid_quote,
+                trusted_root_ca_pems=(chain["root_pem"],),
+                expected_nonce=FIXED_NONCE,
+                expected_signing_key=FIXED_SIGNER,
+                collateral=TdxTcbCollateral(
+                    tcb_status_rules=_default_collateral().tcb_status_rules,
+                    crl_pems=(signed_crl,),
+                ),
+                now_unix=FIXED_NOW_UNIX,
+            )
+    assert real_load_crl is verifier_mod.x509.load_pem_x509_crl
+
+    # 3. CA missing crl_sign rejected as CRL issuer.
+    no_crl_key = ec.generate_private_key(ec.SECP256R1())
+    no_crl_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "No CRL Sign CA")])
+    no_crl_ca = (
+        x509.CertificateBuilder()
+        .subject_name(no_crl_name)
+        .issuer_name(chain["root_cert"].subject)
+        .public_key(no_crl_key.public_key())
+        .serial_number(2002)
+        .not_valid_before(FIXED_NOW_DT - timedelta(days=10))
+        .not_valid_after(FIXED_NOW_DT + timedelta(days=10))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                key_encipherment=False,
+                content_commitment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .sign(chain["root_key"], hashes.SHA256())
+    )
+    leaf_under_no_crl_key = ec.generate_private_key(ec.SECP256R1())
+    leaf_under_no_crl = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Leaf")]))
+        .issuer_name(no_crl_name)
+        .public_key(leaf_under_no_crl_key.public_key())
+        .serial_number(2003)
+        .not_valid_before(FIXED_NOW_DT - timedelta(days=10))
+        .not_valid_after(FIXED_NOW_DT + timedelta(days=10))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .sign(no_crl_key, hashes.SHA256())
+    )
+    no_crl_chain = {
+        **chain,
+        "inter_key": no_crl_key,
+        "inter_cert": no_crl_ca,
+        "inter_pem": no_crl_ca.public_bytes(serialization.Encoding.PEM),
+        "pck_key": leaf_under_no_crl_key,
+        "pck_cert": leaf_under_no_crl,
+        "pck_pem": leaf_under_no_crl.public_bytes(serialization.Encoding.PEM),
+        "chain_pem": (
+            leaf_under_no_crl.public_bytes(serialization.Encoding.PEM)
+            + no_crl_ca.public_bytes(serialization.Encoding.PEM)
+            + chain["root_pem"]
+        ),
+    }
+    bad_crl = _build_synthetic_crl(no_crl_key, no_crl_ca)
+    q_no_crl = _build_synthetic_tdx_v4_quote(no_crl_chain, signing_key_binding=FIXED_SIGNER)
+    with pytest.raises(NearAttestationDenied, match="near_attestation_collateral_invalid"):
+        verify_tdx_v4_quote(
+            q_no_crl,
+            trusted_root_ca_pems=(chain["root_pem"],),
+            expected_nonce=FIXED_NONCE,
+            expected_signing_key=FIXED_SIGNER,
+            collateral=TdxTcbCollateral(
+                tcb_status_rules=_default_collateral().tcb_status_rules,
+                crl_pems=(bad_crl,),
+            ),
+            now_unix=FIXED_NOW_UNIX,
+        )
+
+    # 4. SHA-1 cert & SHA-1 CRL signature hash algorithms rejected directly by allowlist
+    # (cryptography 50 refuses to sign new SHA-1 certs/CRLs in builders).
+    fake_sha1_cert = SimpleNamespace(
+        signature_hash_algorithm=hashes.SHA1(),  # noqa: S303
+        signature=b"",
+        tbs_certificate_bytes=b"",
+    )
+    with pytest.raises(NearAttestationDenied, match="near_attestation_pck_chain_invalid"):
+        verifier_mod._verify_cert_signature(fake_sha1_cert, chain["inter_key"].public_key())  # type: ignore[arg-type]
+
+    fake_sha1_crl = SimpleNamespace(
+        signature_hash_algorithm=hashes.SHA1(),  # noqa: S303
+        signature=b"",
+        tbs_certlist_bytes=b"",
+    )
+    assert verifier_mod._verify_crl_signature(fake_sha1_crl, chain["inter_key"].public_key()) is False  # type: ignore[arg-type]
+
+    # 5. CA cert placed at leaf chain[0] rejected.
+    ca_as_leaf_chain = {
+        **chain,
+        "chain_pem": chain["inter_pem"] + chain["root_pem"],
+        "pck_key": chain["inter_key"],
+    }
+    ca_leaf_quote = _build_synthetic_tdx_v4_quote(ca_as_leaf_chain, signing_key_binding=FIXED_SIGNER)
+    with pytest.raises(NearAttestationDenied, match="near_attestation_pck_chain_invalid"):
+        verify_tdx_v4_quote(
+            ca_leaf_quote,
+            trusted_root_ca_pems=(chain["root_pem"],),
+            expected_nonce=FIXED_NONCE,
+            expected_signing_key=FIXED_SIGNER,
+            collateral=_default_collateral(),
+            now_unix=FIXED_NOW_UNIX,
+        )
+
+    # 6. CA missing KeyUsage extension rejected.
+    no_ku_key = ec.generate_private_key(ec.SECP256R1())
+    no_ku_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "No KU Root")])
+    no_ku_root = (
+        x509.CertificateBuilder()
+        .subject_name(no_ku_name)
+        .issuer_name(no_ku_name)
+        .public_key(no_ku_key.public_key())
+        .serial_number(4001)
+        .not_valid_before(FIXED_NOW_DT - timedelta(days=10))
+        .not_valid_after(FIXED_NOW_DT + timedelta(days=10))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=1), critical=True)
+        .sign(no_ku_key, hashes.SHA256())
+    )
+    with pytest.raises(NearAttestationDenied, match="attestation_trust_anchors_unconfigured|near_attestation_pck_chain_invalid"):
+        verify_tdx_v4_quote(
+            valid_quote,
+            trusted_root_ca_pems=(no_ku_root.public_bytes(serialization.Encoding.PEM),),
+            expected_nonce=FIXED_NONCE,
+            expected_signing_key=FIXED_SIGNER,
+            now_unix=FIXED_NOW_UNIX,
+        )
+
+    # 7. TdxTcbLevelRule precedence: REVOKED rule MUST dominate earlier UP_TO_DATE rule.
+    shadowed_col = TdxTcbCollateral(
+        tcb_status_rules=(
+            TdxTcbLevelRule(tee_tcb_svn=FIXED_SVN_OUT_OF_DATE, status=TcbVerificationStatus.UP_TO_DATE),
+            TdxTcbLevelRule(tee_tcb_svn=FIXED_SVN_UP_TO_DATE, status=TcbVerificationStatus.REVOKED),
+        )
+    )
+    shadow_res = verify_tdx_v4_quote(
+        valid_quote,
+        trusted_root_ca_pems=(chain["root_pem"],),
+        expected_nonce=FIXED_NONCE,
+        expected_signing_key=FIXED_SIGNER,
+        collateral=shadowed_col,
+        now_unix=FIXED_NOW_UNIX,
+    )
+    assert shadow_res.tcb_status is TcbVerificationStatus.REVOKED
+
+    # 8. Expired collateral fails closed to UNVERIFIED.
+    expired_col = TdxTcbCollateral(
+        tcb_status_rules=_default_collateral().tcb_status_rules,
+        expires_at_unix=FIXED_NOW_UNIX - 1.0,
+    )
+    exp_col_res = verify_tdx_v4_quote(
+        valid_quote,
+        trusted_root_ca_pems=(chain["root_pem"],),
+        expected_nonce=FIXED_NONCE,
+        expected_signing_key=FIXED_SIGNER,
+        collateral=expired_col,
+        now_unix=FIXED_NOW_UNIX,
+    )
+    assert exp_col_res.tcb_status is TcbVerificationStatus.UNVERIFIED
+
+    # 9. Non-zero qe_report_data[32:64] fails closed.
+    bad_pad_quote = bytearray(valid_quote)
+    # Locate QE report_data[32:64] at offset: 632 + 4 + 64 + 64 + 6 + 320 + 32 = 1122
+    qe_pad_offset = 632 + 4 + 64 + 64 + 6 + 320 + 32
+    # Rebuild properly signed with non-zero trailing pad bytes.
+    hdr = struct.pack(
+        "<HHIHH16s20s",
+        TDX_QUOTE_VERSION,
+        TDX_ATT_KEY_TYPE_ECDSA_P256,
+        TDX_TEE_TYPE,
+        0,
+        0,
+        b"\xaa" * 16,
+        b"\xbb" * 20,
+    )
+    body = (
+        FIXED_SVN_UP_TO_DATE
+        + (b"\x10" * 48)
+        + (b"\x11" * 48)
+        + (b"\x00" * 8)
+        + struct.pack("<Q", 0)
+        + (b"\x00" * 8)
+        + FIXED_MR_TD
+        + FIXED_MR_CONFIG_ID
+        + (b"\x12" * 48)
+        + (b"\x13" * 48)
+        + b"".join(FIXED_RTMRS)
+        + FIXED_SIGNER
+        + FIXED_NONCE
+    )
+    ak = ec.generate_private_key(ec.SECP256R1())
+    ak_raw = _pubkey_raw_xy(ak.public_key())
+    q_sig = _der_sig_to_raw(ak.sign(hdr + body, ec.ECDSA(hashes.SHA256())), 32)
+    qe_auth = b"auth"
+    qe_rd = sha256(ak_raw + qe_auth).digest() + (b"\x01" + b"\x00" * 31)
+    qe_rep = (b"\x00" * 48) + struct.pack("<QQ", 0, 0) + (b"\x00" * 256) + qe_rd
+    qe_sig = _der_sig_to_raw(chain["pck_key"].sign(qe_rep, ec.ECDSA(hashes.SHA256())), 32)
+    pck_sec = struct.pack("<HI", TDX_CERT_DATA_TYPE_PEM_CHAIN, len(chain["chain_pem"])) + chain["chain_pem"]
+    qe_pay = qe_rep + qe_sig + struct.pack("<H", len(qe_auth)) + qe_auth + pck_sec
+    qe_sec = struct.pack("<HI", TDX_QE_CERT_DATA_TYPE_QE_REPORT, len(qe_pay)) + qe_pay
+    sig_data = q_sig + ak_raw + qe_sec
+    nonzero_pad_quote = hdr + body + struct.pack("<I", len(sig_data)) + sig_data
+    assert qe_pad_offset > 0 and bad_pad_quote
+    with pytest.raises(NearAttestationDenied, match="near_attestation_qe_report_data_mismatch"):
+        verify_tdx_v4_quote(
+            nonzero_pad_quote,
+            trusted_root_ca_pems=(chain["root_pem"],),
+            expected_nonce=FIXED_NONCE,
+            expected_signing_key=FIXED_SIGNER,
+            collateral=_default_collateral(),
+            now_unix=FIXED_NOW_UNIX,
+        )
+
+
+def test_review_regressions_nras_crit_dup_keys_weak_rsa_and_nonfinite_timestamps():
+    priv, jwk = _make_nras_key_and_jwk(NrasJwtAlgorithm.ES256, "k1")
+    jwks = parse_nras_jwks({"keys": [jwk]})
+    base_payload: dict[str, object] = {
+        "iss": "https://nras.attestation.nvidia.com",
+        "exp": int(FIXED_NOW_UNIX) + 120,
+        "eat_nonce": FIXED_NONCE.hex(),
+        "x-nvidia-overall-att-result": True,
+    }
+
+    # 1. NaN / Inf / bool / huge-int timestamps and skews fail closed.
+    for bad_num in (math.nan, math.inf, -math.inf, True):
+        tok = _sign_nras_jwt(priv, alg="ES256", kid="k1", payload=base_payload)
+        with pytest.raises(NearAttestationDenied, match="near_attestation_gpu_invalid"):
+            verify_nras_verdict(
+                tok, trusted_jwks=jwks, expected_nonce=FIXED_NONCE, now_unix=FIXED_NOW_UNIX, clock_skew_seconds=bad_num  # type: ignore[arg-type]
+            )
+        with pytest.raises(NearAttestationDenied, match="near_attestation_gpu_claims_invalid"):
+            verify_nras_verdict(tok, trusted_jwks=jwks, expected_nonce=FIXED_NONCE, now_unix=bad_num)  # type: ignore[arg-type]
+
+    huge_exp_tok = _sign_nras_jwt(priv, alg="ES256", kid="k1", payload={**base_payload, "exp": 10**400})
+    with pytest.raises(NearAttestationDenied, match="near_attestation_gpu_claims_invalid"):
+        verify_nras_verdict(huge_exp_tok, trusted_jwks=jwks, expected_nonce=FIXED_NONCE, now_unix=FIXED_NOW_UNIX)
+
+    # 2. JWS crit header rejected.
+    crit_hdr = _b64url(json.dumps({"typ": "JWT", "alg": "ES256", "kid": "k1", "crit": ["exp"]}).encode("utf-8"))
+    crit_body = _b64url(json.dumps(base_payload).encode("utf-8"))
+    crit_sig = _b64url(
+        _der_sig_to_raw(priv.sign(f"{crit_hdr}.{crit_body}".encode("ascii"), ec.ECDSA(hashes.SHA256())), 32)
+    )
+    with pytest.raises(NearAttestationDenied, match="near_attestation_gpu_header_unsupported"):
+        verify_nras_verdict(
+            f"{crit_hdr}.{crit_body}.{crit_sig}",
+            trusted_jwks=jwks,
+            expected_nonce=FIXED_NONCE,
+            now_unix=FIXED_NOW_UNIX,
+        )
+
+    # 3. Duplicate JSON keys in JWS header or payload rejected.
+    dup_hdr = _b64url(b'{"alg":"ES256","alg":"ES256","kid":"k1"}')
+    dup_body = _b64url(json.dumps(base_payload).encode("utf-8"))
+    dup_sig = _b64url(
+        _der_sig_to_raw(priv.sign(f"{dup_hdr}.{dup_body}".encode("ascii"), ec.ECDSA(hashes.SHA256())), 32)
+    )
+    with pytest.raises(NearAttestationDenied, match="near_attestation_gpu_invalid"):
+        verify_nras_verdict(
+            f"{dup_hdr}.{dup_body}.{dup_sig}",
+            trusted_jwks=jwks,
+            expected_nonce=FIXED_NONCE,
+            now_unix=FIXED_NOW_UNIX,
+        )
+
+    valid_hdr = _b64url(b'{"alg":"ES256","kid":"k1"}')
+    dup_pay = _b64url(
+        f'{{"exp":{int(FIXED_NOW_UNIX) + 120},"eat_nonce":"{FIXED_NONCE.hex()}","x-nvidia-overall-att-result":false,"x-nvidia-overall-att-result":true}}'.encode(
+            "utf-8"
+        )
+    )
+    dup_pay_sig = _b64url(
+        _der_sig_to_raw(priv.sign(f"{valid_hdr}.{dup_pay}".encode("ascii"), ec.ECDSA(hashes.SHA256())), 32)
+    )
+    with pytest.raises(NearAttestationDenied, match="near_attestation_gpu_invalid"):
+        verify_nras_verdict(
+            f"{valid_hdr}.{dup_pay}.{dup_pay_sig}",
+            trusted_jwks=jwks,
+            expected_nonce=FIXED_NONCE,
+            now_unix=FIXED_NOW_UNIX,
+        )
+
+    # 4. Weak RSA exponent e=3 and non-string JWK coordinates rejected.
+    rsa_priv, rsa_jwk = _make_nras_key_and_jwk(NrasJwtAlgorithm.RS256, "r1")
+    assert rsa_priv is not None
+    with pytest.raises(NearAttestationDenied, match="near_attestation_gpu_key_mismatch"):
+        parse_nras_jwks({"keys": [{**rsa_jwk, "e": _b64url(b"\x03")}]})
+    with pytest.raises(NearAttestationDenied, match="attestation_trust_anchors_unconfigured"):
+        parse_nras_jwks({"keys": [{**jwk, "x": 12345}]})
+
+
+@pytest.mark.asyncio
+async def test_review_regressions_chat_api_sticky_failure_and_verified_persistence(client, monkeypatch):
+    from src.agent.session import session_manager
+    from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
+
+    monkeypatch.setattr(
+        "src.api.chat.get_current_trust_principal",
+        lambda: TrustPrincipal(
+            principal_id="operator:test",
+            principal_type=PrincipalType.OPERATOR,
+            grants=(AuthorityGrant.MODEL_INFERENCE,),
+        ),
+    )
+    monkeypatch.setattr("src.api.chat.should_use_direct_local_chat", lambda *args, **kwargs: True)
+
+    async def _run_spoofed_fail(*_args, **_kwargs):
+        emit_attested_stream_event(
+            AttestedStreamEvent(
+                verification_state=StreamVerificationState.UNVERIFIED_STREAM,
+                delta="unverified",
+            )
+        )
+        emit_attested_stream_event(
+            AttestedStreamEvent(
+                verification_state=StreamVerificationState.RECEIPT_FAILED,
+                is_terminal=True,
+                retract_stream=True,
+                reason_code="near_attestation_signature_invalid",
+            )
+        )
+        # Attempt to overwrite failure with a later RECEIPT_VERIFIED event.
+        emit_attested_stream_event(
+            AttestedStreamEvent(
+                verification_state=StreamVerificationState.RECEIPT_VERIFIED,
+                is_terminal=True,
+                durable_output_adopted=True,
+                tcb_status=TcbVerificationStatus.UP_TO_DATE,
+                tee_verified=True,
+                verified_text="unverified",
+                completion_id="chatcmpl-spoof",
+            )
+        )
+        return "unverified"
+
+    monkeypatch.setattr("src.api.chat.run_direct_local_chat", _run_spoofed_fail)
+    fail_resp = await client.post("/api/chat", json={"message": "Check sticky fail"})
+    assert fail_resp.status_code == 502, fail_resp.text
+    detail = fail_resp.json()["detail"]
+    assert detail["verification_state"] == "receipt_failed"
+    assert detail["retract_stream"] is True
+    assert detail["code"] == "near_attestation_signature_invalid"
+
+    # Zero assistant messages persisted on failed receipt.
+    sessions = await session_manager.list_sessions()
+    assert sessions
+    messages_after_fail = await session_manager.get_messages(sessions[0]["id"])
+    assert not any(m["role"] == "assistant" for m in messages_after_fail)
+
+    async def _run_verified(*_args, **_kwargs):
+        emit_attested_stream_event(
+            AttestedStreamEvent(
+                verification_state=StreamVerificationState.UNVERIFIED_STREAM,
+                delta="verified reply",
+            )
+        )
+        emit_attested_stream_event(
+            AttestedStreamEvent(
+                verification_state=StreamVerificationState.RECEIPT_VERIFIED,
+                is_terminal=True,
+                durable_output_adopted=True,
+                tcb_status=TcbVerificationStatus.UP_TO_DATE,
+                tee_verified=True,
+                verified_text="verified reply",
+                completion_id="chatcmpl-ok",
+            )
+        )
+        return "verified reply"
+
+    monkeypatch.setattr("src.api.chat.run_direct_local_chat", _run_verified)
+    ok_resp = await client.post("/api/chat", json={"message": "Check verified"})
+    assert ok_resp.status_code == 200, ok_resp.text
+    ok_body = ok_resp.json()
+    assert ok_body["response"] == "verified reply"
+    assert ok_body["verification_state"] == "receipt_verified"
+    assert ok_body["tee_verified"] is True
+    assert ok_body["retract_stream"] is False
+    ok_messages = await session_manager.get_messages(ok_body["session_id"])
+    assistant_msgs = [m for m in ok_messages if m["role"] == "assistant"]
+    assert len(assistant_msgs) == 1
+    meta = assistant_msgs[0]["metadata"]
+    assert meta["verification_state"] == "receipt_verified"
+    assert meta["tee_verified"] is True

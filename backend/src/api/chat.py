@@ -6,7 +6,7 @@ import logging
 from contextlib import suppress
 from datetime import datetime, timezone
 from dataclasses import replace
-from threading import Event
+from threading import Event, Lock
 from time import perf_counter
 from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -867,14 +867,32 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                 trust_principal=chat_principal,
             )
             revocation_scope = _begin_rest_revocation_watch(http_request)
+            attested_lock = Lock()
             attested_events: list[AttestedStreamEvent] = []
             attested_terminal: AttestedStreamEvent | None = None
 
             def _on_attested_event(event: AttestedStreamEvent) -> None:
                 nonlocal attested_terminal
-                attested_events.append(event)
-                if event.is_terminal:
-                    attested_terminal = event
+                with attested_lock:
+                    attested_events.append(event)
+                    if (
+                        attested_terminal is not None
+                        and attested_terminal.verification_state is StreamVerificationState.RECEIPT_FAILED
+                    ):
+                        return
+                    if event.is_terminal:
+                        if attested_terminal is not None:
+                            attested_terminal = AttestedStreamEvent(
+                                verification_state=StreamVerificationState.RECEIPT_FAILED,
+                                is_terminal=True,
+                                retract_stream=True,
+                                reason_code="near_attestation_stream_duplicate_terminal",
+                                tcb_status=event.tcb_status,
+                                amber_disclosure=event.amber_disclosure,
+                                completion_id=event.completion_id,
+                            )
+                        else:
+                            attested_terminal = event
 
             attested_token = set_attested_stream_event_callback(_on_attested_event)
             try:
@@ -889,13 +907,16 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                     ),
                     timeout=direct_chat_turn_timeout(),
                 )
-                if attested_events and (
-                    attested_terminal is None
-                    or attested_terminal.verification_state is not StreamVerificationState.RECEIPT_VERIFIED
+                with attested_lock:
+                    had_attested_events = bool(attested_events)
+                    terminal_snapshot = attested_terminal
+                if had_attested_events and (
+                    terminal_snapshot is None
+                    or terminal_snapshot.verification_state is not StreamVerificationState.RECEIPT_VERIFIED
                 ):
                     reason_code = (
-                        attested_terminal.reason_code
-                        if attested_terminal is not None and attested_terminal.reason_code
+                        terminal_snapshot.reason_code
+                        if terminal_snapshot is not None and terminal_snapshot.reason_code
                         else "near_tee_receipt_verification_failed"
                     )
                     raise HTTPException(
@@ -1001,9 +1022,11 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
 
             await ensure_authorized(revocation_scope)
             assistant_message_id = assistant_message_id_for_ingress(ingress)
+            with attested_lock:
+                terminal_snapshot = attested_terminal
             direct_attestation_extra = (
-                attested_terminal.to_wire_fields()
-                if attested_terminal is not None
+                terminal_snapshot.to_wire_fields()
+                if terminal_snapshot is not None
                 else None
             )
             direct_metadata = chat_assistant_metadata(
@@ -1050,11 +1073,11 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                 causation_id=ingress.message_id,
                 attachment_refs=ingress.attachment_refs,
             )
-            if attested_terminal is not None:
+            if terminal_snapshot is not None:
                 return JSONResponse(
                     content={
                         **direct_chat_response.model_dump(),
-                        **attested_terminal.to_wire_fields(),
+                        **terminal_snapshot.to_wire_fields(),
                     }
                 )
             return direct_chat_response

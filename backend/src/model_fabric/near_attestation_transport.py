@@ -68,13 +68,15 @@ def _verify_httpcore_hooks() -> None:
     ):
         raise NearAttestationDenied("near_attestation_transport_incompatible")
 
-    # Best-effort source verification when source is bundled; catches renamed trace events.
+    # Fail closed if source cannot be inspected or required trace event names drifted.
     try:
         connect_src = inspect.getsource(connect_fn)
         send_headers_src = inspect.getsource(send_headers_fn)
     except (OSError, TypeError):
-        return
-    if "start_tls" not in connect_src or "send_request_headers" not in send_headers_src:
+        raise NearAttestationDenied("near_attestation_transport_incompatible") from None
+    if 'Trace("start_tls"' not in connect_src and "start_tls" not in connect_src:
+        raise NearAttestationDenied("near_attestation_transport_incompatible")
+    if 'Trace("send_request_headers"' not in send_headers_src and "send_request_headers" not in send_headers_src:
         raise NearAttestationDenied("near_attestation_transport_incompatible")
 
 
@@ -85,7 +87,11 @@ def require_attestation_transport_version() -> None:
         installed = Version(version("httpcore"))
     except (PackageNotFoundError, InvalidVersion):
         raise NearAttestationDenied("near_attestation_transport_incompatible") from None
-    if not (_MIN_HTTPCORE_VERSION <= installed < _MAX_HTTPCORE_VERSION_EXCLUSIVE):
+    if (
+        installed.is_prerelease
+        or installed.is_devrelease
+        or not (_MIN_HTTPCORE_VERSION <= installed < _MAX_HTTPCORE_VERSION_EXCLUSIVE)
+    ):
         raise NearAttestationDenied("near_attestation_transport_incompatible")
     _verify_httpcore_hooks()
 

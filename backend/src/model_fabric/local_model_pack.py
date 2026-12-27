@@ -643,25 +643,26 @@ def _build_local_model_pack_manifests() -> Mapping[str, LocalModelPackSpec]:
                     url="https://github.com/ggml-org/llama.cpp/releases/download/b4560/llama-b4560-bin-macos-arm64.zip",
                     sha256=None,
                     max_bytes=128 * 1024 * 1024,
-                    filename="llama-server",
+                    filename="llama-b4560-bin-macos-arm64.zip",
                 ),
                 LocalPackPlatform.LINUX_X86_64: LocalPackBinaryArtifact(
                     url="https://github.com/ggml-org/llama.cpp/releases/download/b4560/llama-b4560-bin-ubuntu-x64.zip",
                     sha256=None,
                     max_bytes=128 * 1024 * 1024,
-                    filename="llama-server",
+                    filename="llama-b4560-bin-ubuntu-x64.zip",
                 ),
                 LocalPackPlatform.LINUX_ARM64: LocalPackBinaryArtifact(
                     url="https://github.com/ggml-org/llama.cpp/releases/download/b4560/llama-b4560-bin-ubuntu-arm64.zip",
                     sha256=None,
                     max_bytes=128 * 1024 * 1024,
-                    filename="llama-server",
+                    filename="llama-b4560-bin-ubuntu-arm64.zip",
                 ),
             },
             notes=(
                 "Standard upstream llama-server binary only (zero custom kernels). "
-                "Per-platform entries remain PENDING_REVIEW awaiting operator/release-supplied SHA-256 digest pins "
-                "before download is enabled. Binds 127.0.0.1 only; zero silent fallback to NEAR AI."
+                "Per-platform entries point to upstream release .zip archives and remain PENDING_REVIEW "
+                "awaiting operator/release-supplied SHA-256 digest pins and archive extraction before "
+                "download/launch is enabled. Binds 127.0.0.1 only; zero silent fallback to NEAR AI."
             ),
         ),
     )
@@ -2339,7 +2340,7 @@ def _hash_artifact_path_nofollow(
     max_bytes: int,
     label: str,
 ) -> tuple[str, int]:
-    """Open ``artifact_path`` via ``dir_fd`` + ``O_NOFOLLOW``, verify regular file, and stream SHA-256."""
+    """Walk every ancestor via ``dir_fd`` + ``O_NOFOLLOW``, open leaf with ``O_NONBLOCK``, and stream SHA-256."""
     raw = Path(artifact_path)
     if not raw.name or raw.name in {".", ".."}:
         raise LocalModelPackError(
@@ -2347,10 +2348,17 @@ def _hash_artifact_path_nofollow(
             f"Invalid {label} path",
             status_code=400,
         )
-    parent = raw.parent
+    parts = raw.parent.parts
     dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW
+    if raw.parent.is_absolute():
+        anchor = parts[0]
+        rel_parts = parts[1:]
+    else:
+        anchor = "."
+        rel_parts = parts
+
     try:
-        dir_fd = os.open(parent, dir_flags)
+        dir_fd = os.open(anchor, dir_flags)
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.ENOTDIR):
             raise LocalModelPackError(
@@ -2371,7 +2379,41 @@ def _hash_artifact_path_nofollow(
         ) from exc
 
     try:
-        file_flags = os.O_RDONLY | _O_NOFOLLOW
+        for segment in rel_parts:
+            if not segment or segment == ".":
+                continue
+            if segment == "..":
+                raise LocalModelPackError(
+                    LocalModelPackErrorCode.OUTSIDE_ALLOWED_ROOT,
+                    f"Traversal segment rejected in {label} path",
+                    status_code=400,
+                )
+            try:
+                next_fd = os.open(segment, dir_flags, dir_fd=dir_fd)
+            except OSError as exc:
+                os.close(dir_fd)
+                dir_fd = -1
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise LocalModelPackError(
+                        LocalModelPackErrorCode.SYMLINK_REJECTED,
+                        f"Symlink or non-directory rejected in {label} ancestor path",
+                        status_code=409,
+                    ) from exc
+                if exc.errno == errno.ENOENT:
+                    raise LocalModelPackError(
+                        LocalModelPackErrorCode.NOT_INSTALLED,
+                        f"{label} parent directory does not exist",
+                        status_code=404,
+                    ) from exc
+                raise LocalModelPackError(
+                    LocalModelPackErrorCode.TAMPERED_ARTIFACT,
+                    f"Unable to traverse {label} parent directory securely: {exc.strerror}",
+                    status_code=409,
+                ) from exc
+            os.close(dir_fd)
+            dir_fd = next_fd
+
+        file_flags = os.O_RDONLY | _O_NOFOLLOW | int(getattr(os, "O_NONBLOCK", 0))
         try:
             fd = os.open(raw.name, file_flags, dir_fd=dir_fd)
         except OSError as exc:
@@ -2430,7 +2472,8 @@ def _hash_artifact_path_nofollow(
         finally:
             os.close(fd)
     finally:
-        os.close(dir_fd)
+        if dir_fd >= 0:
+            os.close(dir_fd)
 
 
 def compute_and_verify_pin_entry(

@@ -278,8 +278,6 @@ def _effective_runtime_route_status(runtime: dict[str, str], vlm_status: dict[st
     provider_only = True if setup is not None else bool(
         getattr(settings, "openrouter_provider_only", True)
     )
-    # The retired provider's env key is never read (#1484).
-    configured_key = str(settings.openrouter_api_key or "").strip()
     allowed_upstreams = (
         (tuple(setup.routes["text"].allowed_upstreams) if setup.routes and setup.routes.get("text") else tuple(setup.allowed_upstreams))
         if setup is not None
@@ -322,8 +320,6 @@ def _effective_runtime_route_status(runtime: dict[str, str], vlm_status: dict[st
         readiness_reasons.append("openrouter_profile_not_active")
     if str(runtime.get("api_base") or "").rstrip("/") != "https://openrouter.ai/api/v1":
         readiness_reasons.append("openrouter_api_base_not_canonical")
-    if not configured_key:
-        readiness_reasons.append("openrouter_api_key_missing")
     if not allowed_upstreams:
         readiness_reasons.append("openrouter_upstream_allowlist_missing")
     if allow_fallbacks:

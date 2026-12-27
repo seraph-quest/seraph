@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock, patch
+
 import pytest
 
 from src.cockpit.efficiency_benchmark import (
@@ -44,6 +46,36 @@ async def test_app_maps_eval_harness_retired_error_to_http_410(client, path):
     assert payload["code"] == "eval_harness_retired_1521"
     assert payload["retired"] is True
     assert payload["detail"]
+
+
+@pytest.mark.asyncio
+async def test_app_exception_handler_maps_eval_harness_retired_error_to_http_410(client):
+    with patch(
+        "src.api.operator.build_guardian_memory_benchmark_report",
+        AsyncMock(side_effect=EvalHarnessRetiredError()),
+    ):
+        response = await client.get("/api/operator/memory-benchmark")
+    assert response.status_code == 410
+    assert response.headers.get("cache-control") == "no-store"
+    payload = response.json()
+    assert payload["code"] == RetiredBenchmarkReason.EVAL_HARNESS_RETIRED.value
+    assert payload["retired"] is True
+    assert payload["detail"]
+
+
+@pytest.mark.asyncio
+async def test_all_declarative_retired_eval_routes_fail_closed_with_410(client):
+    from src.api.operator import RETIRED_EVAL_ROUTES
+
+    assert len(RETIRED_EVAL_ROUTES) == 68
+    for method, path in RETIRED_EVAL_ROUTES:
+        response = await client.request(method.value, f"/api{path}")
+        assert response.status_code == 410, f"{method.value} /api{path} returned {response.status_code}"
+        assert response.headers.get("cache-control") == "no-store"
+        payload = response.json()
+        assert payload["code"] == RetiredBenchmarkReason.EVAL_HARNESS_RETIRED.value
+        assert payload["retired"] is True
+        assert payload["detail"]
 
 
 @pytest.mark.asyncio

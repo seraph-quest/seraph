@@ -43,7 +43,6 @@ tests/test_post_dp_marketplace_lifecycle_gap_closure.py
 tests/test_post_dp_operator_debugging_recovery.py
 tests/test_procedure_recommendation_native.py
 tests/test_procedure_v2_native_vertical.py
-tests/test_production_operator_control.py
 tests/test_production_topology.py
 tests/test_runtime_composition_v2.py
 tests/test_strategy_claims.py

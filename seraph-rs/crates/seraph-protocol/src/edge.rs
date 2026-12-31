@@ -511,7 +511,7 @@ pub struct AccessibilityTree {
     pub nodes: Vec<AccessibilityNode>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DesktopActionCmd {
     pub app_id: String,
     pub action_kind: DesktopActionKind,
@@ -522,12 +522,196 @@ pub struct DesktopActionCmd {
     pub idempotency_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_expires_at: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_unix_secs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub approval_expires_at: Option<f64>,
     #[serde(default)]
     pub destructive: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot_preview_sha256: Option<String>,
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-to-days conversion relative to the Unix epoch (1970-01-01).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn parse_ascii_digits(bytes: &[u8]) -> Result<u32, String> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return Err("invalid numeric component in RFC3339 timestamp".to_string());
+    }
+    let s = std::str::from_utf8(bytes).map_err(|_| "invalid utf-8".to_string())?;
+    s.parse::<u32>()
+        .map_err(|_| "overflow in RFC3339 timestamp component".to_string())
+}
+
+/// Strictly parse an RFC3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)`)
+/// into positive Unix epoch seconds.
+pub fn parse_rfc3339_unix_secs(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    let b = trimmed.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't')
+        || b[13] != b':' || b[16] != b':'
+    {
+        return Err(format!("invalid RFC3339 timestamp: '{trimmed}'"));
+    }
+    let year = parse_ascii_digits(&b[0..4])? as i64;
+    let month = parse_ascii_digits(&b[5..7])?;
+    let day = parse_ascii_digits(&b[8..10])?;
+    let hour = parse_ascii_digits(&b[11..13])?;
+    let minute = parse_ascii_digits(&b[14..16])?;
+    let second = parse_ascii_digits(&b[17..19])?;
+
+    if !(1..=12).contains(&month) {
+        return Err(format!("invalid month in RFC3339 timestamp: {month}"));
+    }
+    let max_day = days_in_month(year, month);
+    if day == 0 || day > max_day {
+        return Err(format!("invalid day in RFC3339 timestamp: {day}"));
+    }
+    if hour > 23 || minute > 59 || second > 59 {
+        return Err("invalid time component in RFC3339 timestamp".to_string());
+    }
+
+    let mut idx = 19;
+    let mut frac_secs = 0.0_f64;
+    if idx < b.len() && b[idx] == b'.' {
+        idx += 1;
+        let frac_start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == frac_start {
+            return Err("empty fractional seconds in RFC3339 timestamp".to_string());
+        }
+        let frac_len = idx - frac_start;
+        if frac_len > 9 {
+            return Err("too many fractional second digits in RFC3339 timestamp".to_string());
+        }
+        let frac_str =
+            std::str::from_utf8(&b[frac_start..idx]).map_err(|_| "invalid utf-8".to_string())?;
+        let frac_val = frac_str
+            .parse::<f64>()
+            .map_err(|_| "invalid fractional seconds".to_string())?;
+        frac_secs = frac_val / 10_f64.powi(frac_len as i32);
+    }
+
+    let rest = &b[idx..];
+    let offset_secs: i64 = match rest {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let off_h = parse_ascii_digits(&[*h1, *h2])?;
+            let off_m = parse_ascii_digits(&[*m1, *m2])?;
+            if off_h > 23 || off_m > 59 {
+                return Err("invalid timezone offset in RFC3339 timestamp".to_string());
+            }
+            let mag = (off_h as i64) * 3600 + (off_m as i64) * 60;
+            if *sign == b'+' { mag } else { -mag }
+        }
+        _ => return Err(format!("invalid timezone suffix in RFC3339 timestamp: '{trimmed}'")),
+    };
+
+    let days = days_from_civil(year, month, day);
+    let whole_secs = days
+        .checked_mul(86_400)
+        .and_then(|s| s.checked_add((hour as i64) * 3600 + (minute as i64) * 60 + (second as i64)))
+        .and_then(|s| s.checked_sub(offset_secs))
+        .ok_or_else(|| "RFC3339 timestamp out of range".to_string())?;
+    let epoch = (whole_secs as f64) + frac_secs;
+    validate_positive_unix_secs(epoch)
+}
+
+/// Maximum accepted Unix epoch timestamp (9999-12-31T23:59:59Z).
+pub const MAX_APPROVAL_UNIX_SECS: f64 = 253_402_300_799.0;
+
+fn validate_positive_unix_secs(val: f64) -> Result<f64, String> {
+    if !val.is_finite() || val < 1.0 || val > MAX_APPROVAL_UNIX_SECS {
+        return Err(
+            "approval_expires_at must be a finite Unix timestamp within 1..=253402300799"
+                .to_string(),
+        );
+    }
+    Ok(val)
+}
+
+fn deserialize_optional_unix_secs<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptionalUnixSecsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptionalUnixSecsVisitor {
+        type Value = Option<f64>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("null, positive epoch seconds, or RFC3339 timestamp string")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            validate_positive_unix_secs(value as f64)
+                .map(Some)
+                .map_err(E::custom)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            validate_positive_unix_secs(value as f64)
+                .map(Some)
+                .map_err(E::custom)
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+            validate_positive_unix_secs(value)
+                .map(Some)
+                .map_err(E::custom)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            parse_rfc3339_unix_secs(value)
+                .map(Some)
+                .map_err(E::custom)
+        }
+    }
+
+    deserializer.deserialize_option(OptionalUnixSecsVisitor)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -542,7 +726,7 @@ pub struct DesktopActionReceipt {
     pub chars_typed: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "method", content = "params")]
 pub enum DesktopRpcRequest {
     #[serde(rename = "desktop.read_tree")]
@@ -733,5 +917,86 @@ mod tests {
         let decoded_tree: AccessibilityTree =
             serde_json::from_value(encoded_resp["result"].clone()).unwrap();
         assert_eq!(decoded_tree, tree);
+    }
+
+    #[test]
+    fn desktop_action_approval_expires_at_accepts_epoch_and_rfc3339() {
+        let from_int: DesktopActionCmd = serde_json::from_value(serde_json::json!({
+            "app_id": "com.example.notes",
+            "action_kind": "click",
+            "element_id": "save-1",
+            "idempotency_key": "k-int",
+            "approval_expires_at": 1_797_836_400
+        }))
+        .unwrap();
+        assert_eq!(from_int.approval_expires_at, Some(1_797_836_400.0));
+
+        let from_float: DesktopActionCmd = serde_json::from_value(serde_json::json!({
+            "app_id": "com.example.notes",
+            "action_kind": "click",
+            "element_id": "save-1",
+            "idempotency_key": "k-flt",
+            "approval_expires_at": 1_797_836_400.5
+        }))
+        .unwrap();
+        assert_eq!(from_float.approval_expires_at, Some(1_797_836_400.5));
+
+        let from_rfc_z: DesktopActionCmd = serde_json::from_value(serde_json::json!({
+            "app_id": "com.example.notes",
+            "action_kind": "click",
+            "element_id": "save-1",
+            "idempotency_key": "k-z",
+            "approval_expires_at": "2026-12-21T07:00:00Z"
+        }))
+        .unwrap();
+        let expected = parse_rfc3339_unix_secs("2026-12-21T07:00:00Z").unwrap();
+        assert_eq!(from_rfc_z.approval_expires_at, Some(expected));
+        assert_eq!(expected, 1_797_836_400.0);
+
+        // Positive/negative timezone offsets and fractional seconds normalize to UTC.
+        assert_eq!(
+            parse_rfc3339_unix_secs("2026-12-21T09:00:00.25+02:00").unwrap(),
+            1_797_836_400.25
+        );
+        assert_eq!(
+            parse_rfc3339_unix_secs("2026-12-21T02:00:00-05:00").unwrap(),
+            1_797_836_400.0
+        );
+        assert_eq!(
+            parse_rfc3339_unix_secs("2024-02-29T00:00:00Z").unwrap(),
+            1_709_164_800.0
+        );
+
+        let from_null: DesktopActionCmd = serde_json::from_value(serde_json::json!({
+            "app_id": "com.example.notes",
+            "action_kind": "click",
+            "element_id": "save-1",
+            "idempotency_key": "k-null",
+            "approval_expires_at": null
+        }))
+        .unwrap();
+        assert_eq!(from_null.approval_expires_at, None);
+
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(-10),
+            serde_json::json!(253_402_300_800.0),
+            serde_json::json!(1e20),
+            serde_json::json!("not-a-timestamp"),
+            serde_json::json!("2026-02-29T00:00:00Z"),
+            serde_json::json!("2026-13-01T00:00:00Z"),
+            serde_json::json!("2026-12-21T24:00:00Z"),
+            serde_json::json!("2026-12-21T07:00:00"),
+            serde_json::json!(true),
+        ] {
+            let res: Result<DesktopActionCmd, _> = serde_json::from_value(serde_json::json!({
+                "app_id": "com.example.notes",
+                "action_kind": "click",
+                "element_id": "save-1",
+                "idempotency_key": "k-bad",
+                "approval_expires_at": bad
+            }));
+            assert!(res.is_err(), "expected error for approval_expires_at={bad}");
+        }
     }
 }

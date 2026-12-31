@@ -114,8 +114,14 @@ def test_check_script_uses_the_production_compose_files():
 
 def test_image_runs_as_the_fixed_non_root_user_with_bubblewrap():
     dockerfile = (BACKEND / "Dockerfile").read_text()
-    final = dockerfile[dockerfile.index("FROM ghcr.io/astral-sh/uv"):]
+    builder_start = dockerfile.index("FROM ghcr.io/astral-sh/uv")
+    final_start = dockerfile.rindex("FROM ghcr.io/astral-sh/uv")
+    builder = dockerfile[builder_start:final_start]
+    final = dockerfile[final_start:]
     assert re.search(r"^RUN apt install .*\bbubblewrap\b", final, re.M)
+    assert re.search(r"^RUN apt install .*\bca-certificates\b", final, re.M)
+    assert re.search(r"^RUN apt install .*\biproute2\b", final, re.M)
+    assert not re.search(r"\b(gcc|g\+\+)\b", final)
     assert "--uid 10001 --gid 10001" in final and "--gid 10001 seraph" in final
     assert re.findall(r"^USER (\S+)$", final, re.M) == ["10001:10001"]
     # No later instruction runs as root, and the runtime command follows.
@@ -123,7 +129,9 @@ def test_image_runs_as_the_fixed_non_root_user_with_bubblewrap():
     assert not re.search(r"^(RUN|COPY|ADD) ", after_user, re.M) and re.search(r"^CMD ", after_user, re.M)
     assert "ENV SERAPH_CONTAINER_IMAGE=backend" in after_user
     assert final.index("ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright") < final.index("playwright install chromium")
-    assert "RUN uv sync --frozen && chown -R 10001:10001 /app/.venv\n" in final
+    assert "RUN uv sync --frozen\n" in builder
+    assert "COPY --from=python-build --chown=10001:10001 /app/.venv /app/.venv\n" in final
+    assert "RUN .venv/bin/playwright install chromium\n" in final
     assert re.search(r"mkdir -p /app/data /app/logs /app/workspace-lifecycle \\\n"
                      r" +&& chown 10001:10001 /app/data /app/logs /app/workspace-lifecycle\n", final)
     assert container_ownership.RUNTIME_UID == container_ownership.RUNTIME_GID == 10001

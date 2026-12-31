@@ -76,14 +76,28 @@ export function shouldAcceptActiveResponseSession(
 
 export type StreamingMessageState = { id: string; sessionId: string | null; content: string } | null;
 
+const VALID_STREAM_VERIFICATION_STATES: ReadonlySet<string> = new Set([
+  "unverified_stream",
+  "receipt_verified",
+  "receipt_failed",
+]);
+
+function normalizeVerificationState(value: unknown): string | null {
+  return typeof value === "string" && VALID_STREAM_VERIFICATION_STATES.has(value)
+    ? value
+    : null;
+}
+
 export function reduceAssistantDelta(
   messages: ChatMessage[],
   current: StreamingMessageState,
-  data: Pick<WSResponse, "content" | "session_id">,
+  data: Pick<WSResponse, "content" | "session_id" | "verification_state">,
   id: string,
   timestamp: number,
 ): { messages: ChatMessage[]; streaming: NonNullable<StreamingMessageState> } {
   const sessionId = data.session_id || null;
+  const normalizedVerification = normalizeVerificationState(data.verification_state);
+  const verificationPatch = normalizedVerification ? { verificationState: normalizedVerification } : {};
   if (!current || current.sessionId !== sessionId) {
     return {
       streaming: { id, sessionId, content: data.content },
@@ -95,6 +109,7 @@ export function reduceAssistantDelta(
           content: data.content,
           timestamp,
           sessionId,
+          ...verificationPatch,
         },
       ],
     };
@@ -105,7 +120,7 @@ export function reduceAssistantDelta(
     streaming: { ...current, content: nextContent },
     messages: messages.map((message) =>
       message.id === current.id
-        ? { ...message, content: nextContent, timestamp }
+        ? { ...message, content: nextContent, timestamp, ...verificationPatch }
         : message,
     ),
   };
@@ -114,17 +129,19 @@ export function reduceAssistantDelta(
 export function reconcileStreamedFinalAnswer(
   messages: ChatMessage[],
   current: StreamingMessageState,
-  data: Pick<WSResponse, "content" | "session_id">,
+  data: Pick<WSResponse, "content" | "session_id" | "verification_state">,
   timestamp: number,
 ): { messages: ChatMessage[]; reconciled: boolean } {
   if (!current || current.sessionId !== (data.session_id || null)) {
     return { messages, reconciled: false };
   }
+  const normalizedVerification = normalizeVerificationState(data.verification_state);
+  const verificationPatch = normalizedVerification ? { verificationState: normalizedVerification } : {};
   return {
     reconciled: true,
     messages: messages.map((message) =>
       message.id === current.id
-        ? { ...message, content: data.content, timestamp, sessionId: data.session_id }
+        ? { ...message, content: data.content, timestamp, sessionId: data.session_id, ...verificationPatch }
         : message,
     ),
   };
@@ -623,12 +640,14 @@ export function useWebSocket() {
           }
 
           if (!reconcileFinalAnswer(data)) {
+            const normalizedVerification = normalizeVerificationState(data.verification_state);
             const agentMsg: ChatMessage = {
               id: makeId(),
               role: "agent",
               content: data.content,
               timestamp: Date.now(),
               sessionId: data.session_id,
+              ...(normalizedVerification ? { verificationState: normalizedVerification } : {}),
             };
             addMessage(agentMsg);
           }
@@ -670,6 +689,17 @@ export function useWebSocket() {
             riskLevel: data.risk_level,
             localHostExecutionRequired: data.local_host_execution_required === true,
             requiredPermissions: boundedApprovalPermissions(data.required_permissions),
+            ...(typeof data.payload_digest === "string" ? { payloadDigest: data.payload_digest } : {}),
+            ...(typeof data.expected_payload_digest === "string"
+              ? { expectedPayloadDigest: data.expected_payload_digest }
+              : {}),
+            ...(typeof data.require_exact_payload_digest === "boolean"
+              ? { requireExactPayloadDigest: data.require_exact_payload_digest }
+              : {}),
+            ...(typeof data.action_kind === "string" ? { actionKind: data.action_kind } : {}),
+            ...(data.action_approval_card && typeof data.action_approval_card === "object"
+              ? { actionApprovalCard: data.action_approval_card }
+              : {}),
             approvalStatus: "pending",
           };
           addMessage(approvalMsg);

@@ -105,10 +105,17 @@ def get_tool_risk_level(tool_name: str, *, is_mcp: bool = False) -> str:
 
     modes = metadata.get("policy_modes", [])
     if modes == ["full"]:
-        return "high"
-    if modes == ["balanced", "full"]:
-        return "medium"
-    return "low"
+        inferred = "high"
+    elif modes == ["balanced", "full"]:
+        inferred = "medium"
+    else:
+        inferred = "low"
+
+    rank = {"low": 0, "medium": 1, "high": 2}
+    explicit_risk = metadata.get("risk_level")
+    if explicit_risk in rank and rank[str(explicit_risk)] > rank[inferred]:
+        return str(explicit_risk)
+    return inferred
 
 
 def get_tool_approval_behavior(tool_name: str, *, is_mcp: bool = False) -> str:

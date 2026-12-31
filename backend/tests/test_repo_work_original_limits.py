@@ -41,7 +41,9 @@ async def test_actual_original_limits_drift_blocks_before_private_read(accountin
         original = read_repository_original(root)[0]
         assert set(original) == {"schema_version", "repository_job_id", "repository_task_id",
             "repository_attempt_id", "repository_input_artifact_digest", "original_input", "compiled_input",
-            "original_deadline_at", "original_max_cost_microusd", "group", "native_binding", "source_binding"}
+            "original_deadline_at", "original_max_cost_microusd", "group", "native_binding", "source_binding",
+            "repo_root_sha256"}
+        assert len(original["repo_root_sha256"]) == 64
         assert len(original["original_input"]) == 7
         inventory = read_repository_inventory(root)
         assert inventory["schema"] == "repository.checkpoint_inventory.v4"

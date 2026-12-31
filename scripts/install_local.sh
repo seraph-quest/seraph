@@ -31,6 +31,7 @@ MODE_EXPLICIT=0
 DRY_RUN=0
 YES_OVERWRITE_ENV=0
 SKIP_NODE_CHECK=0
+SKIP_FRONTEND=0
 REPO_DIR="${DEFAULT_REPO_DIR}"
 WORKSPACE_DIR=""
 WORKSPACE_DIR_EXPLICIT=0
@@ -63,6 +64,7 @@ Options:
   --launchd-dir <path>    Override macOS LaunchAgents directory (default: ~/Library/LaunchAgents;
                           skips launchctl load/unload when overridden)
   --skip-node-check       Skip Node.js and npm prerequisite checks (backend-only headless installs)
+  --skip-frontend         Skip frontend/ dependency install and production build
   --yes-overwrite-env     Explicit consent to overwrite an existing env file from env.dev.example
   -h, --help              Show this help message
 EOF
@@ -118,6 +120,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --skip-node-check)
             SKIP_NODE_CHECK=1
+            shift
+            ;;
+        --skip-frontend)
+            SKIP_FRONTEND=1
             shift
             ;;
         --yes-overwrite-env)
@@ -465,6 +471,24 @@ sync_backend_env() {
     uv --directory="${BACKEND_DIR}" sync --locked
 }
 
+build_frontend() {
+    local frontend_dir="${REPO_DIR}/frontend"
+    if [ "${SKIP_FRONTEND}" -eq 1 ] || [ "${SKIP_NODE_CHECK}" -eq 1 ]; then
+        printf 'Skipping frontend build (--skip-frontend or --skip-node-check).\n'
+        return 0
+    fi
+    if [ ! -f "${frontend_dir}/package.json" ]; then
+        return 0
+    fi
+    assert_not_symlink "${frontend_dir}" "frontend directory"
+    if [ "${DRY_RUN}" -eq 1 ]; then
+        printf 'Dry run: would run npm --prefix %s ci && npm --prefix %s run build\n' "${frontend_dir}" "${frontend_dir}"
+        return 0
+    fi
+    npm --prefix "${frontend_dir}" ci
+    npm --prefix "${frontend_dir}" run build
+}
+
 run_install() {
     check_prerequisites
     validate_repo_layout
@@ -479,7 +503,12 @@ run_install() {
     fi
     handle_env_file
     sync_backend_env
+    build_frontend
     printf 'Install complete. Operator data lives in %s (env: %s).\n' "${WORKSPACE_DIR}" "${ENV_FILE}"
+    printf 'Next steps:\n'
+    printf '  ./manage.sh -e dev local up\n'
+    printf '  Open UI:  http://127.0.0.1:3001\n'
+    printf '  API URL:  http://127.0.0.1:8004\n'
 }
 
 run_upgrade() {
@@ -489,7 +518,12 @@ run_upgrade() {
     create_pre_upgrade_backup
     handle_env_file
     sync_backend_env
+    build_frontend
     printf 'Upgrade complete. Workspace operator data preserved at %s.\n' "${WORKSPACE_DIR}"
+    printf 'Restart with:\n'
+    printf '  ./manage.sh -e dev local up\n'
+    printf '  Open UI:  http://127.0.0.1:3001\n'
+    printf '  API URL:  http://127.0.0.1:8004\n'
 }
 
 run_uninstall() {

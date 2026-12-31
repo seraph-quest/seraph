@@ -1358,12 +1358,15 @@ async def run_enabled_research_blueprints_and_build_dossier_async(
     max_captures: int = 50,
     signal_payloads: Mapping[str, Any] | None = None,
     source_collector: ResearchSourceCollector | None = None,
+    allowed_connectors: frozenset[str] | None = None,
     dry_run: bool = False,
 ) -> DailyDossierRunResult:
     """Async counterpart avoiding nested `asyncio.run` loops over shared async DB engines."""
     root = Path(workspace_dir or settings.workspace_dir)
     engine = build_research_blueprint_engine(workspace_dir=root)
-    collector = source_collector if source_collector is not None else ResearchSourceCollector()
+    collector = source_collector if source_collector is not None else ResearchSourceCollector(
+        allowed_connectors=allowed_connectors
+    )
     captures: list[InboxCaptureItem] = []
     if include_inbox_captures:
         captures, _ = await asyncio.to_thread(

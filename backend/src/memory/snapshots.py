@@ -358,9 +358,56 @@ def _truncate_prefix_chars(content: str, max_chars: int) -> str:
     return content[:max_chars].rstrip()
 
 
+async def _load_owner_top_facts_slice(
+    *,
+    owner_identity_id: str | None = None,
+    limit: int = 6,
+) -> tuple[str, ...]:
+    """Load a compact, deterministically sorted owner-scoped fact slice (no shared canonical_name)."""
+    from sqlmodel import col, select
+
+    from src.db.engine import get_session
+    from src.db.fact_models import MemoryFact
+    from src.db.models import MemoryEntity
+    from src.memory.entity_wiki import _owner_entity_display_name
+    from src.memory.hybrid_retrieval import _resolve_owner_identity_id
+
+    try:
+        async with get_session() as db:
+            resolved_owner_id = await _resolve_owner_identity_id(db, owner_identity_id)
+            if not resolved_owner_id:
+                return ()
+            rows = (
+                await db.execute(
+                    select(MemoryFact, MemoryEntity)
+                    .join(MemoryEntity, col(MemoryFact.entity_id) == col(MemoryEntity.id))
+                    .where(col(MemoryFact.owner_identity_id) == resolved_owner_id)
+                    .where(col(MemoryFact.status) == "active")
+                    .order_by(
+                        col(MemoryFact.predicate).asc(),
+                        col(MemoryFact.value_text).asc(),
+                        col(MemoryFact.fact_id).asc(),
+                    )
+                    .limit(max(1, min(int(limit), 12)))
+                )
+            ).all()
+    except SQLAlchemyError:
+        return ()
+
+    rendered: list[str] = []
+    for fact, entity in rows:
+        label = _owner_entity_display_name(entity, ())
+        value = " ".join(str(fact.value_text or "").strip().split())[:120]
+        predicate = " ".join(str(fact.predicate or "").strip().split())[:48]
+        if label and predicate and value:
+            rendered.append(f"{label} ({predicate}): {value}")
+    return _sorted_dedupe(rendered)
+
+
 async def render_chat_guardian_prefix(
     *,
     soul_context: str | None = None,
+    owner_identity_id: str | None = None,
 ) -> tuple[str, str, str | None]:
     """Render a deterministically sorted, char-bounded guardian prefix."""
     memory_read_ready, _receipt = await _reconcile_snapshot_memory()
@@ -444,6 +491,10 @@ async def render_chat_guardian_prefix(
             for memory in grouped.get(kind, [])
         ]
     )
+    fact_bits = await _load_owner_top_facts_slice(
+        owner_identity_id=owner_identity_id,
+        limit=CHAT_PREFIX_SNAPSHOT_BUDGETS.limit_per_kind + 2,
+    )
 
     lines: list[str] = []
     if identity_bits:
@@ -460,6 +511,8 @@ async def render_chat_guardian_prefix(
         lines.append(f"- Collaborators: {' | '.join(collaborator_bits)}")
     if cadence_bits:
         lines.append(f"- Routines and obligations: {' | '.join(cadence_bits)}")
+    if fact_bits:
+        lines.append(f"- Entity facts: {' | '.join(fact_bits)}")
 
     content = _truncate_prefix_chars("\n".join(lines), CHAT_PREFIX_SNAPSHOT_BUDGETS.max_chars)
     payload = {
@@ -471,6 +524,7 @@ async def render_chat_guardian_prefix(
         "active_projects": list(project_bits),
         "collaborators": list(collaborator_bits),
         "routines_and_obligations": list(cadence_bits),
+        **({"entity_facts": list(fact_bits)} if fact_bits else {}),
     }
     source_hash = hashlib.sha256(
         json.dumps(payload, sort_keys=True, ensure_ascii=True).encode("utf-8")

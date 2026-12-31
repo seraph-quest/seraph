@@ -1254,14 +1254,23 @@ def test_every_route_block_reason_has_work_board_text():
     """#1156 follow-up: each stable route-block code a card can carry has its
     cockpit explanation (provider_policy_revoked and the NEAR slot codes)."""
     from pathlib import Path
-    panel = (Path(__file__).resolve().parents[2] / "frontend" / "src" / "components" / "cockpit"
-        / "WorkBoardPanel.tsx").read_text()
-    block = panel[panel.index("const BLOCK_REASON_TEXT"):panel.index("const blockReasonText")]
-    # ADR-040: the own-server codes carry their plain host-naming label from
-    # the backend (``own_server_reason_label``); their cockpit text lands with
-    # the Settings → Model frontend (ADR-040 PR 3).
-    missing = sorted(code for code in retirement.ROUTE_BLOCK_REASONS - retirement.OWN_SERVER_SLOT_BLOCK_REASONS
-        if f"  {code}: \"{code} · " not in block)
+    human_errors = (
+        Path(__file__).resolve().parents[2]
+        / "packages"
+        / "pixel-ui"
+        / "src"
+        / "lib"
+        / "humanErrors.ts"
+    ).read_text(encoding="utf-8")
+    block = human_errors[
+        human_errors.index("export const ROUTE_BLOCK_REASON_LABELS"):
+        human_errors.index("const READINESS_REASON_LABELS")
+    ]
+    missing = sorted(
+        code
+        for code in retirement.ROUTE_BLOCK_REASONS - retirement.OWN_SERVER_SLOT_BLOCK_REASONS
+        if f"  {code}: \"" not in block
+    )
     assert missing == []
     assert sorted(retirement.OWN_SERVER_SLOT_BLOCK_REASONS - set(retirement.OWN_SERVER_SLOT_LABELS)) == []
 

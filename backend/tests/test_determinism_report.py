@@ -254,3 +254,36 @@ def test_every_lane_tests_the_one_resolved_commit_and_uploads_its_report() -> No
     realtime = next(step["run"] for step in jobs["realtime-under-contention"]["steps"]
                     if "--report-json" in step.get("run", ""))
     assert "--report-job realtime-under-contention" in realtime
+
+
+def test_frontend_random_order_job_is_wired_to_commit_and_report() -> None:
+    jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+    assert "frontend-random-order" in jobs
+    assert "frontend-random-order" in jobs["report"]["needs"]
+    job = jobs["frontend-random-order"]
+    assert job["needs"] == "commit"
+    assert job["defaults"]["run"]["working-directory"] == "frontend"
+    checkout = next(step for step in job["steps"] if "checkout" in step.get("uses", ""))
+    assert checkout["with"]["ref"] == "${{ needs.commit.outputs.sha }}"
+    run_step = next(step for step in job["steps"] if "vitest" in step.get("run", ""))
+    assert "--maxWorkers=1" in run_step["run"]
+    assert "--retry=0" in run_step["run"]
+    assert "--sequence.shuffle" in run_step["run"]
+    assert '--sequence.seed="$RUN_ID"' in run_step["run"]
+    assert "GITHUB_STEP_SUMMARY" in run_step["run"]
+
+
+def test_red_body_reports_frontend_random_order_failure(tmp_path: Path) -> None:
+    gh = FakeGh()
+    needs = {
+        "commit": {"result": "success"},
+        "lanes": {"result": "success"},
+        "realtime-under-contention": {"result": "success"},
+        "frontend-random-order": {"result": "failure"},
+    }
+    jobs = (
+        "commit\tsuccess\thttps://x/1\n"
+        "frontend-random-order\tfailure\thttps://x/9\n"
+    )
+    assert run(tmp_path, gh, needs, jobs=jobs) == 0
+    assert "- **frontend-random-order**: failure ([log](https://x/9))" in gh.bodies[0]

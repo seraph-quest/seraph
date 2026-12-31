@@ -44,7 +44,8 @@ from src.auth.tailscale_transport import is_tailscale_https_transport
 
 
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
-_PUBLIC_PATHS = {"/health", "/api/auth/login"}
+_BOOTSTRAP_LOCAL_SECRET_PATH = "/api/auth/bootstrap-local-secret"
+_PUBLIC_PATHS = {"/health", "/api/auth/login", _BOOTSTRAP_LOCAL_SECRET_PATH}
 _PAIRED_EDGE_INGRESS_PATHS = {
     "/api/nodes/edge/heartbeat",
     "/api/nodes/edge/upload",
@@ -893,27 +894,31 @@ class OperatorAuthMiddleware(BaseHTTPMiddleware):
                 request.state.operator = test_bypass_operator()
                 return await call_next(request)
             if not local_no_login_active():
-                if request.url.path.startswith("/api"):
+                if request.url.path.startswith("/api") and not (
+                    request.method == "POST" and request.url.path == _BOOTSTRAP_LOCAL_SECRET_PATH
+                ):
                     return _auth_failure_response(request.url.path, "auth_not_configured", status_code=503)
-                return await call_next(request)
-            # Local single-operator mode (#1161): no login, but every request
-            # must come from a loopback peer and pass the Host/Origin boundary.
-            local = True
-            from src.workflows.selected_context_contract import COMPANION_ORIGIN, PAIRED_PATHS
-            # The paired MV3 companion is a cross-site extension by design; its
-            # exact origin and pairing bearer are checked on that closed path.
-            companion = (
-                request.method == "POST"
-                and request.url.path in PAIRED_PATHS
-                and request.headers.get("origin") == COMPANION_ORIGIN
-            )
-            peer_error = local_request_error(
-                request.client.host if request.client else None,
-                request.headers,
-                allow_cross_site=companion,
-            )
-            if peer_error:
-                return JSONResponse({"detail": {"code": peer_error}}, status_code=403)
+                if not request.url.path.startswith("/api"):
+                    return await call_next(request)
+            else:
+                # Local single-operator mode (#1161): no login, but every request
+                # must come from a loopback peer and pass the Host/Origin boundary.
+                local = True
+                from src.workflows.selected_context_contract import COMPANION_ORIGIN, PAIRED_PATHS
+                # The paired MV3 companion is a cross-site extension by design; its
+                # exact origin and pairing bearer are checked on that closed path.
+                companion = (
+                    request.method == "POST"
+                    and request.url.path in PAIRED_PATHS
+                    and request.headers.get("origin") == COMPANION_ORIGIN
+                )
+                peer_error = local_request_error(
+                    request.client.host if request.client else None,
+                    request.headers,
+                    allow_cross_site=companion,
+                )
+                if peer_error:
+                    return JSONResponse({"detail": {"code": peer_error}}, status_code=403)
         from src.workflows.selected_context_contract import COMPANION_ORIGIN, PAIRED_PATHS
         if request.method == "POST" and request.url.path in PAIRED_PATHS:
             # Closed MV3 ingress only. Never grant browser cookie authority or

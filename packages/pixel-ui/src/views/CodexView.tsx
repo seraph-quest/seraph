@@ -330,7 +330,7 @@ export function CodexView({ bridge }: CodexViewProps) {
       if (!resp.ok) {
         const detail = (await resp.json().catch(() => null)) as { detail?: { reason?: string; code?: string } } | null;
         const reason = detail?.detail?.reason || detail?.detail?.code || `status ${resp.status}`;
-        setDreamingMessage(`Dreaming run blocked or failed (${reason}).`);
+        setDreamingMessage(`Learned rules run blocked or failed (${reason}).`);
         return;
       }
       const payload = (await resp.json().catch(() => null)) as { outcome?: string; reason?: string | null } | null;
@@ -338,27 +338,27 @@ export function CodexView({ bridge }: CodexViewProps) {
       const reasonSuffix = payload?.reason ? ` (${payload.reason})` : "";
       switch (outcome) {
         case "succeeded":
-          setDreamingMessage("Dreaming synthesis completed.");
+          setDreamingMessage("Learned rules synthesis completed.");
           break;
         case "partially_succeeded":
-          setDreamingMessage(`Dreaming partially succeeded${reasonSuffix}.`);
+          setDreamingMessage(`Learned rules partially succeeded${reasonSuffix}.`);
           break;
         case "skipped":
-          setDreamingMessage(`Dreaming skipped${reasonSuffix}.`);
+          setDreamingMessage(`Learned rules skipped${reasonSuffix}.`);
           break;
         case "timed_out":
-          setDreamingMessage(`Dreaming timed out${reasonSuffix}.`);
+          setDreamingMessage(`Learned rules timed out${reasonSuffix}.`);
           break;
         case "failed":
         case "blocked":
-          setDreamingMessage(`Dreaming ${outcome}${reasonSuffix}.`);
+          setDreamingMessage(`Learned rules ${outcome}${reasonSuffix}.`);
           break;
         default:
-          setDreamingMessage(`Dreaming finished with outcome: ${outcome}${reasonSuffix}.`);
+          setDreamingMessage(`Learned rules finished with outcome: ${outcome}${reasonSuffix}.`);
       }
       await loadCodex(query);
     } catch {
-      setDreamingMessage("Could not run Dreaming synthesis.");
+      setDreamingMessage("Could not run Learned Rules synthesis.");
     } finally {
       setDreamingBusy(false);
     }
@@ -891,7 +891,7 @@ export function CodexView({ bridge }: CodexViewProps) {
         {isDesktopReady ? (
           <PixelFrame variant={FrameVariant.Gold} className="px-card" data-testid="memory-dreaming-card">
             <div className="px-row-between">
-              <h3 className="px-title">Dreaming Synthesis</h3>
+              <h3 className="px-title">Learned Rules</h3>
               <PixelButton
                 variant={ButtonVariant.Primary}
                 disabled={dreamingBusy}

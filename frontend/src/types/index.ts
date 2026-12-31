@@ -27,6 +27,14 @@ export interface ChatMessage {
   recoveryAction?: string;
   /** Settings section the error's "Open Settings" button opens. */
   settingsSection?: SettingsSectionId;
+  /** Exact-payload approval binding forwarded to @seraph/pixel-ui HUD & chat views. */
+  payloadDigest?: string | null;
+  expectedPayloadDigest?: string | null;
+  requireExactPayloadDigest?: boolean;
+  actionKind?: string;
+  actionApprovalCard?: Record<string, unknown> | null;
+  /** ADR-042 plaintext stream receipt verification state. */
+  verificationState?: string | null;
 }
 
 export type ChatUISection =
@@ -73,6 +81,14 @@ export interface WSResponse {
   settings_section?: string | null;
   /** The agent loop serving the turn, on the receipt frame (#1280). */
   chat_loop?: string | null;
+  /** Exact-payload approval metadata carried on approval_required frames. */
+  payload_digest?: string | null;
+  expected_payload_digest?: string | null;
+  require_exact_payload_digest?: boolean;
+  action_kind?: string;
+  action_approval_card?: Record<string, unknown> | null;
+  /** ADR-042 incremental plaintext SSE stream verification state. */
+  verification_state?: string | null;
   options?: string[];
   urgency?: number;
   intervention_type?: string;

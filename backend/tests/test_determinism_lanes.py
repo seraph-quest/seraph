@@ -186,8 +186,208 @@ def test_stress_runs_every_file_n_times_with_printed_seeds_and_fails_on_one_red_
 
 def test_stress_with_no_changed_test_file_passes(monkeypatch, capsys) -> None:
     monkeypatch.setattr(lanes, "changed_test_files", lambda base: [])
+    monkeypatch.setattr(lanes, "changed_source_modules", lambda base: [])
     assert lanes.main(["stress", "--base", "origin/develop"]) == 0
     assert "nothing to stress" in capsys.readouterr().out
+
+
+def test_changed_source_modules_maps_paths_and_strips_init(tmp_path: Path) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "ci@example.invalid")
+    git("config", "user.name", "ci")
+    src = tmp_path / "backend/src"
+    (src / "foo").mkdir(parents=True)
+    (src / "foo/old.py").write_text("x = 1\n")
+    (src / "foo/removed.py").write_text("x = 1\n")
+    git("add", "-A")
+    git("commit", "-qm", "base")
+    git("checkout", "-qb", "change")
+    (src / "__init__.py").write_text("")
+    (src / "foo/__init__.py").write_text("")
+    (src / "foo/bar.py").write_text("x = 2\n")
+    (src / "foo/removed.py").unlink()
+    (tmp_path / "backend/tests").mkdir(parents=True)
+    (tmp_path / "backend/tests/test_x.py").write_text("x = 1\n")
+    git("add", "-A")
+    git("commit", "-qm", "change")
+    assert lanes.changed_source_modules("main", repo_root=tmp_path) == ["src", "src.foo", "src.foo.bar"]
+
+
+def test_test_files_importing_modules_matches_all_import_forms(tmp_path: Path) -> None:
+    tests = tmp_path / "backend/tests"
+    tests.mkdir(parents=True)
+    (tests / "test_direct_import.py").write_text("import src.foo.bar\n")
+    (tests / "test_from_module.py").write_text("from src.foo.bar import Helper\n")
+    (tests / "test_from_package.py").write_text("from src.foo import bar\n")
+    (tests / "test_unrelated.py").write_text("from src.other import baz\n")
+    (tests / "test_relative.py").write_text("from .foo import bar\n")
+    (tests / "test_broken.py").write_text("def broken(:\n")
+    assert lanes.test_files_importing_modules(["src.foo.bar"], tests_dir=tests) == [
+        "tests/test_direct_import.py",
+        "tests/test_from_module.py",
+        "tests/test_from_package.py",
+    ]
+
+
+def test_lane_stress_prioritizes_direct_tests_ahead_of_source_affected_tests(
+        tmp_path: Path, monkeypatch, capsys) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(lanes, "changed_test_files", lambda base: ["tests/test_direct.py"])
+    monkeypatch.setattr(lanes, "changed_source_modules", lambda base: ["src.foo.bar"])
+    monkeypatch.setattr(
+        lanes, "test_files_importing_modules",
+        lambda modules: ["tests/test_direct.py", "tests/test_small_affected.py", "tests/test_big_affected.py"],
+    )
+    monkeypatch.setattr(
+        lanes, "load_measured_durations",
+        lambda: {
+            "tests/test_direct.py": 20.0,
+            "tests/test_small_affected.py": 1.0,
+            "tests/test_big_affected.py": 200.0,
+        },
+    )
+    monkeypatch.setattr(lanes, "invocations_for", lambda files, **_: [(path, [path]) for path in files])
+    monkeypatch.setattr(lanes, "run_pytest", lambda command, *, timeout: calls.append(command) or 0)
+    monkeypatch.setattr(lanes, "cpu_contention", lambda factor: __import__("contextlib").nullcontext(0))
+
+    # Budget 600s with runs=10, contention=0:
+    # direct: (20 + 8) * 10 = 280s (admitted FIRST even though small_affected is cheaper!)
+    # remaining: 320s; small_affected (already batched): 1 * 10 = 10s (admitted)
+    # big_affected: 200 * 10 = 2000s (skipped)
+    code = lanes.main(["stress", "--base", "origin/develop", "--runs", "10", "--contention", "0",
+                       "--budget-minutes", "10", "--seed", "1", "--junit-dir", str(tmp_path)])
+    output = capsys.readouterr().out
+    assert code == 0
+    assert "direct changed backend test file(s): tests/test_direct.py" in output
+    assert "changed backend source module(s): src.foo.bar" in output
+    assert "source-affected backend test file(s): tests/test_small_affected.py, tests/test_big_affected.py" in output
+    assert "NOT STRESSED tests/test_big_affected.py" in output
+    assert calls[0][-2:] == ["tests/test_direct.py", "tests/test_small_affected.py"]
+
+
+def test_changed_frontend_source_files_and_import_discovery(tmp_path: Path) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "ci@example.invalid")
+    git("config", "user.name", "ci")
+    frontend = tmp_path / "frontend"
+    components = frontend / "src/components"
+    components.mkdir(parents=True)
+    (components / "Foo.tsx").write_text("export const Foo = () => null;\n")
+    (components / "Helper.ts").write_text("export const h = 1;\n")
+    git("add", "-A")
+    git("commit", "-qm", "base")
+    git("checkout", "-qb", "change")
+    (components / "Foo.tsx").write_text("export const Foo = () => 1;\n")
+    (components / "Foo.test.tsx").write_text("export {};\n")
+    (components / "Foo.tabs.test.tsx").write_text("export {};\n")
+    (components / "Helper.ts").write_text("export const h = 2;\n")
+    (components / "Consumer.test.ts").write_text('import { h } from "./Helper";\n')
+    (components / "Dynamic.test.ts").write_text('const load = () => import("./Helper.js");\n')
+    (components / "Mocked.test.ts").write_text('vi.mock("../components/Helper", () => ({}));\n')
+    (components / "Unrelated.test.ts").write_text('import { x } from "./Other";\n')
+    (components / "homeContinuation.fixture.ts").write_text("export const fix = 1;\n")
+    (components / "homeContinuation.ts").write_text("export const wrong = 1;\n")
+    (components / "Dotted.test.ts").write_text('import { fix } from "./homeContinuation.fixture";\n')
+    (components / "Raw.test.ts").write_text('import src from "../components/Foo.tsx?raw";\n')
+    lib = frontend / "src/lib"
+    lib.mkdir(parents=True)
+    (lib / "index.ts").write_text("export const lib = 1;\n")
+    (frontend / "src/lib.ts").write_text("export const sibling = 1;\n")
+    (lib / "BarrelSelf.test.ts").write_text('import { lib } from ".";\n')
+    sub = lib / "sub"
+    sub.mkdir()
+    (sub / "BarrelParent.test.ts").write_text('import { lib } from "..";\n')
+    (frontend / "vite.config.ts").write_text("export default {};\n")
+    (frontend / "vite.proxy.test.ts").write_text('import config from "./vite.config";\n')
+    nm = frontend / "node_modules/pkg"
+    nm.mkdir(parents=True)
+    (nm / "Foo.test.ts").write_text('import "./Helper";\n')
+    tests_dir = components / "__tests__"
+    tests_dir.mkdir()
+    (tests_dir / "Foo.test.tsx").write_text("export {};\n")
+    git("add", "-A")
+    git("commit", "-qm", "change")
+
+    changed = lanes.changed_frontend_source_files("main", repo_root=tmp_path)
+    assert changed == [
+        "src/components/Foo.tsx",
+        "src/components/Helper.ts",
+        "src/components/homeContinuation.fixture.ts",
+        "src/components/homeContinuation.ts",
+        "src/lib.ts",
+        "src/lib/index.ts",
+        "vite.config.ts",
+    ]
+    assert lanes.frontend_test_files_importing_sources(
+        ["src/components/Foo.tsx", "src/components/Helper.ts"], frontend_dir=frontend
+    ) == [
+        "src/components/Consumer.test.ts",
+        "src/components/Dynamic.test.ts",
+        "src/components/Foo.tabs.test.tsx",
+        "src/components/Foo.test.tsx",
+        "src/components/Mocked.test.ts",
+        "src/components/Raw.test.ts",
+        "src/components/__tests__/Foo.test.tsx",
+    ]
+    # Dotted basename matches .fixture.ts, not sibling homeContinuation.ts.
+    assert lanes.frontend_test_files_importing_sources(
+        ["src/components/homeContinuation.ts"], frontend_dir=frontend
+    ) == []
+    assert lanes.frontend_test_files_importing_sources(
+        ["src/components/homeContinuation.fixture.ts"], frontend_dir=frontend
+    ) == ["src/components/Dotted.test.ts"]
+    # Directory imports "." and ".." match index.ts, not sibling src/lib.ts.
+    assert lanes.frontend_test_files_importing_sources(["src/lib.ts"], frontend_dir=frontend) == []
+    assert lanes.frontend_test_files_importing_sources(["src/lib/index.ts"], frontend_dir=frontend) == [
+        "src/lib/BarrelSelf.test.ts",
+        "src/lib/sub/BarrelParent.test.ts",
+    ]
+    # Root-level source file matches root-level test.
+    assert lanes.frontend_test_files_importing_sources(["vite.config.ts"], frontend_dir=frontend) == [
+        "vite.proxy.test.ts"
+    ]
+
+
+def test_lane_stress_frontend_prioritizes_direct_tests_ahead_of_source_affected_tests(
+        tmp_path: Path, monkeypatch, capsys) -> None:
+    frontend = tmp_path / "frontend"
+    src = frontend / "src"
+    src.mkdir(parents=True)
+    (src / "direct.test.ts").write_text("x" * 200_000)         # 20s
+    (src / "small_affected.test.ts").write_text("x" * 10_000)  # 1s
+    (src / "big_affected.test.ts").write_text("x" * 1_000_000) # 100s
+    (frontend / "vite.config.ts").write_text("test: { testTimeout: 20000 }\n")
+
+    monkeypatch.setattr(lanes, "changed_frontend_test_files", lambda base: ["src/direct.test.ts"])
+    monkeypatch.setattr(lanes, "changed_frontend_source_files", lambda base: ["src/foo.ts"])
+    monkeypatch.setattr(
+        lanes, "frontend_test_files_importing_sources",
+        lambda sources, fe_dir: [
+            "src/direct.test.ts", "src/small_affected.test.ts", "src/big_affected.test.ts"
+        ],
+    )
+    calls: list[list[str]] = []
+    monkeypatch.setattr(lanes, "run_vitest", lambda command, *, cwd, timeout: calls.append(command) or 0)
+    monkeypatch.setattr(lanes, "cpu_contention", lambda factor: __import__("contextlib").nullcontext(0))
+
+    # runs=1, contention=0, budget=60s:
+    # direct: startup 8s + 20s = 28s (admitted FIRST)
+    # remaining: 32s; small_affected (include_startup=False): 1s (admitted)
+    # big_affected: 100s (skipped)
+    code = lanes.main(["stress-frontend", "--frontend-dir", str(frontend), "--base", "origin/develop",
+                       "--runs", "1", "--contention", "0", "--budget-minutes", "1", "--seed", "7"])
+    output = capsys.readouterr().out
+    assert code == 0
+    assert "direct changed frontend test file(s): src/direct.test.ts" in output
+    assert "changed frontend source file(s): src/foo.ts" in output
+    assert "NOT STRESSED frontend/src/big_affected.test.ts" in output
+    assert calls[0][-2:] == ["src/direct.test.ts", "src/small_affected.test.ts"]
 
 
 def test_stress_uses_the_shard_runner_split() -> None:

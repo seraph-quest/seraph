@@ -2,20 +2,43 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import sys
 from pathlib import Path
+from types import ModuleType
 from unittest.mock import patch
 
 import pytest
 
-_APPLE_EDGE_DIR = str(Path(__file__).resolve().parents[2] / "mcp-servers" / "apple-edge")
-if _APPLE_EDGE_DIR not in sys.path:
-    sys.path.insert(0, _APPLE_EDGE_DIR)
+_APPLE_EDGE_DIR = Path(__file__).resolve().parents[2] / "mcp-servers" / "apple-edge"
 
-import adapter as apple_adapter  # noqa: E402
-import server as apple_server  # noqa: E402
+
+def _load_apple_edge_modules() -> tuple[ModuleType, ModuleType]:
+    adapter_spec = importlib.util.spec_from_file_location("_p4_apple_edge_adapter", _APPLE_EDGE_DIR / "adapter.py")
+    assert adapter_spec is not None and adapter_spec.loader is not None
+    adapter_mod = importlib.util.module_from_spec(adapter_spec)
+    sys.modules["_p4_apple_edge_adapter"] = adapter_mod
+    adapter_spec.loader.exec_module(adapter_mod)
+
+    server_spec = importlib.util.spec_from_file_location("_p4_apple_edge_server", _APPLE_EDGE_DIR / "server.py")
+    assert server_spec is not None and server_spec.loader is not None
+    server_mod = importlib.util.module_from_spec(server_spec)
+    prior_adapter = sys.modules.get("adapter")
+    sys.modules["adapter"] = adapter_mod
+    sys.modules["_p4_apple_edge_server"] = server_mod
+    try:
+        server_spec.loader.exec_module(server_mod)
+    finally:
+        if prior_adapter is None:
+            sys.modules.pop("adapter", None)
+        else:
+            sys.modules["adapter"] = prior_adapter
+    return adapter_mod, server_mod
+
+
+apple_adapter, apple_server = _load_apple_edge_modules()
 
 
 def _make_fake_adapter() -> apple_adapter.FakeAppleEdgeAdapter:

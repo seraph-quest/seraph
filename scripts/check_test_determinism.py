@@ -17,6 +17,13 @@ child-script strings is not counted) and counts these hazards:
     This covers elapsed-time asserts and ``while now < deadline`` polls, and
     ``self.assertLess``-style methods or ``math.isclose`` given a clock value.
     ``is`` / ``is not`` checks are not comparisons of time.
+``short-deadline``
+    A real-time clock or ``datetime.now`` / ``utcnow`` / ``today`` call (or a
+    name assigned directly from one in the same scope) plus a positive literal
+    duration of at most ``SHORT_DEADLINE_SECONDS`` (5 s, or 5e9 ns for ``*_ns``
+    clocks) or a literal ``timedelta(...)`` with ``0 < total_seconds <= 5``,
+    including ``+=`` against such a tainted name.
+    Uses of ``fake_clock.*`` or arbitrary ``clock.*`` objects are not flagged.
 ``timeout-skip``
     ``pytest.skip(...)`` inside an ``except`` handler for a timeout.
 ``settings-assign``
@@ -60,9 +67,9 @@ raises a count, and refuses to write while any file fails to scan. A renamed
 file keeps its entry with ``--rename OLD NEW``; a split file needs its counts
 moved by hand. The only exemption is ``@pytest.mark.realtime(reason="...")``
 (keyword ``reason`` is required) as a decorator on the enclosing test function
-or class, or in the module's ``pytestmark``. It exempts only ``sleep`` and
-``clock-compare``: a real-time test still may not mutate ambient state, patch
-``get_session`` or spawn unowned processes.
+or class, or in the module's ``pytestmark``. It exempts only ``sleep``,
+``clock-compare``, and ``short-deadline``: a real-time test still may not
+mutate ambient state, patch ``get_session`` or spawn unowned processes.
 
 Clock seam (#1225): the production modules in ``CLOCK_SEAM_MODULES`` read time
 and wait on timers only through ``src.utils.clock.get_clock()``. In them, any
@@ -85,6 +92,7 @@ import re
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 
 
@@ -97,6 +105,7 @@ SUPPORT_PACKAGE = "support"
 CATEGORIES = (
     "sleep",
     "clock-compare",
+    "short-deadline",
     "timeout-skip",
     "settings-assign",
     "environ-assign",
@@ -107,12 +116,16 @@ CATEGORIES = (
 SUPPORT_EXEMPT = frozenset({"get-session-patch", "popen"})
 # The browser runtime's lookup of one of its own browser sessions (#1241).
 NOT_THE_DATABASE = frozenset({"src.api.browser.browser_session_runtime.get_session"})
-REALTIME_EXEMPT = frozenset({"sleep", "clock-compare"})
+REALTIME_EXEMPT = frozenset({"sleep", "clock-compare", "short-deadline"})
 _REAL_TIME = ("Synchronise on a cause (event, gate, notification) instead, or mark a test that must "
               "use real time with @pytest.mark.realtime(reason=...).")
 REMEDY = {
     "sleep": _REAL_TIME,
     "clock-compare": "Assert the outcome or causal order, not elapsed time. " + _REAL_TIME,
+    "short-deadline": (
+        "Avoid short wall-clock deadlines (<= 5 s) against real time; use fake_clock or a generous "
+        "liveness bound, or synchronize on a cause. " + _REAL_TIME
+    ),
     "timeout-skip": "A slow host must not turn a proof into a skip; fail with a diagnostic instead.",
     "settings-assign": "Use monkeypatch.setattr so the setting is restored.",
     "environ-assign": "Use monkeypatch.setenv / delenv so the environment is restored.",
@@ -125,6 +138,20 @@ REMEDY = {
 CLOCK_FUNCTIONS = frozenset(
     {"time", "time_ns", "monotonic", "monotonic_ns", "perf_counter", "perf_counter_ns"}
 )
+NS_CLOCK_FUNCTIONS = frozenset({"time_ns", "monotonic_ns", "perf_counter_ns"})
+SHORT_DEADLINE_SECONDS = 5.0
+SHORT_DEADLINE_NS = int(SHORT_DEADLINE_SECONDS * 1_000_000_000)
+DATETIME_NOW_CALLS = frozenset(
+    {
+        "datetime.datetime.now",
+        "datetime.datetime.utcnow",
+        "datetime.datetime.today",
+        "datetime.now",
+        "datetime.utcnow",
+        "datetime.today",
+    }
+)
+TIMEDELTA_POSITIONAL_ARGS = ("days", "seconds", "microseconds", "milliseconds", "minutes", "hours", "weeks")
 CLOCK_WRAPPERS = frozenset({"min", "max", "round", "abs", "int", "float"})
 LOOP_ACCESSORS = frozenset({"get_running_loop", "get_event_loop"})
 PATCH_CALLS = frozenset(
@@ -576,6 +603,9 @@ class Scanner(ast.NodeVisitor):
         self.realtime_markers = 0
         self.handler_stack: list[bool] = []
         self.tainted_stack: list[set[str]] = [self._tainted(tree.body)]
+        # Each frame is (tainted_map, is_class_body). Class bodies do not act as
+        # enclosing scopes for methods defined inside them.
+        self.now_tainted_stack: list[tuple[dict[str, bool], bool]] = [(self._now_tainted(tree.body), False)]
         self.module_exempt = self._module_exempt(tree)
 
     # -- exemption -----------------------------------------------------------------
@@ -639,13 +669,41 @@ class Scanner(ast.NodeVisitor):
         exempt = any([self._check_marker(node, decorator) for decorator in node.decorator_list])
         if exempt:
             self.exempt_depth += 1
+        # Evaluate decorators, bases, defaults, and annotations in the enclosing scope.
+        for field_name, value in ast.iter_fields(node):
+            if field_name == "body":
+                continue
+            for child in value if isinstance(value, list) else [value]:
+                if isinstance(child, ast.AST):
+                    self.visit(child)
         is_function = not isinstance(node, ast.ClassDef)
         if is_function:
             inherited = self.tainted_stack[-1]
             self.tainted_stack.append(inherited | self._tainted(node.body, inherited))
+            arguments = node.args
+            parameters = {
+                param.arg
+                for param in (
+                    *arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs,
+                    arguments.vararg, arguments.kwarg,
+                )
+                if param is not None
+            }
+            # Skip class frames: methods do not lexically close over class-body bindings.
+            enclosing_now = next(
+                frame for frame, is_class in reversed(self.now_tainted_stack) if not is_class
+            )
+            inherited_now = {name: is_ns for name, is_ns in enclosing_now.items()
+                             if name not in parameters}
+            self.now_tainted_stack.append((self._now_tainted(node.body, inherited_now), False))
+        else:
+            class_now = self._now_tainted(node.body, self.now_tainted_stack[-1][0])
+            self.now_tainted_stack.append((class_now, True))
         self.handler_stack.append(False)
-        self.generic_visit(node)
+        for statement in node.body:
+            self.visit(statement)
         self.handler_stack.pop()
+        self.now_tainted_stack.pop()
         if is_function:
             self.tainted_stack.pop()
         if exempt:
@@ -682,6 +740,121 @@ class Scanner(ast.NodeVisitor):
             accessor = dotted(func.value.func) or ""
             return accessor.rpartition(".")[2] in LOOP_ACCESSORS
         return False
+
+    def _is_ns_clock_read(self, node: ast.AST) -> bool:
+        if not isinstance(node, ast.Call):
+            return False
+        name = self.imports.name_of(node.func)
+        if name is None:
+            return False
+        module, _, function = name.rpartition(".")
+        return module == "time" and function in NS_CLOCK_FUNCTIONS
+
+    def _is_realtime_clock_or_now(self, node: ast.AST) -> bool:
+        """Direct real-time clock or ``datetime.now`` / ``utcnow`` / ``today`` call."""
+        if self.is_clock_read(node):
+            return True
+        if not isinstance(node, ast.Call):
+            return False
+        name = self.imports.name_of(node.func)
+        return name in DATETIME_NOW_CALLS
+
+    @staticmethod
+    def _literal_number(node: ast.AST) -> int | float | None:
+        if isinstance(node, ast.Constant) and not isinstance(node.value, bool) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            operand = Scanner._literal_number(node.operand)
+            if operand is not None:
+                return operand if isinstance(node.op, ast.UAdd) else -operand
+        return None
+
+    def _short_positive_seconds(self, node: ast.AST, *, ns: bool = False) -> bool:
+        """True when ``node`` is a literal duration in ``(0, SHORT_DEADLINE_SECONDS]``."""
+        number = self._literal_number(node)
+        if number is not None:
+            limit = SHORT_DEADLINE_NS if ns else SHORT_DEADLINE_SECONDS
+            return 0 < number <= limit
+        if ns or not isinstance(node, ast.Call):
+            return False
+        if self.imports.name_of(node.func) not in {"datetime.timedelta", "timedelta"}:
+            return False
+        if len(node.args) > len(TIMEDELTA_POSITIONAL_ARGS):
+            return False
+        kwargs: dict[str, int | float] = {}
+        for index, arg in enumerate(node.args):
+            value = self._literal_number(arg)
+            if value is None:
+                return False
+            kwargs[TIMEDELTA_POSITIONAL_ARGS[index]] = value
+        for keyword in node.keywords:
+            if keyword.arg is None or keyword.arg not in TIMEDELTA_POSITIONAL_ARGS or keyword.arg in kwargs:
+                return False
+            value = self._literal_number(keyword.value)
+            if value is None:
+                return False
+            kwargs[keyword.arg] = value
+        if not kwargs:
+            return False
+        try:
+            total = timedelta(**kwargs).total_seconds()
+        except OverflowError:
+            return False
+        return 0 < total <= SHORT_DEADLINE_SECONDS
+
+    def _now_tainted(self, body: list[ast.stmt], inherited: dict[str, bool] | None = None) -> dict[str, bool]:
+        """Names assigned directly from a bare real-time clock or ``datetime.now``-style call.
+
+        Returns ``{name: is_nanoseconds}``. Derived expressions like
+        ``deadline - now`` or ``max(0, d - now)`` are deliberately excluded.
+        Uses ``_scope_nodes`` so nested function/class/lambda bodies never leak,
+        and treats any binding in this scope (Store/Del, imports, defs, except
+        handlers, match captures) as shadowing an inherited realtime binding.
+        """
+        tainted: dict[str, bool] = {}
+        local_assigned: set[str] = set()
+        for node in _scope_nodes(body):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                local_assigned.add(node.id)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                local_assigned.update((alias.asname or alias.name).partition(".")[0] for alias in node.names)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                local_assigned.add(node.name)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                local_assigned.add(node.name)
+            elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+                local_assigned.add(node.name)
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                local_assigned.add(node.rest)
+
+            if isinstance(node, ast.Assign):
+                targets, value = node.targets, node.value
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                targets, value = [node.target], node.value
+            elif isinstance(node, ast.NamedExpr):
+                targets, value = [node.target], node.value
+            else:
+                continue
+            if not self._is_realtime_clock_or_now(value):
+                continue
+            is_ns = self._is_ns_clock_read(value)
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    tainted[target.id] = is_ns
+        merged = {name: is_ns for name, is_ns in (inherited or {}).items() if name not in local_assigned}
+        merged.update(tainted)
+        return merged
+
+    def _now_operand_kind(self, node: ast.AST) -> str | None:
+        """Return ``"ns"``, ``"s"``, or ``None`` if ``node`` is a real-time clock/now operand."""
+        if self._is_ns_clock_read(node):
+            return "ns"
+        if self._is_realtime_clock_or_now(node):
+            return "s"
+        current_now = self.now_tainted_stack[-1][0]
+        if isinstance(node, ast.Name) and node.id in current_now:
+            return "ns" if current_now[node.id] else "s"
+        return None
 
     def reads_clock(self, node: ast.AST, tainted: set[str]) -> bool:
         """Whether ``node`` is a clock-valued expression.
@@ -803,6 +976,17 @@ class Scanner(ast.NodeVisitor):
             self.record(node, "clock-compare")
         self.generic_visit(node)
 
+    def visit_BinOp(self, node: ast.BinOp) -> None:
+        if isinstance(node.op, ast.Add):
+            left_kind = self._now_operand_kind(node.left)
+            right_kind = self._now_operand_kind(node.right)
+            if (
+                (left_kind is not None and self._short_positive_seconds(node.right, ns=left_kind == "ns"))
+                or (right_kind is not None and self._short_positive_seconds(node.left, ns=right_kind == "ns"))
+            ):
+                self.record(node, "short-deadline")
+        self.generic_visit(node)
+
     def _check_targets(self, targets: list[ast.AST], node: ast.AST) -> None:
         for target in targets:
             if self.imports.name_of(target) == "os.environ":
@@ -830,6 +1014,10 @@ class Scanner(ast.NodeVisitor):
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         self._check_targets([node.target], node)
+        if isinstance(node.op, ast.Add):
+            target_kind = self._now_operand_kind(node.target)
+            if target_kind is not None and self._short_positive_seconds(node.value, ns=target_kind == "ns"):
+                self.record(node, "short-deadline")
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:

@@ -516,7 +516,8 @@ async def bind_invocation(db, *, method: str, native_branch: str = "base", goal_
     host_package_digest = host_composition_digest = None
     if reviewed_composition is not None:
         from .composition import ReviewedComposition
-        if type(reviewed_composition) is not ReviewedComposition:
+        from .native_host import NativeReviewedComposition
+        if type(reviewed_composition) not in (ReviewedComposition, NativeReviewedComposition):
             raise CompositionBindingError("composition_reviewed_host_required")
         host_package_digest = reviewed_composition.package_digest
         host_composition_digest = reviewed_composition.composition_digest

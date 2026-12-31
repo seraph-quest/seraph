@@ -414,4 +414,72 @@ describe("ModelConfigSection", () => {
     expect(ownTab.getAttribute("aria-selected")).toBe("true");
     expect(ownTab.getAttribute("tabindex")).toBe("0");
   });
+
+  it("supports NEAR vision/embedding slots, allow_outdated_tcb toggle, and amber disclosure banner", async () => {
+    const calls: Array<{ path: string; method: string; body?: string }> = [];
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      calls.push({ path, method, body: typeof init?.body === "string" ? init.body : undefined });
+      return jsonResp({
+        configuration_status: "ready",
+        egress_revision: 12,
+        near_tee: {
+          configured: true,
+          key_present: true,
+          tcb_status: "OutOfDate",
+          tee_verified: false,
+          amber_disclosure: "NEAR reports out-of-date security firmware; admitted via operator override (tee_verified=false).",
+          allowlist: {
+            text: ["z-ai/glm-5.3-flash"],
+            vision: ["Qwen/Qwen3-VL-30B-A3B-Instruct"],
+            embedding: ["Qwen/Qwen3-Embedding-0.6B"],
+          },
+          slots: {
+            text: {
+              model_id: "z-ai/glm-5.3-flash",
+              enabled: true,
+              allow_outdated_tcb: false,
+              tcb_status: "OutOfDate",
+              tee_verified: false,
+              status: "ready",
+            },
+            vision: null,
+            embedding: null,
+          },
+        },
+      });
+    });
+
+    render(<ModelConfigSection bridge={makeBridge(apiFetch)} />);
+    await waitFor(() => expect(screen.getByTestId("model-provider-tab-near")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("model-provider-tab-near"));
+
+    const banner = await screen.findByTestId("near-outdated-tcb-banner");
+    expect(banner.textContent).toContain("tee_verified=false");
+    expect(banner.textContent).toContain("OutOfDate");
+
+    // Toggle allow_outdated_tcb and save text slot
+    fireEvent.click(screen.getByTestId("near-allow-outdated-tcb-toggle"));
+    fireEvent.click(screen.getByLabelText("Confirm NEAR plaintext disclosure"));
+    fireEvent.click(screen.getByRole("button", { name: /Save NEAR Text Slot/i }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "PUT").length).toBe(1));
+    const textSave = JSON.parse(calls.filter((c) => c.method === "PUT")[0]!.body!);
+    expect(textSave.near_tee.slots.text.allow_outdated_tcb).toBe(true);
+
+    // Save vision slot with screenshot_plaintext_egress_acknowledged
+    fireEvent.click(screen.getByLabelText("Confirm NEAR screenshot plaintext disclosure"));
+    fireEvent.click(screen.getByRole("button", { name: /Save NEAR Vision Slot/i }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "PUT").length).toBe(2));
+    const visionSave = JSON.parse(calls.filter((c) => c.method === "PUT")[1]!.body!);
+    expect(visionSave.near_tee.slots.vision.model_id).toBe("Qwen/Qwen3-VL-30B-A3B-Instruct");
+    expect(visionSave.near_tee.slots.vision.screenshot_plaintext_egress_acknowledged).toBe(true);
+
+    // Save embedding slot with plaintext_provider_egress_acknowledged
+    fireEvent.click(screen.getByLabelText("Confirm NEAR embedding plaintext disclosure"));
+    fireEvent.click(screen.getByRole("button", { name: /Save NEAR Embedding Slot/i }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "PUT").length).toBe(3));
+    const embSave = JSON.parse(calls.filter((c) => c.method === "PUT")[2]!.body!);
+    expect(embSave.near_tee.slots.embedding.model_id).toBe("Qwen/Qwen3-Embedding-0.6B");
+    expect(embSave.near_tee.slots.embedding.plaintext_provider_egress_acknowledged).toBe(true);
+  });
 });

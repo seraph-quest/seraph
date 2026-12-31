@@ -19,12 +19,9 @@
 #![cfg(target_os = "macos")]
 
 use std::ffi::{CStr, c_char, c_void};
-use std::io::Read;
-use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 use seraph_protocol::edge::{
     AccessibilityNode, AccessibilityTree, DesktopActionCmd, DesktopActionKind,
@@ -46,17 +43,17 @@ type CGEventRef = *mut c_void;
 type CGEventSourceRef = *const c_void;
 type CFIndex = isize;
 type CFTypeID = usize;
+type ObjCId = *mut c_void;
+type ObjCClass = *mut c_void;
+type ObjCSel = *const c_void;
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
 const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
-const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_AX_ERROR_SUCCESS: i32 = 0;
 
 const MAX_TREE_DEPTH: usize = 6;
 const MAX_TREE_NODES: usize = 256;
-const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(3);
-const OSASCRIPT_ABS_PATH: &str = "/usr/bin/osascript";
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -134,7 +131,66 @@ unsafe extern "C" {
         string_length: usize,
         unicode_string: *const u16,
     );
-    fn CGEventPost(tap: u32, event: CGEventRef);
+    fn CGEventPostToPid(pid: i32, event: CGEventRef);
+}
+
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
+
+#[link(name = "objc", kind = "dylib")]
+unsafe extern "C" {
+    fn objc_getClass(name: *const c_char) -> ObjCClass;
+    fn sel_registerName(name: *const c_char) -> ObjCSel;
+    fn objc_msgSend();
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
+}
+
+/// RAII Objective-C autorelease pool for worker-thread AppKit lookups.
+struct AutoreleasePool(*mut c_void);
+
+impl AutoreleasePool {
+    fn new() -> Self {
+        // SAFETY: Balances with `objc_autoreleasePoolPop` in `Drop` on the same thread.
+        Self(unsafe { objc_autoreleasePoolPush() })
+    }
+}
+
+impl Drop for AutoreleasePool {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Pops the exact pool token pushed by `AutoreleasePool::new`.
+            unsafe { objc_autoreleasePoolPop(self.0) };
+        }
+    }
+}
+
+#[inline]
+unsafe fn msg_send_0_id(target: ObjCId, sel: ObjCSel) -> ObjCId {
+    let f: unsafe extern "C" fn(ObjCId, ObjCSel) -> ObjCId =
+        unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+    unsafe { f(target, sel) }
+}
+
+#[inline]
+unsafe fn msg_send_1_cf_array(target: ObjCId, sel: ObjCSel, arg: CFStringRef) -> CFArrayRef {
+    let f: unsafe extern "C" fn(ObjCId, ObjCSel, CFStringRef) -> CFArrayRef =
+        unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+    unsafe { f(target, sel, arg) }
+}
+
+#[inline]
+unsafe fn msg_send_0_i32(target: ObjCId, sel: ObjCSel) -> i32 {
+    let f: unsafe extern "C" fn(ObjCId, ObjCSel) -> i32 =
+        unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+    unsafe { f(target, sel) }
+}
+
+#[inline]
+unsafe fn msg_send_0_i8(target: ObjCId, sel: ObjCSel) -> i8 {
+    let f: unsafe extern "C" fn(ObjCId, ObjCSel) -> i8 =
+        unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+    unsafe { f(target, sel) }
 }
 
 /// RAII wrapper owning a CoreFoundation / AXUIElement reference.
@@ -431,10 +487,16 @@ fn focused_ax_application_pid() -> Result<i32, DesktopError> {
     Ok(pid)
 }
 
-fn post_unicode_char(ch: char) -> Result<(), DesktopError> {
+fn post_unicode_char(target_pid: i32, ch: char) -> Result<(), DesktopError> {
+    if target_pid <= 0 {
+        return Err(DesktopError::DriverFailure(
+            "invalid target_pid for CGEventPostToPid".to_string(),
+        ));
+    }
     let mut utf16 = [0u16; 2];
     let encoded = ch.encode_utf16(&mut utf16);
-    // SAFETY: CoreGraphics creates owned keyboard events; we set valid UTF-16 buffer, post, and release.
+    // SAFETY: CoreGraphics creates owned keyboard events; we set valid UTF-16 buffer,
+    // post strictly to the verified `target_pid` (never global HID tap), and release.
     unsafe {
         let down = CGEventCreateKeyboardEvent(ptr::null(), 0, true);
         if down.is_null() {
@@ -444,7 +506,7 @@ fn post_unicode_char(ch: char) -> Result<(), DesktopError> {
         }
         let down_guard = CfOwned::from_owned(down.cast::<c_void>());
         CGEventKeyboardSetUnicodeString(down, encoded.len(), encoded.as_ptr());
-        CGEventPost(K_CG_HID_EVENT_TAP, down);
+        CGEventPostToPid(target_pid, down);
         drop(down_guard);
 
         let up = CGEventCreateKeyboardEvent(ptr::null(), 0, false);
@@ -455,7 +517,7 @@ fn post_unicode_char(ch: char) -> Result<(), DesktopError> {
         }
         let up_guard = CfOwned::from_owned(up.cast::<c_void>());
         CGEventKeyboardSetUnicodeString(up, encoded.len(), encoded.as_ptr());
-        CGEventPost(K_CG_HID_EVENT_TAP, up);
+        CGEventPostToPid(target_pid, up);
         drop(up_guard);
     }
     Ok(())
@@ -467,91 +529,80 @@ pub fn is_accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
-fn run_command_with_timeout(
-    bin_abs_path: &str,
-    args: &[&str],
-    timeout: Duration,
-) -> Result<String, DesktopError> {
-    let mut child = Command::new(bin_abs_path)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| DesktopError::DriverFailure(format!("failed spawning {bin_abs_path}: {e}")))?;
+/// Pure in-process `NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier` lookup.
+fn query_frontmost_bundle_id() -> Result<String, DesktopError> {
+    let _pool = AutoreleasePool::new();
+    // SAFETY: Standard AppKit `NSWorkspace` / `NSRunningApplication` selectors via ObjC runtime.
+    let bundle_id = unsafe {
+        let ws_cls = objc_getClass(c"NSWorkspace".as_ptr());
+        if ws_cls.is_null() {
+            return Err(DesktopError::DriverFailure(
+                "NSWorkspace class unavailable".to_string(),
+            ));
+        }
+        let ws = msg_send_0_id(ws_cls, sel_registerName(c"sharedWorkspace".as_ptr()));
+        if ws.is_null() {
+            return Err(DesktopError::DriverFailure(
+                "NSWorkspace.sharedWorkspace returned nil".to_string(),
+            ));
+        }
+        let app = msg_send_0_id(ws, sel_registerName(c"frontmostApplication".as_ptr()));
+        if app.is_null() {
+            return Err(DesktopError::DriverFailure(
+                "no frontmost NSRunningApplication".to_string(),
+            ));
+        }
+        let ns_bundle_id = msg_send_0_id(app, sel_registerName(c"bundleIdentifier".as_ptr()));
+        cf_to_string(ns_bundle_id.cast_const())
+    };
+    match bundle_id.filter(|s| !s.is_empty()) {
+        Some(id) => Ok(id),
+        None => Err(DesktopError::DriverFailure(
+            "frontmost application has no bundle identifier".to_string(),
+        )),
+    }
+}
 
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut stdout_buf = Vec::new();
-                if let Some(out) = child.stdout.take() {
-                    let _ = out.take(16_384).read_to_end(&mut stdout_buf);
-                }
-                if !status.success() {
-                    return Err(DesktopError::DriverFailure(format!(
-                        "{bin_abs_path} exited with {status}"
-                    )));
-                }
-                return Ok(String::from_utf8_lossy(&stdout_buf).trim().to_string());
+/// Pure in-process `NSRunningApplication.runningApplicationsWithBundleIdentifier:` lookup.
+fn resolve_bundle_pid(app_id: &str) -> Result<i32, DesktopError> {
+    let _pool = AutoreleasePool::new();
+    let cf_bundle_id =
+        cf_string(app_id).ok_or_else(|| DesktopError::AppNotFound(app_id.to_string()))?;
+    // SAFETY: Standard AppKit `NSRunningApplication` class/instance selectors; returned NSArray is
+    // toll-free bridged to `CFArrayRef` and verified via `CFGetTypeID` before indexing.
+    unsafe {
+        let app_cls = objc_getClass(c"NSRunningApplication".as_ptr());
+        if app_cls.is_null() {
+            return Err(DesktopError::DriverFailure(
+                "NSRunningApplication class unavailable".to_string(),
+            ));
+        }
+        let apps = msg_send_1_cf_array(
+            app_cls,
+            sel_registerName(c"runningApplicationsWithBundleIdentifier:".as_ptr()),
+            cf_bundle_id.as_ptr(),
+        );
+        if apps.is_null() || CFGetTypeID(apps) != CFArrayGetTypeID() {
+            return Err(DesktopError::AppNotFound(app_id.to_string()));
+        }
+        let sel_terminated = sel_registerName(c"isTerminated".as_ptr());
+        let sel_pid = sel_registerName(c"processIdentifier".as_ptr());
+        let count = CFArrayGetCount(apps).max(0);
+        for idx in 0..count {
+            let item = CFArrayGetValueAtIndex(apps, idx).cast_mut();
+            if item.is_null() {
+                continue;
             }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(DesktopError::DriverFailure(format!(
-                        "{bin_abs_path} timed out after {}ms",
-                        timeout.as_millis()
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(10));
+            if msg_send_0_i8(item, sel_terminated) != 0 {
+                continue;
             }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(DesktopError::DriverFailure(format!(
-                    "waiting on {bin_abs_path} failed: {e}"
-                )));
+            let pid = msg_send_0_i32(item, sel_pid);
+            if pid > 0 {
+                return Ok(pid);
             }
         }
     }
-}
-
-fn query_frontmost_bundle_id() -> Result<String, DesktopError> {
-    let bundle_id = run_command_with_timeout(
-        OSASCRIPT_ABS_PATH,
-        &[
-            "-e",
-            "tell application \"System Events\" to get bundle identifier of first application process whose frontmost is true",
-        ],
-        SUBPROCESS_TIMEOUT,
-    )?;
-    if bundle_id.is_empty() || bundle_id == "missing value" {
-        return Err(DesktopError::DriverFailure(
-            "frontmost application has no bundle identifier".to_string(),
-        ));
-    }
-    Ok(bundle_id)
-}
-
-fn resolve_bundle_pid(app_id: &str) -> Result<i32, DesktopError> {
-    let raw = run_command_with_timeout(
-        OSASCRIPT_ABS_PATH,
-        &[
-            "-e",
-            "on run argv",
-            "-e",
-            "tell application \"System Events\" to get unix id of first application process whose bundle identifier is (item 1 of argv)",
-            "-e",
-            "end run",
-            "--",
-            app_id,
-        ],
-        SUBPROCESS_TIMEOUT,
-    )
-    .map_err(|_| DesktopError::AppNotFound(app_id.to_string()))?;
-    raw.parse::<i32>()
-        .map_err(|_| DesktopError::AppNotFound(app_id.to_string()))
+    Err(DesktopError::AppNotFound(app_id.to_string()))
 }
 
 fn verify_and_focus_native_element(
@@ -617,6 +668,7 @@ fn verify_and_focus_native_element(
 type TrustChecker = Arc<dyn Fn() -> bool + Send + Sync>;
 type FrontmostProvider = Arc<dyn Fn() -> Result<String, DesktopError> + Send + Sync>;
 type KeystrokeEmitter = Arc<dyn Fn(char) -> Result<(), DesktopError> + Send + Sync>;
+type PidKeystrokeEmitter = Arc<dyn Fn(i32, char) -> Result<(), DesktopError> + Send + Sync>;
 type ElementFocusVerifier = Arc<dyn Fn(&str, &str) -> Result<Option<i32>, DesktopError> + Send + Sync>;
 
 pub struct MacOsAccessibilityDriver {
@@ -624,7 +676,7 @@ pub struct MacOsAccessibilityDriver {
     revoked: Arc<AtomicBool>,
     trust_checker: TrustChecker,
     frontmost_provider: FrontmostProvider,
-    keystroke_emitter: KeystrokeEmitter,
+    keystroke_emitter: PidKeystrokeEmitter,
     element_focus_verifier: ElementFocusVerifier,
     use_native_pid_guard: bool,
 }
@@ -675,7 +727,7 @@ impl MacOsAccessibilityDriver {
             revoked: Arc::new(AtomicBool::new(false)),
             trust_checker,
             frontmost_provider,
-            keystroke_emitter,
+            keystroke_emitter: Arc::new(move |_pid, ch| keystroke_emitter(ch)),
             element_focus_verifier,
             use_native_pid_guard: false,
         }
@@ -859,7 +911,7 @@ impl DesktopAccessibilityDriver for MacOsAccessibilityDriver {
                                 Ok(format!("pid:{active_pid}"))
                             }
                         },
-                        |ch| emitter(ch),
+                        |ch| emitter(expected_pid, ch),
                     )?
                 } else {
                     type_text_with_focus_guard(
@@ -867,7 +919,7 @@ impl DesktopAccessibilityDriver for MacOsAccessibilityDriver {
                         &req.text,
                         &self.revoked,
                         || self.active_frontmost_app(),
-                        |ch| emitter(ch),
+                        |ch| emitter(target_pid.unwrap_or(0), ch),
                     )?
                 };
 
@@ -1064,5 +1116,14 @@ mod tests {
             driver.perform_action(&revoked_cmd).unwrap_err().code(),
             "kill_switch_revoked"
         );
+    }
+
+    #[test]
+    fn native_bundle_lookup_returns_app_not_found_for_missing_bundle_and_rejects_bad_pid() {
+        let err = resolve_bundle_pid("quest.seraph.nonexistent.bundle.id.test").unwrap_err();
+        assert_eq!(err.code(), "app_not_found");
+
+        let pid_err = post_unicode_char(0, 'x').unwrap_err();
+        assert_eq!(pid_err.code(), "driver_failure");
     }
 }

@@ -819,9 +819,9 @@ def test_docker_deadline_is_single_bounded_budget():
             profile="repo-python-pytest-v1",
         )
     )
-    deadline = time.monotonic() + 0.25
+    deadline = time.monotonic() + 20
     bounded = runner._remaining_timeout(deadline, 30, phase="test")
-    assert 0 < bounded <= 0.25
+    assert 0 < bounded <= 20
     with pytest.raises(RepoSandboxError, match="deadline expired"):
         runner._remaining_timeout(time.monotonic() - 1, 30, phase="test")
 

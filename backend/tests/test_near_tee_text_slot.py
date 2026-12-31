@@ -8,6 +8,7 @@ other destination (OpenRouter included).
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 from dataclasses import replace
 import json
 import time
@@ -40,6 +41,7 @@ from src.model_fabric.near_tee_catalog import (
 from src.vault.repository import vault_repository
 from tests.model_fabric_support import keyless_openrouter, model_fabric_workspace  # noqa: F401
 from tests.support.brokers import use_inference_broker
+from tests.support.clock import use_fake_clock
 from tests.support.http_clients import async_client_with_transport
 
 
@@ -679,17 +681,22 @@ async def test_lease_granted_too_late_is_a_never_contacted_denial(client, model_
     near, operator = await _ready_slot(client, monkeypatch)
     tokens = set_runtime_context(operator.session_id, "high_risk", trust_principal=operator.principal)
     original = near_tee.prepare_near_tee_call
+    running = ExitStack()
 
     async def late_admission(**kwargs):
         call = await original(**kwargs)
         # Preflight passed with a full window; by the time the lease is
-        # granted under one second remains for the request itself.
-        return replace(call, context=replace(call.context, deadline_at=time.time() + 0.5))
+        # granted under one second remains for the request itself. Hold the
+        # clock seam ahead of real wall time so inference_accounting's
+        # datetime.now() checks cannot expire the 0.5s window under CPU load.
+        clock = running.enter_context(use_fake_clock(start=time.time() + 600))
+        return replace(call, context=replace(call.context, deadline_at=clock.time() + 0.5))
     try:
         monkeypatch.setattr(near_tee, "prepare_near_tee_call", late_admission)
         before = len(near.requests)
-        with pytest.raises(Exception) as denied:
-            await _report_call(operator)()
+        with running:
+            with pytest.raises(Exception) as denied:
+                await _report_call(operator)()
         assert "near_tee_deadline_insufficient" in repr(denied.value) + repr(denied.value.__cause__)
         assert len(near.requests) == before  # no bytes left for NEAR
         snapshot = await durable_job_repository.inference_accounting_snapshot()

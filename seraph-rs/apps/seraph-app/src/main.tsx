@@ -1,6 +1,7 @@
-import { StrictMode, useCallback, useEffect, useMemo, useState } from "react";
+import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
+  RpgView,
   SeraphPixelApp,
   SettingsDrawer,
   SettingsSection,
@@ -18,11 +19,25 @@ function DesktopRoot() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(SettingsSection.General);
   const [settingsFocusTarget, setSettingsFocusTarget] = useState<string | null>(null);
+  const [requestedView, setRequestedView] = useState<{ view: RpgView; token: number } | null>(null);
+  const [requestedSetupOpenToken, setRequestedSetupOpenToken] = useState(0);
+  const navTokenRef = useRef(0);
 
   const handleOpenSettings = useCallback((section?: string, focusTarget?: string) => {
     setSettingsSection(normalizeSettingsDrawerTab(section));
     setSettingsFocusTarget(focusTarget ?? null);
     setSettingsOpen(true);
+  }, []);
+
+  const handleOpenSetup = useCallback(() => {
+    setSettingsOpen(false);
+    setRequestedSetupOpenToken((n) => n + 1);
+  }, []);
+
+  const handleOpenArmory = useCallback(() => {
+    setSettingsOpen(false);
+    navTokenRef.current += 1;
+    setRequestedView({ view: RpgView.Armory, token: navTokenRef.current });
   }, []);
 
   const { bridge, dispose } = useMemo(
@@ -47,7 +62,12 @@ function DesktopRoot() {
 
   return (
     <>
-      <SeraphPixelApp bridge={bridge} mode={mode} />
+      <SeraphPixelApp
+        bridge={bridge}
+        mode={mode}
+        requestedView={requestedView}
+        requestedSetupOpenToken={requestedSetupOpenToken}
+      />
       {mode === "console" && settingsOpen ? (
         <div className="px-root" style={{ backgroundColor: "transparent" }}>
           <SettingsDrawer
@@ -63,6 +83,8 @@ function DesktopRoot() {
               setSettingsFocusTarget(null);
               setSettingsOpen(false);
             }}
+            onOpenSetup={handleOpenSetup}
+            onOpenArmory={handleOpenArmory}
           />
         </div>
       ) : null}

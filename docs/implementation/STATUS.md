@@ -69,7 +69,7 @@ until operator testing.
 The 2026-12-20 architectural amendments (D1–D4) and core capabilities are implemented on `develop` with isolated deterministic tests; each item below states whether it is **Shipped** or **Partial** and names its remaining unwired, external, or hardware boundaries:
 - **D1 concurrent remote inference, local GPU preemption, CPU ONNX embeddings & prompt-cache prefix ([ADR-002](./decisions/002-one-gpu-serial-priority-scheduling.md), `#1673`, `#1714` — Shipped):** `CONCURRENT_REMOTE` bounded concurrency (`max_inflight` 1..8, default `4`, dedicated `interactive_reserve` default `1`, per-slot blocked isolation) for `near_tee` remote slots; `SERIAL_LOCAL_GPU` (`max_inflight=1` + cooperative preemption of background jobs for interactive turns, wired across `own_server` and observer paths in `#1714`) for `own_server` single-GPU local servers; opt-in `local_onnx` CPU embedding provider (`CPUExecutionProvider`, `0 MiB` VRAM, `dir_fd` `O_NOFOLLOW` + reviewed SHA-256 verification, deduplicated typed catalog in `#1714`, loud tamper refusal vs clean lexical FTS5 fallback); and cached static-to-volatile chat/WS prompt prefix with `mark_memory_tombstoned` invalidation.
 - **D2 packaging, one-line installer, `seraph-app` README & local model pack bootstrapper ([ADR-040](./decisions/040-operator-own-model-server.md), `#1323`, `#1478` README, `#1714` — Partial):** `scripts/install_local.sh` (one-line macOS/Linux installer with atomic `sqlite3.Connection.backup()` pre-upgrade backups, symlink refusal, `--venv-dir` XDG support, and `.env` preservation), `scripts/package_release.py` (deterministic tarball, AppImage `AppRun`, Homebrew `seraph.rb`, optional `.dmg`, `SHA256SUMS.txt`), `seraph-rs/apps/seraph-app/README.md` (Xcode + SideStore free-Apple-ID steps), and the ADR-040 D2 local model pack & `local_onnx` asset bootstrapper (`backend/src/model_fabric/local_model_pack.py`, `backend/src/api/local_model_pack.py`, `LocalModelPackCard.tsx` mounted in `SettingsDrawer.tsx` and `SetupWizardModal.tsx` in `#1714`). Default production catalog manifests carry `ManifestPinStatus.PENDING_REVIEW` (`binary_sha256`/`model_sha256`/`tokenizer_sha256`/`bundle_sha256` set to `None`) and fail closed (`409 manifest_digest_unpinned`) until real upstream digests are reviewed and pinned; live `hdiutil` and physical iPhone SideStore verification remain operator-only.
-- **D3 native Python + Rust composition host, MCP schema-drift detection & monolith decomposition ([ADR-026](./decisions/026-all-plugin-cordis-architecture.md), `#1520`, `#1553`, `#1622`, `#1713` — Partial):** `NativeCompositionHost` (`backend/src/runtime_plugins/native_host.py`, `RuntimeCompositionMode.NATIVE` default) eliminates Node.js / `runtime/cordis/dist` on default boot while retaining `seraph-trust` pins, DAG validation, fenced epochs, Tier 2 Rust descriptor projection, and `cordis_legacy` opt-in; `#1553` is complete with canonical SHA-256 MCP tool description/schema rug-pull drift detection + `POST /api/mcp/servers/{name}/tools/{tool_name}/reallow` (`409` TOCTOU guard, wired into `McpConnectorCard.tsx`); `backend/src/memory/repository.py` (`8,278 → 396` LOC) and `backend/src/work_board/dispatcher.py` (`13,359 → 2,634` LOC) are decomposed into `< 3,000`-LOC owners with `-655` mypy errors (`6,353 → 5,698`). Real per-domain readiness aggregation and connector manifest digest pinning (`#1713`, `b84eb6d0`) are merged on `develop`; physical deletion of the legacy `runtime/cordis/` directory remains deferred pending `cordis_legacy` retirement.
+- **D3 native Python + Rust composition host, MCP schema-drift detection & monolith decomposition ([ADR-026](./decisions/026-all-plugin-cordis-architecture.md), `#1520`, `#1553`, `#1622`, `#1713` — Partial):** `NativeCompositionHost` (`backend/src/runtime_plugins/native_host.py`, `RuntimeCompositionMode.NATIVE` default) eliminates Node.js / `runtime/cordis/dist` on default boot while retaining `seraph-trust` pins, DAG validation, fenced epochs, Tier 2 Rust descriptor projection, and `cordis_legacy` opt-in; `#1553` is complete with canonical SHA-256 MCP tool description/schema rug-pull drift detection + `POST /api/mcp/servers/{name}/tools/{tool_name}/reallow` (`409` TOCTOU guard, wired into `McpConnectorCard.tsx`); `backend/src/memory/repository.py` (`8,278 → 396` LOC) and `backend/src/work_board/dispatcher.py` (`13,359 → 2,634` LOC) were decomposed in `#1696` into `< 3,000`-LOC owners with `-655` mypy errors at that point-in-time snapshot (`6,353 → 5,698`; subsequent `#1520` decompositions / `#1521` removals lowered `scripts/typecheck_baseline.json` further — see the baseline file for the current total). Real per-domain readiness aggregation and connector manifest digest pinning (`#1713`, `b84eb6d0`) are merged on `develop`; physical deletion of the legacy `runtime/cordis/` directory remains deferred pending `cordis_legacy` retirement.
 - **D4 NEAR attestation, governed writes, `seraph-mcp-serve`, sandboxed execution, wiki/skills, desktop drivers & standing goals ([ADR-042](./decisions/042-near-deployment-attestation.md), [ADR-044](./decisions/044-session-low-risk-write-grants.md), [ADR-043](./decisions/043-repository-restart-recovery-by-kernel-proof.md) — Partial):**
   - **NEAR D4 attestation & plaintext SSE (`#1472` — Partial):** backend closed default-deny sensitive route classifier, operator-only `allow_outdated_tcb` on non-sensitive text slots (`tee_verified=false` + backend `amber_disclosure` contract field), `NearPinnedGatewayTransport` pre-write SPKI pinning, and `AttestedStreamController` incremental plaintext SSE streaming (`StreamVerificationState` `unverified_stream` → `receipt_verified`, retract/quarantine on terminal failure). Cockpit UI rendering of the amber banner and stream verification badges and live DCAP/NRAS activation remain pending under `#1472`.
   - **Governed Write Bus & `SESSION_LOW_RISK` (`#1683`, `#1675`, `#1717`, `#1719`, partial `#1676` — Partial):** accepted `ADR-044`, `SESSION_LOW_RISK` auto-expiring grants (`LOCAL_UNSENT_DRAFT`, `BOUNDED_LOCAL_NOTE_APPEND`) wired end to end across approvals API, `ApprovalTool`, `ActionApprovalCard.tsx`, and `SanctumView.tsx` (`#1717`), exact-digest `POST /api/approvals/{id}/approve`, Slack/M365 registration, app-level 422 `input` redaction, `QuietHoursPolicy`, and scheduled `connector_triage` background polling (`#1719`, `f5071f00`) are merged on `develop`.
@@ -255,11 +255,14 @@ no process listing or reading other processes' arguments, no IP network at
 all (every bind and connect `EPERM`; Unix sockets in the workspace or worker
 folder only), and teardown that finds double-forked `setsid` children by a
 per-launch sandbox token and freezes every member before killing them all.
-`start_process` is refused with
+`start_process` without loopback forwarding is refused with
 `process_isolation_unavailable:macos_listeners_not_supported`: Seatbelt
-cannot keep a listener on loopback only. Still missing: a backend-owned
-127.0.0.1 forwarder to Unix sockets in the worker folder, which would let
-macOS run background servers (the second #1129 change). Verified on one Mac
+cannot keep a listener on loopback only. The backend-owned
+`127.0.0.1` forwarder to Unix sockets in the worker folder
+(`backend/src/execution/macos_socket_forwarder.py`, `LOCAL_PEERPID` via
+`seatbelt_supervisor.is_member`, `#1684`) is now shipped for callers that
+request `forward_loopback=True` with an optional `forward_port` (defaults to
+`0`); plain `start_process` without forwarding remains refused. Verified on one Mac
 (macOS 26, Apple silicon); CI runs Linux only, so these tests skip there.
 Known limits: no memory limit, top-level files matched by path rather than
 inode, top-level names of `/` visible, and `sandbox-exec` is deprecated by
@@ -484,11 +487,11 @@ entered via `execute_native_connection_operation`). Only `gmail.send_reviewed_re
 has a production caller (`api/mail.py`); `gmail.read_message` and
 `calendar.read_events` have no production callers in `backend/src/`.
 `_execute_governed` defaults to `host = host or cordis_host` (`cordis_legacy`
-opt-in) and fails closed with `native_governed_host_unavailable` when
-`cordis_host` is not admitting (`NativeCompositionHost` has no `request_service`
-method); note the pre-existing `api/mail.py` defect where
-`execute_native_connection_operation` is called without `host=active_host` after
-checking `select_composition_host(override=cordis_host)`. Digests and
+opt-in) and fails closed with `native_governed_host_unavailable` when the host
+is not admitting, lacks a reviewed composition, or lacks a callable
+`request_service` method (such as `NativeCompositionHost`). `api/mail.py`
+applies the same guard before approving and forwards `host=active_host` into
+`execute_native_connection_operation` (`#1797`). Digests and
 non-content metadata (never mail or event text) are sealed in the governed job;
 labelled external-untrusted plaintext is handed off once in memory (and Cordis
 Gmail control artifacts purge on consent revocation or ended login, never on a
@@ -1582,11 +1585,10 @@ its writer still has filesystem-stall risk. The shared 4,096-row historical
 inventory ceiling fails closed; the sequential journey reaching a 4,097th
 historical row remains unexecuted and no eviction/recovery bypass is claimed.
 Partial because execution is Linux-only (`RLIMIT_AS` enforced; macOS refuses
-with `document_memory_limit_unsupported`), `.pptx`/slide generation is not part
-of `DocumentBuildSpec` (tracked separately in
-[#1320](https://github.com/seraph-quest/seraph/issues/1320)), and model
-composition and automatic iterative repair remain outside this local-only
-profile.
+with `document_memory_limit_unsupported`), and model composition and automatic
+iterative repair remain outside this local-only profile. The bounded `.pptx`
+slides deliverable (`DocumentBuildSpec.kind='slides'`) shipped separately in
+`#1320` / PR `#1800` (`2b2d5363`).
 
 ## Task conversation continuity
 

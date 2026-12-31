@@ -361,7 +361,9 @@ async def transition_domain(domain: str, target: str, *, host, actor: str, expec
 
 def _is_native_composition_host(host) -> bool:
     """Whether ``host`` is the ADR-026 D3 native Python + Rust host (#1622)."""
-    return getattr(host, "host_mode", None) == "native_python_rust"
+    from .native_host import CompositionHostKind
+
+    return getattr(host, "host_mode", None) == CompositionHostKind.NATIVE_PYTHON_RUST.value
 
 
 async def migrate_cordis_rows_for_native_host(host) -> list[dict]:
@@ -370,10 +372,12 @@ async def migrate_cordis_rows_for_native_host(host) -> list[dict]:
     Walks ``reversed(_MANIFEST)`` (dependents before prerequisites) so dependency
     ordering is respected, never touches pinned ``seraph-trust`` domains, defers
     retired workspaces (``PRAGMA user_version >= LEGACY_RETIRED_SCHEMA``) and
-    ``COACH_DOMAIN`` without mutating rows, checks ``_check_dependencies`` on
-    refreshed rows before every move, advances epochs monotonically through
-    ``_move(..., 'legacy', host)``, and records a ``runtime_composition_native_migration``
-    audit event per migrated or retired-deferred domain.
+    ``COACH_DOMAIN`` without mutating rows (``CoachSeam._decide()`` and
+    ``transition_domain`` do not yet support non-``cordis`` ownership for Coach),
+    checks ``_check_dependencies`` on refreshed rows before every move, advances
+    epochs monotonically through ``_move(..., 'legacy', host)``, and records a
+    ``runtime_composition_native_migration`` audit event per migrated or
+    retired-deferred domain.
     """
     from src.db.engine import get_session
     from src.workspace.lifecycle import lifecycle_fence_marker
@@ -420,6 +424,9 @@ async def migrate_cordis_rows_for_native_host(host) -> list[dict]:
                             })
                             continue
                         if entry.domain == COACH_DOMAIN:
+                            # CoachSeam._decide() and transition_domain currently require
+                            # owner_kind == "cordis"; keep COACH_DOMAIN honestly deferred
+                            # until native Coach ownership lands.
                             logger.warning(
                                 "Native migration for %s deferred: coach_requires_cordis",
                                 entry.domain,

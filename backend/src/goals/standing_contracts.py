@@ -461,6 +461,9 @@ class StandingGoalContract(BaseModel):
     started_at: datetime | None = None
     updated_at: datetime | None = None
     revision: int = Field(default=1, strict=True, ge=1)
+    last_observed_gate_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    auto_enqueue_subgoals: bool = False
+    max_tasks_per_day: int = Field(default=3, strict=True, ge=1, le=20)
     checkpoints: tuple[StandingGoalIterationRecord, ...] = Field(default=(), max_length=MAX_STANDING_ITERATIONS + 1)
 
     @field_validator("contract_id", "goal_id")
@@ -502,6 +505,8 @@ class StandingGoalCreateRequest(BaseModel):
     exit_gates: tuple[DeterministicExitGate, ...] = Field(min_length=1, max_length=16)
     max_iterations: int = Field(default=10, strict=True, ge=1, le=MAX_STANDING_ITERATIONS)
     max_wall_clock_seconds: int = Field(default=3600, strict=True, ge=1, le=7 * 86400)
+    auto_enqueue_subgoals: bool = False
+    max_tasks_per_day: int = Field(default=3, strict=True, ge=1, le=20)
 
 
 class StandingGoalEvaluateRequest(BaseModel):
@@ -1302,6 +1307,9 @@ class StandingGoalContractService:
                 started_at=now,
                 updated_at=now,
                 revision=1,
+                last_observed_gate_digest=None,
+                auto_enqueue_subgoals=request.auto_enqueue_subgoals,
+                max_tasks_per_day=request.max_tasks_per_day,
                 checkpoints=(),
             )
             envelope["standing_contracts"] = [
@@ -1417,6 +1425,7 @@ class StandingGoalContractService:
         note: str = "",
         workspace_root: Path | None = None,
         command_runner: SandboxedCommandRunner | None = None,
+        passive_poll: bool = False,
     ) -> tuple[StandingGoalContract, StandingGoalIterationRecord]:
         cleaned_note = _reject_control_chars(note.strip(), field_name="note") if note else ""
         contract = await self.get_contract(operator=operator, contract_id=contract_id)
@@ -1439,6 +1448,8 @@ class StandingGoalContractService:
             budget_reason = "iteration_budget_exhausted"
 
         gate_results: list[ExitGateEvaluation] = []
+        observed_gate_digest: str | None = contract.last_observed_gate_digest
+        unchanged_passive = False
         if budget_reason is None:
             resolved_root = self._workspace_root(workspace_root)
             runner = command_runner or self._default_command_runner
@@ -1451,13 +1462,26 @@ class StandingGoalContractService:
                 )
                 gate_results.append(evaluation)
             all_passed = bool(gate_results) and all(item.passed for item in gate_results)
-            next_iteration = contract.iteration_count + 1
-            if all_passed:
-                next_status = StandingGoalStatus.COMPLETED
-            elif next_iteration >= contract.max_iterations:
-                next_status = StandingGoalStatus.BUDGET_EXHAUSTED
-            else:
+            observed_gate_digest = _canonical_digest(
+                [item.model_dump(mode="json") for item in gate_results]
+            )
+            unchanged_passive = bool(
+                passive_poll
+                and not all_passed
+                and contract.last_observed_gate_digest is not None
+                and observed_gate_digest == contract.last_observed_gate_digest
+            )
+            if unchanged_passive:
+                next_iteration = contract.iteration_count
                 next_status = StandingGoalStatus.ACTIVE
+            else:
+                next_iteration = contract.iteration_count + 1
+                if all_passed:
+                    next_status = StandingGoalStatus.COMPLETED
+                elif next_iteration >= contract.max_iterations:
+                    next_status = StandingGoalStatus.BUDGET_EXHAUSTED
+                else:
+                    next_status = StandingGoalStatus.ACTIVE
         else:
             all_passed = False
             next_iteration = contract.iteration_count
@@ -1471,7 +1495,7 @@ class StandingGoalContractService:
             "all_gates_passed": all_passed,
             "gate_results": [item.model_dump(mode="json") for item in gate_results],
             "status_after": next_status.value,
-            "note": cleaned_note or (budget_reason or ""),
+            "note": cleaned_note or (budget_reason or ("unchanged_passive_poll" if unchanged_passive else "")),
         }
         record = StandingGoalIterationRecord(
             iteration=next_iteration,
@@ -1480,9 +1504,12 @@ class StandingGoalContractService:
             all_gates_passed=all_passed,
             gate_results=tuple(gate_results),
             status_after=next_status,
-            note=cleaned_note or (budget_reason or ""),
+            note=cleaned_note or (budget_reason or ("unchanged_passive_poll" if unchanged_passive else "")),
             checkpoint_digest=_canonical_digest(checkpoint_payload),
         )
+
+        if unchanged_passive:
+            return contract, record
 
         async with database.get_session() as db:
             await db.execute(text("BEGIN IMMEDIATE"))
@@ -1504,6 +1531,7 @@ class StandingGoalContractService:
                     "iteration_count": next_iteration,
                     "updated_at": now,
                     "revision": current.revision + 1,
+                    "last_observed_gate_digest": observed_gate_digest,
                     "checkpoints": (*current.checkpoints, record),
                 }
             )
@@ -1682,7 +1710,17 @@ class StandingGoalContractService:
                                 note="",
                                 workspace_root=workspace_root,
                                 command_runner=command_runner,
+                                passive_poll=True,
                             )
+                            if (
+                                updated.status is StandingGoalStatus.ACTIVE
+                                and updated.auto_enqueue_subgoals
+                            ):
+                                await self._maybe_enqueue_next_subgoal(
+                                    operator=operator,
+                                    contract=updated,
+                                    now=effective_now,
+                                )
                         counts["contracts_checked"] += 1
                         if updated.status is StandingGoalStatus.COMPLETED:
                             counts["completed_count"] += 1
@@ -1706,6 +1744,114 @@ class StandingGoalContractService:
                     session_id,
                 )
         return counts
+
+    async def _maybe_enqueue_next_subgoal(
+        self,
+        *,
+        operator: AuthenticatedOperator,
+        contract: StandingGoalContract,
+        now: datetime,
+    ) -> str | None:
+        """Enqueue one bounded WorkBoard task for the next pending subgoal when opted in."""
+        from src.work_board.contracts import WorkBoardOwner, WorkBoardTaskCreate
+        from src.work_board.repository import WorkBoardRepository
+
+        target_index = next(
+            (
+                idx
+                for idx, subgoal in enumerate(contract.subgoals)
+                if subgoal.status is StandingSubgoalStatus.PENDING and not subgoal.linked_task_id
+            ),
+            None,
+        )
+        if target_index is None:
+            return None
+        subgoal = contract.subgoals[target_index]
+        scope = f"standing-goal:{contract.contract_id}"
+        day_start = _aware_utc(now).replace(hour=0, minute=0, second=0, microsecond=0)
+        day_key = day_start.strftime("%Y-%m-%d")
+
+        async with database.get_session() as db:
+            await db.execute(text("BEGIN IMMEDIATE"))
+            goal, envelope, contracts, c_idx = await self._find_owned_contract(
+                db,
+                operator=operator,
+                contract_id=contract.contract_id,
+            )
+            current = contracts[c_idx]
+            if current.status is not StandingGoalStatus.ACTIVE or not current.auto_enqueue_subgoals:
+                return None
+
+            existing_tasks = (
+                await db.execute(
+                    select(WorkBoardTask).where(
+                        col(WorkBoardTask.owner_principal_id) == operator.principal.principal_id,
+                        col(WorkBoardTask.idempotency_scope) == scope,
+                    )
+                )
+            ).scalars().all()
+            created_today = 0
+            for existing in existing_tasks:
+                created_at = existing.created_at
+                if created_at is not None and _aware_utc(created_at) >= day_start:
+                    created_today += 1
+            if created_today >= current.max_tasks_per_day:
+                return None
+
+            owner = WorkBoardOwner(
+                principal_id=operator.principal.principal_id,
+                session_id=operator.session_id,
+            )
+            task_request = WorkBoardTaskCreate(
+                title=subgoal.title[:200],
+                body=(
+                    (subgoal.description + "\n\n" if subgoal.description else "")
+                    + f"Enqueued from standing goal contract {current.contract_id} "
+                    f"(subgoal={subgoal.subgoal_id})."
+                ),
+                goal_id=current.goal_id,
+                goal_revision=int(goal.revision or 1),
+                status=WorkBoardStatus.triage,
+                idempotency_scope=scope,
+                idempotency_key=f"{subgoal.subgoal_id}:{day_key}",
+            )
+            mutation = await WorkBoardRepository().create_task(db, owner, task_request)
+            new_task_id = mutation.task.task_id
+            updated_subgoals = list(current.subgoals)
+            updated_subgoals[target_index] = subgoal.model_copy(
+                update={
+                    "status": StandingSubgoalStatus.IN_PROGRESS,
+                    "linked_task_id": new_task_id,
+                }
+            )
+            contracts[c_idx] = current.model_copy(
+                update={
+                    "subgoals": tuple(updated_subgoals),
+                    "updated_at": _aware_utc(now),
+                    "revision": current.revision + 1,
+                }
+            )
+            envelope["standing_contracts"] = [item.model_dump(mode="json") for item in contracts]
+            _save_goal_envelope(goal, envelope)
+            db.add(goal)
+            db.add(
+                AuditEvent(
+                    actor=operator.principal.principal_id,
+                    event_type="standing_goal_subgoal_enqueued",
+                    tool_name="standing_goal_contract",
+                    summary=f"Enqueued triage task for subgoal '{subgoal.subgoal_id}'",
+                    details_json=json.dumps(
+                        {
+                            "contract_id": current.contract_id,
+                            "subgoal_id": subgoal.subgoal_id,
+                            "task_id": new_task_id,
+                            "day": day_key,
+                        },
+                        sort_keys=True,
+                    ),
+                )
+            )
+            return new_task_id
 
 
 standing_goal_service = StandingGoalContractService()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import json
 from typing import Any
 
 from smolagents import tool
@@ -110,6 +111,68 @@ def propose_skill_draft_from_trace(
         file_name=file_name,
         authority_check=assert_runtime_not_revoked,
     )
+
+
+@tool
+def propose_skill_draft_from_trace_tool(
+    trace_id: str,
+    skill_name: str,
+    description: str,
+    steps_json: str,
+    existing_skill_name: str = "",
+    required_permissions: str = "",
+    guardrails: str = "",
+    file_name: str = "",
+) -> str:
+    """Create a PENDING_REVIEW SKILL.md draft from a completed trace (never auto-activates).
+
+    Args:
+        trace_id: Safe identifier for the completed trace.
+        skill_name: Display name for the drafted skill.
+        description: Concise description of what the drafted skill does.
+        steps_json: JSON array of step objects (each with tool_name and summary).
+        existing_skill_name: Optional name of an existing skill to update.
+        required_permissions: Optional comma-separated list of permission names.
+        guardrails: Optional newline-separated extra guardrail lines.
+        file_name: Optional target skill markdown file name.
+    """
+    require_evolution_operator_authority()
+    assert_runtime_not_revoked()
+    try:
+        parsed_steps = json.loads(str(steps_json or "[]"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"steps_json must be valid JSON: {exc.msg}") from exc
+    if not isinstance(parsed_steps, list):
+        raise ValueError("steps_json must decode to a JSON array.")
+    perms = [p.strip() for p in str(required_permissions or "").split(",") if p.strip()] or None
+    rules = [line.strip() for line in str(guardrails or "").splitlines() if line.strip()]
+    draft = draft_skill_from_trace(
+        trace_id=str(trace_id or ""),
+        skill_name=str(skill_name or ""),
+        description=str(description or ""),
+        steps=parsed_steps,
+        existing_skill_name=str(existing_skill_name or "").strip() or None,
+        required_permissions=perms,
+        guardrails=rules,
+        file_name=str(file_name or "").strip() or None,
+        authority_check=assert_runtime_not_revoked,
+    )
+    return json.dumps(
+        {
+            "status": draft.get("status", "pending_review"),
+            "draft_id": draft.get("draft_id"),
+            "skill_name": draft.get("skill_name"),
+            "file_name": draft.get("file_name"),
+            "provenance_trace_id": draft.get("provenance_trace_id"),
+            "declared_permissions": draft.get("declared_permissions", []),
+            "auto_activated": False,
+            "operator_review_surface": "/api/skills/drafts",
+        },
+        ensure_ascii=False,
+    )
+
+
+propose_skill_draft_from_trace_tool.name = "propose_skill_draft_from_trace"
 
 
 def get_authenticated_operator_review_draft(draft_id: str) -> dict[str, Any]:

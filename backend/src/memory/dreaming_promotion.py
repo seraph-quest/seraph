@@ -273,6 +273,32 @@ class JudgmentRuleAction(StrEnum):
     REVERT = "revert"
 
 
+class JudgmentRuleEffect(StrEnum):
+    """Deterministic routing decision produced by active accepted judgment rules."""
+
+    ALLOW = "allow"
+    DEPRIORITIZE = "deprioritize"
+    SUPPRESS = "suppress"
+
+
+@dataclass(frozen=True)
+class JudgmentRuleDecision:
+    """Deterministic outcome of evaluating accepted judgment rules for one scope."""
+
+    effect: JudgmentRuleEffect
+    matched_rule_ids: tuple[str, ...] = ()
+    matched_scopes: tuple[str, ...] = ()
+    reason: str = "no_matching_rule"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "effect": self.effect.value,
+            "matched_rule_ids": list(self.matched_rule_ids),
+            "matched_scopes": list(self.matched_scopes),
+            "reason": self.reason,
+        }
+
+
 class JudgmentRuleError(ValueError):
     """Typed refusal for judgment rule review transitions."""
 
@@ -314,6 +340,7 @@ class JudgmentRuleDraft:
     owner_principal_id: str
     created_at: str
     updated_at: str
+    owner_identity_id: str = ""
     history: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -352,14 +379,47 @@ def _normalize_judgment_scope(scope: str | None) -> str:
     return cleaned
 
 
-def _judgment_cluster_key(owner_session_id: str, kind: JudgmentClueKind, scope: str) -> str:
+def _judgment_cluster_key(
+    owner_session_id: str,
+    kind: JudgmentClueKind,
+    scope: str,
+    *,
+    owner_identity_id: str | None = None,
+    owner_principal_id: str | None = None,
+) -> str:
+    clean_identity = str(owner_identity_id or "").strip()
+    clean_principal = str(owner_principal_id or "").strip()
+    if clean_identity:
+        key_payload = {"owner_identity_id": clean_identity, "kind": kind.value, "scope": scope}
+    elif clean_principal:
+        key_payload = {"owner_principal_id": clean_principal, "kind": kind.value, "scope": scope}
+    else:
+        key_payload = {"owner_session_id": owner_session_id, "kind": kind.value, "scope": scope}
     canonical = json.dumps(
-        {"owner_session_id": owner_session_id, "kind": kind.value, "scope": scope},
+        key_payload,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _draft_matches_owner(
+    draft: JudgmentRuleDraft,
+    *,
+    owner_principal_id: str,
+    owner_session_id: str = "",
+    owner_identity_id: str | None = None,
+) -> bool:
+    """Match a rule draft by identity/principal first, falling back to session only for legacy rows."""
+    clean_identity = str(owner_identity_id or "").strip()
+    clean_principal = str(owner_principal_id or "").strip()
+    clean_session = str(owner_session_id or "").strip()
+    if draft.owner_identity_id:
+        return bool(clean_identity and draft.owner_identity_id == clean_identity)
+    if draft.owner_principal_id:
+        return bool(clean_principal and draft.owner_principal_id == clean_principal)
+    return bool(clean_session and draft.owner_session_id == clean_session)
 
 
 def judgment_rule_preview_digest(
@@ -459,6 +519,7 @@ def _draft_from_episode(episode: MemoryEpisode) -> JudgmentRuleDraft | None:
         active_memory_id=str(active_mem) if isinstance(active_mem, str) and active_mem else None,
         owner_session_id=str(payload.get("owner_session_id") or episode.session_id or ""),
         owner_principal_id=str(payload.get("owner_principal_id") or ""),
+        owner_identity_id=str(payload.get("owner_identity_id") or ""),
         created_at=str(payload.get("created_at") or episode.created_at.isoformat()),
         updated_at=str(payload.get("updated_at") or episode.observed_at.isoformat()),
         history=history,
@@ -470,6 +531,7 @@ def _serialize_draft_payload(draft: JudgmentRuleDraft) -> str:
         **draft.to_dict(),
         "owner_session_id": draft.owner_session_id,
         "owner_principal_id": draft.owner_principal_id,
+        "owner_identity_id": draft.owner_identity_id,
     }
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -480,6 +542,7 @@ def _draft_metadata_json(draft: JudgmentRuleDraft) -> str:
             "schema_version": _JUDGMENT_RULE_SCHEMA_VERSION,
             "owner_session_id": draft.owner_session_id,
             "owner_principal_id": draft.owner_principal_id,
+            "owner_identity_id": draft.owner_identity_id,
             "cluster_key": draft.cluster_key,
             "clue_kind": draft.clue_kind.value,
             "scope": draft.scope,
@@ -505,7 +568,6 @@ async def collect_judgment_clues_in_session(
     dismissed_inbox = (
         await db.execute(
             select(GuardianInboxDisposition).where(
-                col(GuardianInboxDisposition.owner_session_id) == owner_session_id,
                 col(GuardianInboxDisposition.owner_principal_id) == owner_principal_id,
                 col(GuardianInboxDisposition.state) == "dismissed",
             )
@@ -529,8 +591,11 @@ async def collect_judgment_clues_in_session(
             select(ApprovalRequest).where(
                 col(ApprovalRequest.status) == "denied",
                 or_(
-                    col(ApprovalRequest.operator_session_id) == owner_session_id,
                     col(ApprovalRequest.owner_principal_id) == owner_principal_id,
+                    (
+                        col(ApprovalRequest.owner_principal_id).is_(None)
+                        & (col(ApprovalRequest.operator_session_id) == owner_session_id)
+                    ),
                 ),
             )
         )
@@ -555,8 +620,11 @@ async def collect_judgment_clues_in_session(
             select(GuardianIntervention).where(
                 col(GuardianIntervention.feedback_type) == "not_helpful",
                 or_(
-                    col(GuardianIntervention.session_id) == owner_session_id,
                     col(GuardianIntervention.owner_principal_id) == owner_principal_id,
+                    (
+                        col(GuardianIntervention.owner_principal_id).is_(None)
+                        & (col(GuardianIntervention.session_id) == owner_session_id)
+                    ),
                 ),
             )
         )
@@ -680,7 +748,6 @@ async def draft_nightly_judgment_rules(
                 .where(
                     col(MemoryEpisode.episode_type) == MemoryEpisodeType.decision,
                     col(MemoryEpisode.source_tool_name) == _JUDGMENT_RULE_TOOL_NAME,
-                    col(MemoryEpisode.session_id) == owner_session_id,
                 )
                 .order_by(col(MemoryEpisode.observed_at).asc(), col(MemoryEpisode.id).asc())
             )
@@ -689,14 +756,26 @@ async def draft_nightly_judgment_rules(
         existing_by_cluster: dict[str, tuple[MemoryEpisode, JudgmentRuleDraft]] = {}
         for ep in existing_episodes:
             parsed = _draft_from_episode(ep)
-            if parsed is None or parsed.owner_principal_id != owner_principal_id:
+            if parsed is None or not _draft_matches_owner(
+                parsed,
+                owner_principal_id=owner_principal_id,
+                owner_session_id=owner_session_id,
+                owner_identity_id=owner_identity_id,
+            ):
                 continue
             current = existing_by_cluster.get(parsed.cluster_key)
             if current is None or parsed.updated_at >= current[1].updated_at:
                 existing_by_cluster[parsed.cluster_key] = (ep, parsed)
 
+        clean_identity_id = str(owner_identity_id or "").strip()
         for kind, scope, items, proposed_text in candidates:
-            cluster_key = _judgment_cluster_key(owner_session_id, kind, scope)
+            cluster_key = _judgment_cluster_key(
+                owner_session_id,
+                kind,
+                scope,
+                owner_identity_id=clean_identity_id or None,
+                owner_principal_id=owner_principal_id,
+            )
             evidence_ids = tuple(item.clue_id for item in items)
             prior = existing_by_cluster.get(cluster_key)
             if prior is not None:
@@ -728,6 +807,7 @@ async def draft_nightly_judgment_rules(
                         active_memory_id=None,
                         owner_session_id=owner_session_id,
                         owner_principal_id=owner_principal_id,
+                        owner_identity_id=clean_identity_id or prior_draft.owner_identity_id,
                         created_at=prior_draft.created_at,
                         updated_at=now_iso,
                         history=(
@@ -773,6 +853,7 @@ async def draft_nightly_judgment_rules(
                 active_memory_id=None,
                 owner_session_id=owner_session_id,
                 owner_principal_id=owner_principal_id,
+                owner_identity_id=clean_identity_id,
                 created_at=now_iso,
                 updated_at=now_iso,
                 history=(
@@ -824,9 +905,10 @@ async def list_judgment_rule_drafts(
     *,
     owner_session_id: str,
     owner_principal_id: str,
+    owner_identity_id: str | None = None,
     status: JudgmentRuleStatus | None = None,
 ) -> list[dict[str, Any]]:
-    """List owner-scoped judgment rule drafts."""
+    """List owner-scoped judgment rule drafts (identity/principal scoped, legacy session fallback)."""
     async with get_session() as db:
         episodes = (
             await db.execute(
@@ -834,7 +916,6 @@ async def list_judgment_rule_drafts(
                 .where(
                     col(MemoryEpisode.episode_type) == MemoryEpisodeType.decision,
                     col(MemoryEpisode.source_tool_name) == _JUDGMENT_RULE_TOOL_NAME,
-                    col(MemoryEpisode.session_id) == owner_session_id,
                 )
                 .order_by(col(MemoryEpisode.observed_at).desc(), col(MemoryEpisode.id).asc())
             )
@@ -843,7 +924,12 @@ async def list_judgment_rule_drafts(
     results: list[dict[str, Any]] = []
     for ep in episodes:
         draft = _draft_from_episode(ep)
-        if draft is None or draft.owner_principal_id != owner_principal_id:
+        if draft is None or not _draft_matches_owner(
+            draft,
+            owner_principal_id=owner_principal_id,
+            owner_session_id=owner_session_id,
+            owner_identity_id=owner_identity_id,
+        ):
             continue
         if status is not None and draft.status is not status:
             continue
@@ -856,6 +942,7 @@ async def get_judgment_rule_draft(
     owner_session_id: str,
     owner_principal_id: str,
     draft_id: str,
+    owner_identity_id: str | None = None,
 ) -> dict[str, Any]:
     async with get_session() as db:
         episode = await db.get(MemoryEpisode, draft_id)
@@ -863,11 +950,15 @@ async def get_judgment_rule_draft(
             episode is None
             or episode.episode_type != MemoryEpisodeType.decision
             or episode.source_tool_name != _JUDGMENT_RULE_TOOL_NAME
-            or episode.session_id != owner_session_id
         ):
             raise JudgmentRuleError("judgment_rule_not_found", 404)
         draft = _draft_from_episode(episode)
-        if draft is None or draft.owner_principal_id != owner_principal_id:
+        if draft is None or not _draft_matches_owner(
+            draft,
+            owner_principal_id=owner_principal_id,
+            owner_session_id=owner_session_id,
+            owner_identity_id=owner_identity_id,
+        ):
             raise JudgmentRuleError("judgment_rule_not_found", 404)
         return draft.to_dict()
 
@@ -880,6 +971,7 @@ async def transition_judgment_rule_draft(
     action: JudgmentRuleAction,
     expected_revision: int,
     expected_preview_digest: str,
+    owner_identity_id: str | None = None,
     edited_rule_text: str | None = None,
     reason: str | None = None,
 ) -> dict[str, Any]:
@@ -899,11 +991,15 @@ async def transition_judgment_rule_draft(
             episode is None
             or episode.episode_type != MemoryEpisodeType.decision
             or episode.source_tool_name != _JUDGMENT_RULE_TOOL_NAME
-            or episode.session_id != owner_session_id
         ):
             raise JudgmentRuleError("judgment_rule_not_found", 404)
         draft = _draft_from_episode(episode)
-        if draft is None or draft.owner_principal_id != owner_principal_id:
+        if draft is None or not _draft_matches_owner(
+            draft,
+            owner_principal_id=owner_principal_id,
+            owner_session_id=owner_session_id,
+            owner_identity_id=owner_identity_id,
+        ):
             raise JudgmentRuleError("judgment_rule_not_found", 404)
 
         if draft.revision != expected_revision:
@@ -1006,6 +1102,7 @@ async def transition_judgment_rule_draft(
             active_memory_id=active_memory_id if next_status is JudgmentRuleStatus.ACCEPTED else None,
             owner_session_id=draft.owner_session_id,
             owner_principal_id=draft.owner_principal_id,
+            owner_identity_id=draft.owner_identity_id or str(owner_identity_id or "").strip(),
             created_at=draft.created_at,
             updated_at=now_iso,
             history=(
@@ -1026,7 +1123,6 @@ async def transition_judgment_rule_draft(
             update(MemoryEpisode)
             .where(
                 col(MemoryEpisode.id) == draft_id,
-                col(MemoryEpisode.session_id) == owner_session_id,
                 col(MemoryEpisode.content) == prior_content,
             )
             .values(
@@ -1042,7 +1138,10 @@ async def transition_judgment_rule_draft(
             db.add(pending_rule_memory)
         elif revert_memory_id:
             linked_memory = await db.get(Memory, revert_memory_id)
-            if linked_memory is not None and linked_memory.source_session_id == owner_session_id:
+            if linked_memory is not None and (
+                linked_memory.source_session_id == draft.owner_session_id
+                or linked_memory.source_session_id == owner_session_id
+            ):
                 linked_memory.status = MemoryStatus.archived
                 linked_memory.confidence = 0.0
                 linked_memory.importance = 0.0
@@ -1089,3 +1188,99 @@ async def transition_judgment_rule_draft(
         "memory_status": memory_status,
         "receipt_ref": audit_event.id,
     }
+
+
+def _scope_matches(candidate_scope: str, rule_scope: str) -> bool:
+    if not candidate_scope or not rule_scope:
+        return False
+    return candidate_scope == rule_scope or candidate_scope.startswith(f"{rule_scope}:")
+
+
+async def evaluate_active_judgment_rules(
+    *,
+    owner_principal_id: str,
+    scope: str,
+    owner_session_id: str = "",
+    owner_identity_id: str | None = None,
+    urgent: bool = False,
+    approval_required: bool = False,
+) -> JudgmentRuleDecision:
+    """Deterministically evaluate accepted judgment rules for an owner and scope."""
+    if approval_required:
+        return JudgmentRuleDecision(
+            effect=JudgmentRuleEffect.ALLOW,
+            reason="approval_required_bypass",
+        )
+    norm_scope = _normalize_judgment_scope(scope)
+    if not norm_scope:
+        return JudgmentRuleDecision(effect=JudgmentRuleEffect.ALLOW, reason="empty_scope")
+    if norm_scope == "approval" or norm_scope.startswith("approval:"):
+        return JudgmentRuleDecision(
+            effect=JudgmentRuleEffect.ALLOW,
+            reason="approval_scope_never_suppressed",
+        )
+
+    async with get_session() as db:
+        episodes = (
+            await db.execute(
+                select(MemoryEpisode)
+                .where(
+                    col(MemoryEpisode.episode_type) == MemoryEpisodeType.decision,
+                    col(MemoryEpisode.source_tool_name) == _JUDGMENT_RULE_TOOL_NAME,
+                )
+                .order_by(col(MemoryEpisode.observed_at).desc(), col(MemoryEpisode.id).asc())
+            )
+        ).scalars().all()
+
+    matched: list[JudgmentRuleDraft] = []
+    for ep in episodes:
+        draft = _draft_from_episode(ep)
+        if draft is None or draft.status is not JudgmentRuleStatus.ACCEPTED:
+            continue
+        if not _draft_matches_owner(
+            draft,
+            owner_principal_id=owner_principal_id,
+            owner_session_id=owner_session_id,
+            owner_identity_id=owner_identity_id,
+        ):
+            continue
+        if _scope_matches(norm_scope, _normalize_judgment_scope(draft.scope)):
+            matched.append(draft)
+
+    if not matched:
+        return JudgmentRuleDecision(effect=JudgmentRuleEffect.ALLOW, reason="no_matching_rule")
+
+    matched.sort(key=lambda item: (item.scope, item.draft_id))
+    matched_ids = tuple(item.draft_id for item in matched)
+    matched_scopes = tuple(sorted({item.scope for item in matched}))
+
+    should_suppress = False
+    for draft in matched:
+        text_lower = (draft.accepted_rule_text or draft.proposed_rule_text or "").strip().lower()
+        if not urgent and (
+            draft.clue_kind is JudgmentClueKind.TRIAGE_DISMISSAL
+            or text_lower.startswith("suppress")
+        ):
+            should_suppress = True
+            break
+
+    if should_suppress:
+        return JudgmentRuleDecision(
+            effect=JudgmentRuleEffect.SUPPRESS,
+            matched_rule_ids=matched_ids,
+            matched_scopes=matched_scopes,
+            reason="accepted_judgment_rule_suppress",
+        )
+    if urgent and all(item.clue_kind is JudgmentClueKind.TRIAGE_DISMISSAL for item in matched):
+        return JudgmentRuleDecision(
+            effect=JudgmentRuleEffect.ALLOW,
+            matched_rule_ids=matched_ids,
+            matched_scopes=matched_scopes,
+            reason="urgent_override_triage_dismissal",
+        )
+    return JudgmentRuleDecision(
+        effect=JudgmentRuleEffect.DEPRIORITIZE,
+        matched_rule_ids=matched_ids,
+        matched_scopes=matched_scopes,
+        reason="accepted_judgment_rule_deprioritize",
+    )

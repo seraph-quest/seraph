@@ -434,7 +434,8 @@ async def test_hybrid_memory_fts_and_owner_scoped_facts_work_without_vectors(asy
         )
 
     assert "Long-term AGI research goal" in planned.semantic_context
-    assert "Seraph (works_on): Builds autonomous memory and RPG HUD workflows in Seraph" in planned.semantic_context
+    assert "Project entity-s (works_on): Builds autonomous memory and RPG HUD workflows in Seraph" in planned.semantic_context
+    assert "Seraph (works_on):" not in planned.semantic_context
     assert "Secret other-owner Seraph workflow" not in planned.semantic_context
 
 
@@ -630,7 +631,8 @@ async def test_fts5_owner_isolation_before_ranking_triggers_upgrade_and_fallback
     ):
         res = await retrieve_hybrid_memory(query="quartzsignal", limit=1, trust_principal=principal_a)
         assert len(res.hits) == 1
-        assert "RenamedSignalEntity" in res.hits[0].text
+        assert "Project entity-i (notes):" in res.hits[0].text
+        assert "RenamedSignalEntity" not in res.hits[0].text
         assert "owner A entry" in res.hits[0].text
 
         renamed_res = await retrieve_hybrid_memory(query="RenamedSignalEntity", limit=3, trust_principal=principal_a)

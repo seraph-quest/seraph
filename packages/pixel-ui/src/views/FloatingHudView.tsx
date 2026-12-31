@@ -6,6 +6,8 @@ import {
   MessageKind,
   PixelIconName,
   RpgView,
+  SettingsSection,
+  StreamVerificationState,
 } from "../types";
 import {
   COMPANION_STATE_LABELS,
@@ -126,14 +128,50 @@ export function FloatingHudView({ bridge, snapshot, inboxUnreadCount = 0 }: Floa
     }
   };
 
+const PROTECTED_HUD_TOOLS: ReadonlySet<string> = new Set([
+  "connector.send",
+  "governed_write.execute",
+  "browser.forgejo-forms.v1",
+]);
+
+function isProtectedActionKind(actionKind?: string | null): boolean {
+  if (!actionKind) return false;
+  const normalized = actionKind.trim().toLowerCase();
+  if (!normalized) return false;
+  return (
+    normalized.startsWith("connector.")
+    || normalized.startsWith("browser.")
+    || normalized.startsWith("repo.")
+    || normalized.startsWith("vault.")
+    || normalized.includes("send")
+    || normalized.includes("delete")
+    || normalized.includes("overwrite")
+    || normalized.includes("remote_draft")
+  );
+}
+
   const approvalRequiresSettings = Boolean(
     latestApproval
     && (
       mobilePaired
-      || latestApproval.toolName === "connector.send"
-      || latestApproval.toolName === "browser.forgejo-forms.v1"
+      || !latestApproval.toolName
+      || !latestApproval.toolName.trim()
+      || Boolean(latestApproval.actionApprovalCard)
+      || Boolean(latestApproval.payloadDigest)
+      || Boolean(latestApproval.expectedPayloadDigest)
+      || latestApproval.requireExactPayloadDigest === true
+      || PROTECTED_HUD_TOOLS.has(latestApproval.toolName)
+      || isProtectedActionKind(latestApproval.actionKind)
     ),
   );
+
+  const handleOpenApprovalReview = async () => {
+    const approvalId = latestApproval?.approvalId;
+    if (bridge.expandToConsole) {
+      await bridge.expandToConsole(RpgView.Sanctum);
+    }
+    bridge.openSettings?.(SettingsSection.Security, approvalId ?? undefined);
+  };
 
   useEffect(() => {
     if (composerOpen) {
@@ -397,7 +435,7 @@ export function FloatingHudView({ bridge, snapshot, inboxUnreadCount = 0 }: Floa
                   variant={ButtonVariant.Primary}
                   className="px-hud-action-btn"
                   onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => void bridge.expandToConsole?.(RpgView.Armory)}
+                  onClick={() => void handleOpenApprovalReview()}
                 >
                   <span>Review in Settings</span>
                 </PixelButton>
@@ -428,17 +466,37 @@ export function FloatingHudView({ bridge, snapshot, inboxUnreadCount = 0 }: Floa
         ) : null}
 
         {visibleReply ? (
-          <div className="px-hud-bubble px-hud-bubble--reply" role="status">
-            <div className="px-hud-bubble-text">{stripInlineMarkdown(visibleReply.content)}</div>
-            <button
-              type="button"
-              className="px-hud-mini-btn"
-              aria-label="Dismiss reply"
-              onClick={() => setDismissedMsgId(visibleReply.id)}
+          visibleReply.verificationState === StreamVerificationState.ReceiptFailed ? (
+            <div
+              className="px-hud-bubble px-hud-bubble--error"
+              role="alert"
+              data-testid="hud-retracted-stream-message"
             >
-              <PixelIcon name={PixelIconName.Close} size={16} />
-            </button>
-          </div>
+              <div className="px-hud-bubble-text">
+                <strong>Verification failed — retracted:</strong> This streamed response failed receipt verification and was retracted.
+              </div>
+              <button
+                type="button"
+                className="px-hud-mini-btn"
+                aria-label="Dismiss reply"
+                onClick={() => setDismissedMsgId(visibleReply.id)}
+              >
+                <PixelIcon name={PixelIconName.Close} size={16} />
+              </button>
+            </div>
+          ) : (
+            <div className="px-hud-bubble px-hud-bubble--reply" role="status">
+              <div className="px-hud-bubble-text">{stripInlineMarkdown(visibleReply.content)}</div>
+              <button
+                type="button"
+                className="px-hud-mini-btn"
+                aria-label="Dismiss reply"
+                onClick={() => setDismissedMsgId(visibleReply.id)}
+              >
+                <PixelIcon name={PixelIconName.Close} size={16} />
+              </button>
+            </div>
+          )
         ) : null}
 
         {humanizedError ? (

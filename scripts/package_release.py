@@ -265,6 +265,12 @@ def stage_release_tree(config: ReleaseConfig) -> StagingSummary:
         else:
             missing_binaries.append(binary_name)
 
+    # Optional GUI binary (seraph-app) for Linux AppImage direct launch.
+    gui_candidate = rust_release_dir / "seraph-app"
+    if gui_candidate.is_file() and not gui_candidate.is_symlink():
+        _copy_single_file(gui_candidate, staging_dir / "bin" / "seraph-app", mode=0o755)
+        bundled_binaries.append("seraph-app")
+
     if config.require_binaries and missing_binaries:
         raise FileNotFoundError(
             f"Missing required Rust release binaries in {rust_release_dir}: {', '.join(missing_binaries)}"
@@ -369,6 +375,9 @@ def build_linux_appdir(staging_dir: Path, output_dir: Path, version: str) -> Pat
 set -euo pipefail
 HERE="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_ROOT="${HERE}/usr/share/seraph"
+if [ -x "${APP_ROOT}/bin/seraph-app" ]; then
+  exec "${APP_ROOT}/bin/seraph-app" "$@"
+fi
 DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}/seraph"
 CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}/seraph"
 exec "${APP_ROOT}/scripts/install_local.sh" \\

@@ -487,14 +487,19 @@ async def _search_facts_fts(
         return []
     fact_rows = (
         await db.execute(
-            select(MemoryFact, MemoryEntity.canonical_name)
+            select(MemoryFact, MemoryEntity)
             .join(MemoryEntity, col(MemoryFact.entity_id) == col(MemoryEntity.id))
             .where(col(MemoryFact.owner_identity_id) == owner_identity_id)
             .where(col(MemoryFact.status) == "active")
             .where(col(MemoryFact.fact_id).in_(fact_ids))
         )
     ).all()
-    by_id = {fact.fact_id: (fact, str(entity_name or "")) for fact, entity_name in fact_rows}
+    from src.memory.entity_wiki import _owner_entity_display_name
+
+    by_id = {
+        fact.fact_id: (fact, _owner_entity_display_name(entity, ()))
+        for fact, entity in fact_rows
+    }
     return [by_id[fid] for fid in fact_ids if fid in by_id]
 
 
@@ -706,16 +711,16 @@ async def _retrieve_hybrid_memory(
                             fact_hits.append((fact, entity_name))
                             fact_query_hits.append((fact, entity_name))
                 else:
+                    from src.memory.entity_wiki import _owner_entity_display_name
+
                     fact_text = func.lower(
-                        func.coalesce(MemoryEntity.canonical_name, "")
-                        + " "
-                        + func.coalesce(MemoryFact.predicate, "")
+                        func.coalesce(MemoryFact.predicate, "")
                         + " "
                         + func.coalesce(MemoryFact.value_text, "")
                     )
                     fact_rows = (
                         await db.execute(
-                            select(MemoryFact, MemoryEntity.canonical_name)
+                            select(MemoryFact, MemoryEntity)
                             .join(MemoryEntity, col(MemoryFact.entity_id) == col(MemoryEntity.id))
                             .where(col(MemoryFact.owner_identity_id) == resolved_owner_id)
                             .where(col(MemoryFact.status) == "active")
@@ -724,15 +729,18 @@ async def _retrieve_hybrid_memory(
                             .limit(fact_limit)
                         )
                     ).all()
-                    for fact, entity_name in fact_rows:
+                    for fact, entity in fact_rows:
                         if fact.fact_id not in seen_fact_ids:
                             seen_fact_ids.add(fact.fact_id)
-                            fact_hits.append((fact, str(entity_name or "")))
-                            fact_query_hits.append((fact, str(entity_name or "")))
+                            label = _owner_entity_display_name(entity, ())
+                            fact_hits.append((fact, label))
+                            fact_query_hits.append((fact, label))
             if project_entity_ids:
+                from src.memory.entity_wiki import _owner_entity_display_name
+
                 linked_fact_rows = (
                     await db.execute(
-                        select(MemoryFact, MemoryEntity.canonical_name)
+                        select(MemoryFact, MemoryEntity)
                         .join(MemoryEntity, col(MemoryFact.entity_id) == col(MemoryEntity.id))
                         .where(col(MemoryFact.owner_identity_id) == resolved_owner_id)
                         .where(col(MemoryFact.status) == "active")
@@ -741,10 +749,10 @@ async def _retrieve_hybrid_memory(
                         .limit(fact_limit)
                     )
                 ).all()
-                for fact, entity_name in linked_fact_rows:
+                for fact, entity in linked_fact_rows:
                     if fact.fact_id not in seen_fact_ids:
                         seen_fact_ids.add(fact.fact_id)
-                        fact_hits.append((fact, str(entity_name or "")))
+                        fact_hits.append((fact, _owner_entity_display_name(entity, ())))
 
         linked_memories: list[Memory] = []
         if project_entity_ids:

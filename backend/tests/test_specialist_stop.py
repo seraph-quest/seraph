@@ -72,33 +72,44 @@ async def test_original_stop_fences_unclaimed_child_and_preserves_callback_unkno
 
 @pytest.mark.asyncio
 async def test_claimed_fifo_tool_cancel_retains_real_unknown_and_original_rows(task_runtime,monkeypatch, native_admission_lifecycle):
-    import asyncio,os,sys
+    import asyncio,os,threading
+    from contextlib import contextmanager
+    from tests.support.sync import LIVENESS_SECONDS
     from src.db.models import WorkflowRunState,WorkBoardAttempt
+    from src.tools import filesystem_tool
     from src.workflows.general_task_guard import read_manifest,_cancel_witness
     from src.workflows.specialist_stop import verify_specialist_stop
     fixture,parent,task=await waiting_specialist(task_runtime,monkeypatch)
     sessions,workspace,owner,dispatcher,service,envelope,original,reference,plan,planner,transport=fixture
     fifo=workspace/'copied-result.txt'
     os.mkfifo(fifo)
+    target=fifo.resolve()
+    real_open=filesystem_tool._open_workspace_file
+    loop=asyncio.get_running_loop()
+    entered=asyncio.Event()
+    release=threading.Event()
+    gated=False
+
+    @contextmanager
+    def gated_open(resolved,*,flags,mode=0o600,create_parents=False):
+        nonlocal gated
+        # Gate only the real write_file open (skip any O_RDONLY metadata check).
+        if not gated and resolved==target and (flags & (os.O_RDWR | os.O_WRONLY)):
+            gated=True
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(LIVENESS_SECONDS), 'FIFO test gate was not released in time'
+        with real_open(resolved,flags=flags,mode=mode,create_parents=create_parents) as fd:
+            yield fd
+
+    monkeypatch.setattr(filesystem_tool,'_open_workspace_file',gated_open)
     execution=asyncio.create_task(dispatcher.reconcile_linked_attempts())
     reader=None
     try:
-        for _ in range(400):
-            blocked=False
-            for frame in sys._current_frames().values():
-                while frame is not None:
-                    if frame.f_code.co_name=='_open_workspace_file' and frame.f_code.co_filename.endswith('/filesystem_tool.py'):
-                        blocked=True
-                    frame=frame.f_back
-            if blocked:
-                async with sessions() as db:
-                    native=await db.scalar(select(WorkflowRunState).where(WorkflowRunState.branch_depth==3,
-                        WorkflowRunState.job_kind=='general_task_native_tool_v1'))
-                    if native is not None and native.attempt_count==1 and native.status=='running':
-                        break
-            await asyncio.sleep(.01)
-        else:
-            pytest.fail('Real stock write_file did not reach the bounded FIFO open')
+        await asyncio.wait_for(entered.wait(), LIVENESS_SECONDS)
+        async with sessions() as db:
+            native=await db.scalar(select(WorkflowRunState).where(WorkflowRunState.branch_depth==3,
+                WorkflowRunState.job_kind=='general_task_native_tool_v1'))
+        assert native is not None and native.attempt_count==1 and native.status=='running'
         native_id=native.run_identity
         native_fence=native.fencing_token
         contacts=len(transport['contacts'])
@@ -116,10 +127,11 @@ async def test_claimed_fifo_tool_cancel_retains_real_unknown_and_original_rows(t
             assert witness.state=='pending' and entry.closure is None
             assert len(fact.jobs)==2 and not fact.completed_child
             assert attempt.ended_at is None
-        # The actual blocked open returns; stock fstat rejects the FIFO. No
+        # Release the gate right before real_open; stock fstat rejects the FIFO. No
         # invented handler/closure stands in for this genuine late callback.
         reader=os.open(fifo,os.O_RDWR|os.O_NONBLOCK)
-        await asyncio.wait_for(execution,10)
+        release.set()
+        await asyncio.wait_for(execution, LIVENESS_SECONDS)
         await service.observe_native_cancellation(dispatcher.jobs,fact.child_job_id)
         await dispatcher.reconcile_linked_attempts()
         assert len(transport['contacts'])==contacts
@@ -135,14 +147,18 @@ async def test_claimed_fifo_tool_cancel_retains_real_unknown_and_original_rows(t
             assert len(observed.observed_closures)==1 and observed.observed_closures[0].invocation_id==native_id
             assert entry.closure is None and entry.delegation_closure_digest is None
     finally:
-        if reader is None:
-            reader=os.open(fifo,os.O_RDWR|os.O_NONBLOCK)
+        try:
+            if reader is None:
+                reader=os.open(fifo,os.O_RDWR|os.O_NONBLOCK)
+        finally:
+            release.set()
         if not execution.done():
             try:
-                await asyncio.wait_for(execution,10)
+                await asyncio.wait_for(execution, LIVENESS_SECONDS)
             except Exception:
                 pass
-        os.close(reader)
+        if reader is not None:
+            os.close(reader)
 
 
 @pytest.mark.asyncio

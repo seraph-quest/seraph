@@ -54,6 +54,7 @@ OPERATOR_REASONS = frozenset({
     "native_research_content_required", "native_research_read_bound_exceeded", "native_research_read_offset_invalid",
     "native_research_reference_not_bound", "native_research_replay_denied", "native_research_request_changed",
     "native_research_request_missing", "native_research_snapshot_invalid", "native_research_stage_not_bound",
+    "native_research_plan_not_bound", "native_research_execution_not_bound",
     "native_private_context_changed", "composition_dependency_changed", "composition_dependency_missing",
     "composition_dependency_unavailable", "composition_binding_invalid", "composition_owner_changed"})
 

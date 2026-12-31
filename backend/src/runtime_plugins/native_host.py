@@ -42,6 +42,7 @@ from .profiles import BUNDLE_NAMES, OPT_IN_BUNDLES, booted_profile
 from .trust import DOMAIN_BUNDLES, PINNED_DOMAINS, TRUST_BUNDLE, is_pinned_domain
 
 _SERVICE_DOMAIN_RE = re.compile(r"^seraph\.[a-z0-9-]+\.v[1-9][0-9]*\Z")
+_MAX_CALLBACK_TRACKED_INVOCATIONS = 4096
 
 # Explicit service-level dependencies beyond composition.PLUGIN_DEPENDENCIES,
 # mirroring the reviewed domain topology (cutover prerequisites and core trust
@@ -491,10 +492,19 @@ class NativeCompositionHost:
         self,
         *,
         services: Sequence[NativeServiceSpec] | None = None,
+        service_dispatch: Any = None,
+        native_services: bool = True,
     ) -> None:
         self._custom_services: tuple[NativeServiceSpec, ...] | None = (
             tuple(services) if services is not None else None
         )
+        self.service_dispatch: Any = service_dispatch
+        self._native_services: bool = native_services
+        self._native_inflight: set[str] = set()
+        self._native_callback_counts: dict[str, tuple[int, int]] = {}
+        self._boot_gen: int = 0
+        self._out_seq: int = 0
+        self._unresolved: int = 0
         self.node_path: Path | None = None
         self.state: str = NativeHostState.STOPPED.value
         self.reason: str | None = "not_started"
@@ -665,10 +675,22 @@ class NativeCompositionHost:
             self.reason = exc.reason_code
             return self.snapshot()
 
-        # Allocate boot_nonce before reading provider reports so worker
-        # handshake windows bind to this exact boot.
-        self.boot_nonce = secrets.token_hex(16)
+        # Allocate 64-hex-char boot_nonce (matching CordisHost / contracts.SHA)
+        # before reading provider reports so worker handshake windows and
+        # OriginalServiceInvocation witnesses bind to this exact boot.
+        self.boot_nonce = secrets.token_hex(32)
         self.reviewed = reviewed
+        if self._native_services and self.service_dispatch is None:
+            # Construction has no DB/contact side effects. Resolve the fixed
+            # owner only after the reviewed native composition validates.
+            from .dispatch import NativeServiceDispatcher
+
+            self.service_dispatch = NativeServiceDispatcher()
+        self._boot_gen += 1
+        self._native_inflight.clear()
+        self._native_callback_counts.clear()
+        self._out_seq = 0
+        self._unresolved = 0
         try:
             reports = await self._collect_provider_reports()
         except Exception as exc:
@@ -721,6 +743,11 @@ class NativeCompositionHost:
     async def _stop_locked(self) -> None:
         self.state = NativeHostState.QUIESCING.value
         self.boot_nonce = None
+        self._boot_gen += 1
+        self._native_inflight.clear()
+        self._native_callback_counts.clear()
+        self._out_seq = 0
+        self._unresolved = 0
         self._facade_activations.clear()
         self._provider_reports.clear()
         self._plugins = [{**item, "state": NativeHostState.STOPPED.value, "reason": None} for item in self._plugins]
@@ -734,6 +761,123 @@ class NativeCompositionHost:
         """Validate the native service DAG, bind digests, and begin admitting work."""
         async with self._lifecycle_lock:
             return await self._start_locked()
+
+    async def request_service(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        *,
+        original_scope: Any,
+    ) -> dict[str, Any]:
+        """Execute an already captured original native invocation in-process (zero Node subprocess)."""
+        from .bridge import HostBlocked, _callback_budget
+        from .contracts import blocked, validate_request, validate_result
+        from .dispatch import BLOCKED_METHODS, CalledServiceInvocation, OriginalServiceInvocation
+        from .ownership import RuntimeCompositionBinding
+        from .protocol import MAX_PENDING, ProtocolError, rpc_deadline
+
+        validate_request(method, payload)
+        if not self.admitting or self.reviewed is None or self.boot_nonce is None or self.service_dispatch is None:
+            raise HostBlocked("native_services_unavailable")
+        if (
+            type(original_scope) is not OriginalServiceInvocation
+            or type(original_scope.binding) is not RuntimeCompositionBinding
+            or not original_scope.binding.allows(method)
+        ):
+            raise HostBlocked("native_original_scope_missing_or_method_changed")
+        witness = original_scope.witness
+        if not isinstance(witness, Mapping):
+            raise HostBlocked("native_original_scope_missing_or_method_changed")
+        key = witness.get("invocation_ref")
+        if not isinstance(key, str) or not key:
+            raise HostBlocked("native_original_scope_missing_or_method_changed")
+        if (
+            original_scope.host_boot_nonce != self.boot_nonce
+            or witness.get("host_boot_nonce") != self.boot_nonce
+            or witness.get("package_digest") != self.reviewed.package_digest
+            or witness.get("host_composition_digest") != self.reviewed.composition_digest
+        ):
+            raise HostBlocked("native_original_host_changed")
+        if self._unresolved >= MAX_PENDING:
+            raise HostBlocked("rpc_capacity_exhausted")
+        if key in self._native_inflight:
+            raise HostBlocked("native_original_scope_already_pending")
+        now = int(get_clock().time() * 1000)
+        if type(original_scope.deadline_at) is not int or original_scope.deadline_at <= now:
+            raise HostBlocked("deadline_expired")
+        try:
+            deadline = rpc_deadline(method, now=now, original_deadline=original_scope.deadline_at)
+        except ProtocolError as error:
+            raise HostBlocked(str(error)) from error
+        if method in BLOCKED_METHODS:
+            # Do not consume or evict callback budget for unexecuted blocked short-circuits.
+            return validate_result(method, blocked(BLOCKED_METHODS[method]))
+        expired = [
+            tracked_key
+            for tracked_key, (_count, tracked_deadline) in self._native_callback_counts.items()
+            if tracked_deadline <= now and tracked_key not in self._native_inflight
+        ]
+        for tracked_key in expired:
+            del self._native_callback_counts[tracked_key]
+        budget = _callback_budget(original_scope)
+        prior_callbacks, _prior_deadline = self._native_callback_counts.get(
+            key, (0, original_scope.deadline_at)
+        )
+        if prior_callbacks >= budget:
+            raise HostBlocked("native_callback_budget_exceeded")
+        if (
+            key not in self._native_callback_counts
+            and len(self._native_callback_counts) >= _MAX_CALLBACK_TRACKED_INVOCATIONS
+        ):
+            raise HostBlocked("rpc_capacity_exhausted")
+
+        original_boot = self.boot_nonce
+        boot_gen = self._boot_gen
+        composition_epoch = original_scope.binding.epoch_for(method)
+        self._native_inflight.add(key)
+        self._native_callback_counts[key] = (prior_callbacks + 1, original_scope.deadline_at)
+        self._unresolved += 1
+        try:
+            self._out_seq += 1
+            seq = self._out_seq
+            request_id = f"native-{seq}"
+            frame = {
+                "protocol": 1,
+                "boot_nonce": original_boot,
+                "request_id": request_id,
+                "seq": seq,
+                "kind": "request",
+                "method": method,
+                "invocation_ref": key,
+                "composition_epoch": composition_epoch,
+                "composition_digest": self.reviewed.composition_digest,
+                "package_digest": self.reviewed.package_digest,
+                "deadline_at": deadline,
+                "payload": payload,
+            }
+            called_scope = CalledServiceInvocation(
+                original_scope,
+                method,
+                composition_epoch,
+                deadline,
+                request_id,
+                original_boot,
+            )
+            remaining = max(0.0, (deadline - int(get_clock().time() * 1000)) / 1000)
+            try:
+                async with get_clock().timeout(remaining):
+                    result = await self.service_dispatch.dispatch(frame, called_scope=called_scope)
+            except TimeoutError as exc:
+                raise HostBlocked("deadline_expired") from exc
+            if self.boot_nonce != original_boot or not self.admitting or self.reviewed is None:
+                raise HostBlocked("boot_changed_or_admission_closed")
+            if int(get_clock().time() * 1000) >= deadline:
+                raise HostBlocked("deadline_expired")
+            return validate_result(method, result)
+        finally:
+            if self._boot_gen == boot_gen:
+                self._unresolved -= 1
+                self._native_inflight.discard(key)
 
     async def activate_facade(self, request: dict[str, Any]) -> dict[str, Any]:
         """Acknowledge facade activation for a composed domain on this native boot."""

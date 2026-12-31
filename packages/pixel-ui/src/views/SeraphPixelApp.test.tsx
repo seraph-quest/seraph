@@ -9,6 +9,7 @@ import {
   MessageKind,
   RpgView,
   SettingsSection,
+  StreamVerificationState,
   SttBackendMode,
   ThemeMode,
   VpnConnectivityState,
@@ -157,10 +158,16 @@ function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
       return new Response(JSON.stringify([]), { status: 200 });
     }
     if (path.startsWith("/api/coach/journal/rhythm")) {
-      return new Response(JSON.stringify({ paused: false, morning_checkin_time: "09:00" }), { status: 200 });
+      return new Response(
+        JSON.stringify({ rules: { morning: { per: "day", times: null } }, rest_days: [], started: "2026-12-01", since: {} }),
+        { status: 200 },
+      );
     }
     if (path.startsWith("/api/coach/journal/checkins/morning/focus")) {
-      return new Response(JSON.stringify({ headline: "Finish Tauri NSPanel HUD" }), { status: 200 });
+      return new Response(
+        JSON.stringify({ record_id: "prin-hud", kind: "principle", title: "Finish Tauri NSPanel HUD" }),
+        { status: 200 },
+      );
     }
     if (path.startsWith("/api/user/profile")) {
       return new Response(
@@ -368,8 +375,8 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     expect(screen.queryByText(/NaN%/)).not.toBeInTheDocument();
     expect(screen.getByText("Finish Tauri NSPanel HUD")).toBeInTheDocument();
 
-    // Clicking Start Check-In routes to Sanctum single chat rather than opening a second input.
-    fireEvent.click(screen.getByRole("button", { name: /Start Check-In in Sanctum/i }));
+    // Clicking Start Check-In routes to Chat single thread rather than opening a second input.
+    fireEvent.click(screen.getByRole("button", { name: /Start Check-In in Chat/i }));
     await waitFor(() => {
       expect(screen.getByTestId("sanctum-view")).toBeInTheDocument();
     });
@@ -486,7 +493,7 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
     expect(clearVoiceError).toHaveBeenCalledTimes(2);
 
-    const pwInput = screen.getByLabelText("Sanctum Operator Password");
+    const pwInput = screen.getByLabelText("Operator Password");
     fireEvent.change(pwInput, { target: { value: "secret-pass" } });
     fireEvent.submit(pwInput.closest("form")!);
     await waitFor(() => {
@@ -563,10 +570,16 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
       apiFetch: vi.fn(async (path: string) => {
         calledPaths.push(path);
         if (path.startsWith("/api/coach/journal/rhythm")) {
-          return new Response(JSON.stringify({ paused: false, morning_checkin_time: "08:30" }), { status: 200 });
+          return new Response(
+            JSON.stringify({ rules: { morning: { per: "day", times: null } }, rest_days: [], started: "2026-12-01", since: {} }),
+            { status: 200 },
+          );
         }
         if (path.startsWith("/api/coach/journal/checkins/morning/focus")) {
-          return new Response(JSON.stringify({ headline: "Mobile focus ready" }), { status: 200 });
+          return new Response(
+            JSON.stringify({ record_id: "prin-mob", kind: "principle", title: "Mobile focus ready" }),
+            { status: 200 },
+          );
         }
         if (path.startsWith("/api/coach/journal/records")) {
           return new Response(
@@ -799,8 +812,26 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     rerender(<SeraphPixelApp bridge={bridge} mode="hud" />);
     fireEvent.click(screen.getByRole("button", { name: "Review in Settings" }));
     await waitFor(() => {
-      expect(expandToConsole).toHaveBeenCalledWith(RpgView.Armory);
+      expect(expandToConsole).toHaveBeenCalledWith(RpgView.Sanctum);
     });
+    expect(expandToConsole).not.toHaveBeenCalledWith(RpgView.Armory);
+
+    // Digest-bearing approval must never POST {} to /approve
+    snapshot.messages = [
+      {
+        id: "apr-msg-3",
+        kind: MessageKind.Approval,
+        content: "Write file?",
+        timestamp: 1_700_000_005_000,
+        approvalId: "apr-3",
+        toolName: "custom.write",
+        payloadDigest: "a".repeat(64),
+        riskLevel: "high",
+      },
+    ];
+    rerender(<SeraphPixelApp bridge={bridge} mode="hud" />);
+    expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Review in Settings" })).toBeInTheDocument();
   });
 
   it("renders Sanctum TTS banner, proactive/clarification cards, and user bubble edit-retry", async () => {
@@ -897,7 +928,7 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     expect(screen.queryByRole("button", { name: "Deny" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Review in Settings" }));
     await waitFor(() => {
-      expect(expandToConsole).toHaveBeenCalledWith(RpgView.Armory);
+      expect(expandToConsole).toHaveBeenCalledWith(RpgView.Sanctum);
     });
     unmountHud();
 
@@ -1509,5 +1540,49 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     const packResult = await screen.findByTestId("search-result-pack:research-pack");
     fireEvent.click(within(packResult).getByRole("button"));
     expect(openSettings).toHaveBeenCalledWith(SettingsSection.Extensions, "pack:research-pack");
+  });
+
+  it("hides retracted plaintext when StreamVerificationState is ReceiptFailed and gates missing-toolName HUD approvals", async () => {
+    const { bridge, snapshot } = createMockBridge();
+    snapshot.messages = [
+      {
+        id: "msg-retracted",
+        kind: MessageKind.Agent,
+        content: "SECRET_UNVERIFIED_PLAINTEXT_MUST_NOT_RENDER",
+        timestamp: 1_700_000_010_000,
+        verificationState: StreamVerificationState.ReceiptFailed,
+      },
+    ];
+    const { unmount } = render(<SeraphPixelApp bridge={bridge} />);
+    expect(await screen.findByTestId("stream-verification-badge")).toHaveTextContent(
+      "Verification failed — retracted",
+    );
+    expect(screen.getByTestId("retracted-stream-message")).toBeInTheDocument();
+    expect(screen.queryByText(/SECRET_UNVERIFIED_PLAINTEXT_MUST_NOT_RENDER/)).not.toBeInTheDocument();
+    unmount();
+
+    // HUD must also suppress retracted plaintext on ReceiptFailed
+    const { unmount: unmountHudRetracted } = render(<SeraphPixelApp bridge={bridge} mode="hud" />);
+    expect(await screen.findByTestId("hud-retracted-stream-message")).toHaveAttribute("role", "alert");
+    expect(screen.getByTestId("hud-retracted-stream-message")).toHaveTextContent(
+      "Verification failed — retracted",
+    );
+    expect(screen.queryByText(/SECRET_UNVERIFIED_PLAINTEXT_MUST_NOT_RENDER/)).not.toBeInTheDocument();
+    unmountHudRetracted();
+
+    // Missing toolName approval in HUD must fail closed to Review in Settings
+    snapshot.messages = [
+      {
+        id: "apr-missing-tool",
+        kind: MessageKind.Approval,
+        content: "Unknown action",
+        timestamp: 1_700_000_011_000,
+        approvalId: "apr-unk-1",
+        riskLevel: "high",
+      },
+    ];
+    render(<SeraphPixelApp bridge={bridge} mode="hud" />);
+    expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Review in Settings" })).toBeInTheDocument();
   });
 });

@@ -180,10 +180,10 @@ def validate_step_candidate(candidate, *, coach: bool = False) -> dict:
 async def chat_runtime_status(host=None) -> dict:
     """Which loop chat runs on now, and the exact fix when it cannot run."""
     from src.db.engine import get_session
-    from .bridge import cordis_host, cordis_recovery, drift_recovery
+    from .bridge import cordis_host, cordis_recovery, drift_recovery, select_composition_host
     from .ownership import inventory
     from .ownership import CompositionBindingError, _checked_row
-    host = host or cordis_host
+    host = host or select_composition_host(override=cordis_host)
     try:
         async with get_session() as db:
             rows = await inventory(db)
@@ -295,9 +295,9 @@ async def replayed_ingress_is_duplicate(*, operator, conversation_session_id: st
     False: the earlier attempt ended without a row (``agent_turn_replayed``).
     """
     from src.agent.session import session_manager
-    from .bridge import cordis_host
+    from .bridge import cordis_host, select_composition_host
     from .service_jobs import _jobs
-    host = host or cordis_host
+    host = host or select_composition_host(override=cordis_host)
     # The turn is read before the row: an original that ends in between has already written its row.
     job_id = _turn_job_id(operator.session_id, conversation_session_id, message_id)
     # Read first: once an admission left the set, its turn is claimed or closed.
@@ -642,10 +642,10 @@ class CordisTurn:
         from src.auth.ownership import _current_root, reauthenticate_operator
         from src.db.engine import get_session
         from src.workflows.job_runtime import DurableJobIdentity, DurableJobSpec
-        from .bridge import cordis_host
+        from .bridge import cordis_host, select_composition_host
         from .ownership import CompositionBindingError, bind_invocation
         from .service_jobs import _grants, _jobs
-        host, jobs = host or cordis_host, _jobs(jobs)
+        host, jobs = host or select_composition_host(override=cordis_host), _jobs(jobs)
         if profile not in PROFILES:
             raise TurnBlocked("agent_turn_profile_invalid")
         if (profile == "coach") != (coach_request is not None) or (

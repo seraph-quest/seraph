@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 class AttentionSourceKind(StrEnum):
     GUARDIAN_INBOX = "guardian_inbox"
+    CONNECTOR_TRIAGE = "connector_triage"
     PROGRAMME_DIGEST = "programme_digest"
     GUARDIAN_OPPORTUNITY = "guardian_opportunity"
     COACH_CHECKIN = "coach_checkin"
@@ -94,7 +95,8 @@ async def build_attention_projection(
         for raw in inbox_payload.get("items", []):
             if not isinstance(raw, dict):
                 continue
-            if str(raw.get("source_kind") or "") == AttentionSourceKind.GUARDIAN_OPPORTUNITY.value:
+            raw_source_kind = str(raw.get("source_kind") or "")
+            if raw_source_kind == AttentionSourceKind.GUARDIAN_OPPORTUNITY.value:
                 continue
             item_id = str(raw.get("id") or raw.get("item_id") or "").strip()
             if not item_id:
@@ -103,6 +105,30 @@ async def build_attention_projection(
             if state in {"dismissed", "accepted", "completed", "archived", "resolved", "expired"}:
                 continue
             allowed = raw.get("allowed_actions")
+            if raw_source_kind == inbox_service.CONNECTOR_TRIAGE_SOURCE_KIND:
+                raw_outcome = str(raw.get("outcome") or "").strip()
+                if raw_outcome not in {"tell_now", "prepare", "follow_up", "stay_silent"}:
+                    raw_outcome = "stay_silent" if state == "snoozed" else "tell_now"
+                raw_reason = str(raw.get("outcome_reason") or ("deferred_quiet_hours" if state == "snoozed" else "connector_triage_pending"))
+                _add(
+                    {
+                        "id": item_id,
+                        "source_kind": AttentionSourceKind.CONNECTOR_TRIAGE.value,
+                        "connector_id": str(raw.get("connector_id") or ""),
+                        "title": str(raw.get("title") or raw.get("headline") or "Connector Triage Update"),
+                        "summary": str(raw.get("summary") or raw.get("why_now") or ""),
+                        "state": state,
+                        "outcome": raw_outcome,
+                        "outcome_reason": raw_reason,
+                        "judgment_rule_effect": str(raw.get("judgment_rule_effect") or "allow"),
+                        "matched_rule_ids": list(raw.get("matched_rule_ids") or []),
+                        "revision": int(raw.get("revision") or 1),
+                        "created_at": _iso_or_none(raw.get("created_at")),
+                        "updated_at": _iso_or_none(raw.get("updated_at") or raw.get("created_at")),
+                        "available_actions": list(allowed) if isinstance(allowed, (list, tuple)) else [],
+                    }
+                )
+                continue
             _add(
                 {
                     "id": item_id,

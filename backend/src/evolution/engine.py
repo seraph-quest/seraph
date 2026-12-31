@@ -2951,3 +2951,170 @@ def reject_skill_draft(
             "status": "rejected",
             "draft": updated.to_dict(),
         }
+
+
+# ─── Deterministic Repeated-Tool-Sequence Detector (#1321) ───────────────
+
+
+@dataclass(frozen=True)
+class RepeatedToolSequenceCandidate:
+    """Deterministic zero-LLM pattern discovered across completed tool traces."""
+
+    tool_sequence: tuple[str, ...]
+    trace_ids: tuple[str, ...]
+    occurrence_count: int
+    suggested_skill_name: str
+    suggested_description: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tool_sequence": list(self.tool_sequence),
+            "trace_ids": list(self.trace_ids),
+            "occurrence_count": self.occurrence_count,
+            "suggested_skill_name": self.suggested_skill_name,
+            "suggested_description": self.suggested_description,
+        }
+
+
+def _extract_completed_trace_tools(trace: Mapping[str, Any]) -> tuple[str, tuple[str, ...]] | None:
+    status = str(trace.get("status") or "completed").strip().lower()
+    if status not in {"completed", "succeeded"}:
+        return None
+    trace_id = _safe_lineage_identifier(str(trace.get("trace_id") or ""))
+    if not trace_id:
+        return None
+    raw_steps = trace.get("steps")
+    tools: list[str] = []
+    if isinstance(raw_steps, Sequence) and not isinstance(raw_steps, (str, bytes)):
+        for step in raw_steps:
+            if isinstance(step, TraceStepInput):
+                name = str(step.tool_name or "").strip().lower()
+            elif isinstance(step, Mapping):
+                name = str(step.get("tool_name") or "").strip().lower()
+            elif isinstance(step, str):
+                name = step.strip().lower()
+            else:
+                continue
+            if name and _SKILL_PERMISSION_RE.fullmatch(name):
+                tools.append(name)
+    if not tools:
+        return None
+    return trace_id, tuple(tools)
+
+
+def detect_repeated_tool_sequences(
+    traces: Sequence[Mapping[str, Any]],
+    *,
+    min_traces: int = 2,
+    min_sequence_length: int = 3,
+    max_candidates: int = 5,
+) -> list[RepeatedToolSequenceCandidate]:
+    """Deterministically detect repeated >=3-tool sequences across >=2 completed traces (zero LLM)."""
+    req_traces = max(2, int(min_traces))
+    req_len = max(3, int(min_sequence_length))
+    parsed: list[tuple[str, tuple[str, ...]]] = []
+    seen_trace_ids: set[str] = set()
+    for trace in traces:
+        if not isinstance(trace, Mapping):
+            continue
+        item = _extract_completed_trace_tools(trace)
+        if item is None or item[0] in seen_trace_ids:
+            continue
+        seen_trace_ids.add(item[0])
+        parsed.append(item)
+
+    if len(parsed) < req_traces:
+        return []
+
+    seq_to_traces: dict[tuple[str, ...], set[str]] = {}
+    for trace_id, tools in parsed:
+        n = len(tools)
+        if n < req_len:
+            continue
+        for length in range(req_len, min(n, 8) + 1):
+            for start in range(0, n - length + 1):
+                sub = tools[start : start + length]
+                seq_to_traces.setdefault(sub, set()).add(trace_id)
+
+    qualifying = [
+        (seq, tuple(sorted(tids)))
+        for seq, tids in seq_to_traces.items()
+        if len(tids) >= req_traces
+    ]
+    qualifying.sort(key=lambda item: (-len(item[0]), -len(item[1]), item[0]))
+
+    # Keep maximal sequences (drop strict sub-sequences already covered by the same trace set).
+    kept: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+    for seq, tids in qualifying:
+        tids_set = set(tids)
+        subsumed = False
+        for k_seq, k_tids in kept:
+            if len(k_seq) > len(seq) and tids_set.issubset(set(k_tids)):
+                joined_k = "\x00" + "\x00".join(k_seq) + "\x00"
+                joined_s = "\x00" + "\x00".join(seq) + "\x00"
+                if joined_s in joined_k:
+                    subsumed = True
+                    break
+        if not subsumed:
+            kept.append((seq, tids))
+        if len(kept) >= max(1, int(max_candidates)):
+            break
+
+    candidates: list[RepeatedToolSequenceCandidate] = []
+    for seq, tids in kept:
+        digest = _sha256_text("->".join(seq))[:8]
+        pretty = " -> ".join(seq)
+        candidates.append(
+            RepeatedToolSequenceCandidate(
+                tool_sequence=seq,
+                trace_ids=tids,
+                occurrence_count=len(tids),
+                suggested_skill_name=f"Repeated Workflow {digest}",
+                suggested_description=f"Reusable sequence ({pretty}) observed across {len(tids)} completed traces.",
+            )
+        )
+    return candidates
+
+
+def propose_skill_drafts_from_repeated_traces(
+    traces: Sequence[Mapping[str, Any]],
+    *,
+    min_traces: int = 2,
+    min_sequence_length: int = 3,
+    max_drafts: int = 3,
+    persist: bool = True,
+    authority_check: EvolutionAuthorityCheck | None = None,
+) -> list[dict[str, Any]]:
+    """Propose PENDING_REVIEW SKILL.md drafts for repeated tool sequences (never auto-activating)."""
+    require_evolution_operator_authority()
+    _check_evolution_boundary(authority_check)
+    candidates = detect_repeated_tool_sequences(
+        traces,
+        min_traces=min_traces,
+        min_sequence_length=min_sequence_length,
+        max_candidates=max_drafts,
+    )
+    drafts: list[dict[str, Any]] = []
+    for candidate in candidates:
+        steps = [
+            TraceStepInput(
+                tool_name=tool_name,
+                summary=f"Execute `{tool_name}` as step {idx} of the repeated workflow.",
+                outcome="succeeded",
+                step_number=idx,
+            )
+            for idx, tool_name in enumerate(candidate.tool_sequence, start=1)
+        ]
+        draft = draft_skill_from_trace(
+            trace_id=candidate.trace_ids[0],
+            skill_name=candidate.suggested_skill_name,
+            description=candidate.suggested_description,
+            steps=steps,
+            guardrails=(
+                f"Observed across {candidate.occurrence_count} completed traces: {', '.join(candidate.trace_ids[:5])}.",
+            ),
+            authority_check=authority_check,
+            persist=persist,
+        )
+        drafts.append(draft)
+    return drafts

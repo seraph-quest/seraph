@@ -426,3 +426,200 @@ async def reconcile_source_upload(request: Request, identifier: str, expected_re
             return projection(row)
     except BoardError as exc:
         _raise_board_error(exc)
+
+
+# ------------------------------------ iterative co-edited documents (#1319)
+
+import asyncio
+from src.work_board.coedit_documents import (
+    CoEditDocumentCreate,
+    CoEditOperatorEditRequest,
+    CoEditProposalCreateRequest,
+    CoEditProposalDecisionRequest,
+    CoEditRevertRequest,
+    MAX_MARKDOWN_BYTES as _COEDIT_MAX_MARKDOWN_BYTES,
+    MAX_PROPOSED_BODY_BYTES as _COEDIT_MAX_PROPOSED_BODY_BYTES,
+    apply_operator_edit as _coedit_apply_operator_edit,
+    create_document as _coedit_create_document,
+    decide_seraph_patch as _coedit_decide_seraph_patch,
+    export_document_markdown as _coedit_export_document_markdown,
+    get_document as _coedit_get_document,
+    list_documents as _coedit_list_documents,
+    propose_seraph_patch as _coedit_propose_seraph_patch,
+    revert_to_revision as _coedit_revert_to_revision,
+)
+
+_COEDIT_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+_COEDIT_EDIT_BODY_MAX = _COEDIT_MAX_MARKDOWN_BYTES + 16384
+_COEDIT_PROPOSAL_BODY_MAX = _COEDIT_MAX_PROPOSED_BODY_BYTES + 16384
+_COEDIT_SMALL_BODY_MAX = 8192
+
+
+async def _coedit_json_body(request: Request, model, *, maximum: int):
+    """Bound streaming JSON bodies on co-edit mutations."""
+    from pydantic import ValidationError
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        raise HTTPException(
+            status_code=415,
+            detail={"code": "coedit_json_required"},
+            headers=_COEDIT_HEADERS,
+        )
+    raw = bytearray()
+    async with contextlib.aclosing(request.stream()) as body_chunks:
+        async for chunk in body_chunks:
+            if len(raw) + len(chunk) > maximum:
+                raise HTTPException(
+                    status_code=413,
+                    detail={"code": "coedit_request_bound"},
+                    headers=_COEDIT_HEADERS,
+                )
+            raw.extend(chunk)
+    try:
+        return model.model_validate_json(bytes(raw))
+    except ValidationError as exc:
+        errors = [{"field": list(err["loc"]), "code": err["type"]} for err in exc.errors()[:32]]
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "coedit_fields_invalid", "errors": errors},
+            headers=_COEDIT_HEADERS,
+        ) from None
+
+
+@router.get("/coedit")
+async def list_coedit_documents(request: Request):
+    from fastapi.responses import JSONResponse
+    owner = _owner(_operator(request))
+    try:
+        documents = await asyncio.to_thread(_coedit_list_documents, owner)
+        return JSONResponse(
+            {"documents": [doc.model_dump(mode="json") for doc in documents]},
+            headers=_COEDIT_HEADERS,
+        )
+    except BoardError as exc:
+        _raise_board_error(exc)
+
+
+@router.post("/coedit", status_code=201)
+async def create_coedit_document(request: Request):
+    from fastapi.responses import JSONResponse
+    owner = _owner(_operator(request))
+    body = await _coedit_json_body(request, CoEditDocumentCreate, maximum=_COEDIT_EDIT_BODY_MAX)
+    try:
+        doc = await asyncio.to_thread(
+            _coedit_create_document,
+            owner,
+            body.title,
+            body.initial_markdown,
+            goal_id=body.goal_id,
+            task_id=body.task_id,
+        )
+        return JSONResponse(doc.model_dump(mode="json"), status_code=201, headers=_COEDIT_HEADERS)
+    except BoardError as exc:
+        _raise_board_error(exc)
+
+
+@router.get("/coedit/{doc_id}")
+async def get_coedit_document(request: Request, doc_id: str):
+    from fastapi.responses import JSONResponse
+    owner = _owner(_operator(request))
+    try:
+        doc = await asyncio.to_thread(_coedit_get_document, owner, doc_id)
+        return JSONResponse(doc.model_dump(mode="json"), headers=_COEDIT_HEADERS)
+    except BoardError as exc:
+        _raise_board_error(exc)
+
+
+@router.put("/coedit/{doc_id}")
+async def edit_coedit_document(request: Request, doc_id: str):
+    from fastapi.responses import JSONResponse
+    owner = _owner(_operator(request))
+    body = await _coedit_json_body(request, CoEditOperatorEditRequest, maximum=_COEDIT_EDIT_BODY_MAX)
+    try:
+        doc = await asyncio.to_thread(
+            _coedit_apply_operator_edit,
+            owner,
+            doc_id,
+            body.expected_revision,
+            body.markdown_body,
+            note=body.note,
+        )
+        return JSONResponse(doc.model_dump(mode="json"), headers=_COEDIT_HEADERS)
+    except BoardError as exc:
+        _raise_board_error(exc)
+
+
+@router.post("/coedit/{doc_id}/proposals")
+async def propose_coedit_patch(request: Request, doc_id: str):
+    from fastapi.responses import JSONResponse
+    owner = _owner(_operator(request))
+    body = await _coedit_json_body(request, CoEditProposalCreateRequest, maximum=_COEDIT_PROPOSAL_BODY_MAX)
+    try:
+        doc = await asyncio.to_thread(
+            _coedit_propose_seraph_patch,
+            owner,
+            doc_id,
+            body.expected_revision,
+            body.section_heading,
+            body.proposed_body,
+            body.rationale,
+            source_ref=body.source_ref,
+        )
+        return JSONResponse(doc.model_dump(mode="json"), headers=_COEDIT_HEADERS)
+    except BoardError as exc:
+        _raise_board_error(exc)
+
+
+@router.post("/coedit/{doc_id}/proposals/{proposal_id}/decide")
+async def decide_coedit_patch(request: Request, doc_id: str, proposal_id: str):
+    from fastapi.responses import JSONResponse
+    owner = _owner(_operator(request))
+    body = await _coedit_json_body(request, CoEditProposalDecisionRequest, maximum=_COEDIT_SMALL_BODY_MAX)
+    try:
+        doc = await asyncio.to_thread(
+            _coedit_decide_seraph_patch,
+            owner,
+            doc_id,
+            proposal_id,
+            body.expected_revision,
+            body.accept,
+        )
+        return JSONResponse(doc.model_dump(mode="json"), headers=_COEDIT_HEADERS)
+    except BoardError as exc:
+        _raise_board_error(exc)
+
+
+@router.post("/coedit/{doc_id}/revert")
+async def revert_coedit_document(request: Request, doc_id: str):
+    from fastapi.responses import JSONResponse
+    owner = _owner(_operator(request))
+    body = await _coedit_json_body(request, CoEditRevertRequest, maximum=_COEDIT_SMALL_BODY_MAX)
+    try:
+        doc = await asyncio.to_thread(
+            _coedit_revert_to_revision,
+            owner,
+            doc_id,
+            body.expected_revision,
+            body.target_revision,
+        )
+        return JSONResponse(doc.model_dump(mode="json"), headers=_COEDIT_HEADERS)
+    except BoardError as exc:
+        _raise_board_error(exc)
+
+
+@router.get("/coedit/{doc_id}/export")
+async def export_coedit_document(request: Request, doc_id: str):
+    from fastapi.responses import Response
+    owner = _owner(_operator(request))
+    try:
+        payload, filename = await asyncio.to_thread(_coedit_export_document_markdown, owner, doc_id)
+        return Response(
+            payload,
+            media_type="text/markdown; charset=utf-8",
+            headers={
+                **_COEDIT_HEADERS,
+                "Content-Disposition": f'attachment; filename="{filename}"',
+            },
+        )
+    except BoardError as exc:
+        _raise_board_error(exc)

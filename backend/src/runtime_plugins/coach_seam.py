@@ -1,4 +1,4 @@
-"""The opt-in Coach readiness gate (#1471). Only the reviewed Cordis owner can serve."""
+"""The opt-in Coach readiness gate (#1471). Only the reviewed native or Cordis owner can serve."""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -65,6 +65,8 @@ class CoachSeam(CapabilitySeam):
     def _blocked(self, reason: str, state: str = "blocked") -> SeamBlock:
         if reason in {"cordis_boot_proof_missing", "cordis_boot_nonce_changed"}:
             reason = reason.replace("cordis_", "coach_", 1)
+        elif reason in {"native_boot_proof_missing", "native_boot_nonce_changed"}:
+            reason = reason.replace("native_", "coach_", 1)
         return super()._blocked(reason, state)
 
     def _selected(self) -> bool:
@@ -79,8 +81,8 @@ class CoachSeam(CapabilitySeam):
         if state_gate()[0] != "active":
             return None, self._blocked("coach_state_provider_unavailable")
         activation, block = await super()._decide()
-        if activation is not None and activation.owner_kind != "cordis":
-            return None, self._blocked("cordis_boot_proof_missing")
+        if activation is not None and activation.owner_kind not in {"cordis", "native"}:
+            return None, self._blocked("coach_boot_proof_missing")
         return activation, block
 
     def evaluate(self) -> SeamBlock | None:

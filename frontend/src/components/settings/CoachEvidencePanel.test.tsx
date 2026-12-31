@@ -7,8 +7,8 @@ vi.mock("../../lib/api", () => ({ apiFetch: vi.fn() }));
 
 const response = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), { status });
-const runtime = (state: string) => response({
-  capability_runtime: { seams: [{ domain: "seraph.coach.v1", state, owner_kind: "cordis" }] },
+const runtime = (state: string, owner_kind: "cordis" | "native" = "cordis") => response({
+  capability_runtime: { seams: [{ domain: "seraph.coach.v1", state, owner_kind }] },
 });
 const defaults = { goals: false, work: false, daily_briefing: false, end_of_day_report: false, calendar: false };
 
@@ -49,4 +49,11 @@ it("does not present an unconfirmed setting after a failed write", async () => {
   fireEvent.click(await screen.findByRole("checkbox", { name: "Calendar busy time" }));
   expect(await screen.findByText(/could not confirm the change/i)).toBeInTheDocument();
   expect(screen.queryByRole("checkbox")).toBeNull();
+});
+
+it("loads Coach evidence settings when Coach is active under native ownership", async () => {
+  vi.mocked(apiFetch).mockResolvedValueOnce(runtime("active", "native"))
+    .mockResolvedValueOnce(response(defaults));
+  render(<CoachEvidencePanel />);
+  expect(await screen.findByRole("checkbox", { name: "Calendar busy time" })).not.toBeChecked();
 });

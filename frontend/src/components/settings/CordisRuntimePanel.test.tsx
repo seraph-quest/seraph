@@ -144,6 +144,8 @@ it("shows a blocked guardian loop and every non-ready runtime domain with its fi
   expect(pending).not.toHaveTextContent("seraph.agent-loop.v1");
   expect(normalizeGuardianRuntime({ loop: "blocked", owner_epoch: 2, reason: null, recovery: null })).toBeNull();
   expect(normalizeRuntimeDomains([{ domain: "x", owner_kind: "root", epoch: 1, state: "ready", reason: null, recovery: null }])).toEqual([]);
+  expect(normalizeRuntimeDomains([{ domain: "seraph.coach.v1", owner_kind: "native", epoch: 2, state: "ready", reason: null, recovery: null }]))
+    .toEqual([{ domain: "seraph.coach.v1", owner_kind: "native", epoch: 2, state: "ready", reason: null, recovery: null }]);
 });
 it("lists every domain when the backend reports the runtime inventory as unavailable (#1020)", async () => {
   // The exact fallback rows /api/status emits when the inventory read raises.

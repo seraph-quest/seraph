@@ -5,6 +5,7 @@ export function isCoachActive(runtime: unknown): boolean {
   return Array.isArray(status?.seams) && status.seams.some((value: unknown) => {
     if (!value || typeof value !== "object") return false;
     const seam = value as Record<string, unknown>;
-    return seam.domain === "seraph.coach.v1" && seam.state === "active" && seam.owner_kind === "cordis";
+    return seam.domain === "seraph.coach.v1" && seam.state === "active"
+      && (seam.owner_kind === "cordis" || seam.owner_kind === "native");
   });
 }

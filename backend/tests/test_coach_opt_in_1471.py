@@ -155,6 +155,157 @@ async def test_coach_canonical_transaction_rechecks_epoch_nonce_and_state(db, mo
         await require_current(None)
 
 
+async def test_native_coach_activation_epoch_fencing_and_fail_closed_guards(db, monkeypatch):
+    from tests.test_cordis_services_core import _boot_host
+    from src.runtime_plugins.cutover import transition_domain
+    from src.runtime_plugins.native_host import NativeCompositionHost, default_native_service_specs
+    from src.runtime_plugins.ownership import CompositionBindingError, seed_legacy_inventory_sync
+
+    async with db.engine.begin() as conn:
+        await conn.run_sync(seed_legacy_inventory_sync)
+    set_state_gate("active")
+
+    # Unselected Coach bundle fails closed even on native transition.
+    native_host = NativeCompositionHost(services=default_native_service_specs())
+    await native_host.start()
+    try:
+        with pytest.raises(CompositionBindingError, match="composition_bundle_not_selected"):
+            await transition_domain(COACH_DOMAIN, "native", host=native_host, actor="operator:test")
+
+        bundles = _select_coach(monkeypatch)
+        # Non-Coach domain refuses target="native".
+        with pytest.raises(CompositionBindingError, match="composition_cutover_domain_invalid"):
+            await transition_domain("seraph.browser.v1", "native", host=native_host, actor="operator:test")
+        # Coach refuses legacy target.
+        with pytest.raises(CompositionBindingError, match="coach_requires_native_or_cordis"):
+            await transition_domain(COACH_DOMAIN, "legacy", host=native_host, actor="operator:test")
+        # Missing native boot proof fails closed.
+        with pytest.raises(CompositionBindingError, match="native_boot_proof_missing"):
+            await transition_domain(COACH_DOMAIN, "native", host=None, actor="operator:test")
+        # Legacy owner row cannot serve Coach even when bundle is selected and native host is running.
+        status_legacy = await coach_seam.attach(native_host, bundles=bundles, audit=False)
+        assert status_legacy["reason"] == "coach_boot_proof_missing"
+
+        # Transition COACH_DOMAIN legacy -> native at epoch 2.
+        receipt = await transition_domain(COACH_DOMAIN, "native", host=native_host, actor="operator:test")
+        expected_digest = native_host.reviewed.plugin_digests[COACH_DOMAIN]
+        assert (receipt["owner_kind"], receipt["epoch"], receipt["state"]) == ("native", 2, "ready")
+
+        # Cross-host spoofing: CordisHost cannot prove a native owner row.
+        cordis_host = _boot_host({COACH_DOMAIN: expected_digest})
+        assert (await coach_seam.attach(cordis_host, bundles=bundles, audit=False))["reason"] == "coach_boot_proof_missing"
+        # Selection mismatch still fails closed.
+        assert (
+            await coach_seam.attach(native_host, bundles=profiles.PROFILES["local"].bundles, audit=False)
+        )["reason"] == "coach_selection_mismatch"
+
+        # Valid native activation succeeds and binds boot_nonce + epoch + digest.
+        status = await coach_seam.attach(native_host, bundles=bundles, audit=False)
+        assert status["state"] == "active"
+        assert status["owner_kind"] == "native"
+        assert status["epoch"] == 2
+        async with get_session() as session:
+            active = await require_current(session)
+            assert (active.owner_kind, active.epoch, active.composition_digest) == ("native", 2, expected_digest)
+
+        # Boot nonce change immediately blocks use.
+        original_nonce = native_host.boot_nonce
+        native_host.boot_nonce = "f" * 64
+        with pytest.raises(CapabilityUnavailable, match="coach_boot_nonce_changed"):
+            await require_current(None)
+        native_host.boot_nonce = original_nonce
+
+        # DB epoch change fails closed in require_current.
+        async with get_session() as session:
+            await session.execute(
+                update(RuntimeCompositionState)
+                .where(RuntimeCompositionState.runtime_domain == COACH_DOMAIN)
+                .values(owner_kind="native", state="ready", epoch=3, composition_digest=expected_digest)
+            )
+            await session.commit()
+        async with get_session() as session:
+            with pytest.raises(CapabilityUnavailable, match="coach_owner_changed"):
+                await require_current(session)
+
+        # State provider loss fails closed.
+        set_state_gate("failed", "test_state_lost")
+        with pytest.raises(CapabilityUnavailable, match="coach_state_provider_unavailable"):
+            await require_current(None)
+    finally:
+        await native_host.stop()
+
+
+async def test_native_coach_rejects_cordis_row_with_native_host_and_state_unavailable(db, monkeypatch):
+    from src.runtime_plugins.native_host import NativeCompositionHost, default_native_service_specs
+    from src.runtime_plugins.ownership import seed_legacy_inventory_sync
+
+    bundles = _select_coach(monkeypatch)
+    async with db.engine.begin() as conn:
+        await conn.run_sync(seed_legacy_inventory_sync)
+    await _coach_owner(epoch=2, digest="d" * 64)
+    set_state_gate("failed", "test_state_lost")
+    native_host = NativeCompositionHost(services=default_native_service_specs())
+    await native_host.start()
+    try:
+        assert (await coach_seam.attach(native_host, bundles=bundles, audit=False))["reason"] == "coach_state_provider_unavailable"
+        set_state_gate("active")
+        assert (await coach_seam.attach(native_host, bundles=bundles, audit=False))["reason"] == "coach_boot_proof_missing"
+    finally:
+        await native_host.stop()
+
+
+async def test_native_owner_kind_restricted_to_coach_and_rejects_cross_host_proof(db, monkeypatch):
+    from tests.test_cordis_services_core import _boot_host
+    from src.runtime_plugins.cutover import transition_domain
+    from src.runtime_plugins.native_host import NativeCompositionHost, default_native_service_specs
+    from src.runtime_plugins.ownership import (
+        CompositionBindingError,
+        CompositionDependency,
+        _boot_proved,
+        composition_writer,
+        legacy_composition_digest,
+        seed_legacy_inventory_sync,
+        transition_owner,
+    )
+    from src.workspace.lifecycle import lifecycle_fence_marker
+
+    async with db.engine.begin() as conn:
+        await conn.run_sync(seed_legacy_inventory_sync)
+    _select_coach(monkeypatch)
+
+    for domain in ("seraph.browser.v1", "seraph.authority.v1"):
+        with pytest.raises(CompositionBindingError, match="composition_binding_invalid"):
+            CompositionDependency(domain, "native", 2, "a" * 64)
+
+    with lifecycle_fence_marker():
+        async with get_session() as session:
+            async with composition_writer(session):
+                for domain in ("seraph.browser.v1", "seraph.authority.v1"):
+                    expected = CompositionDependency(domain, "legacy", 1, legacy_composition_digest(domain))
+                    with pytest.raises(CompositionBindingError, match="composition_binding_invalid"):
+                        await transition_owner(
+                            session,
+                            runtime_domain=domain,
+                            expected=expected,
+                            expected_state="ready",
+                            owner_kind="native",
+                            epoch=2,
+                            composition_digest="a" * 64,
+                            state="blocked",
+                        )
+
+    native_host = NativeCompositionHost(services=default_native_service_specs())
+    await native_host.start()
+    try:
+        expected_digest = native_host.reviewed.plugin_digests[COACH_DOMAIN]
+        cordis_host = _boot_host({COACH_DOMAIN: expected_digest})
+        with pytest.raises(CompositionBindingError, match="native_boot_proof_missing"):
+            await transition_domain(COACH_DOMAIN, "native", host=cordis_host, actor="operator:test")
+        assert _boot_proved(COACH_DOMAIN, "unknown", expected_digest, native_host) is False
+    finally:
+        await native_host.stop()
+
+
 def _write_patch(path: Path, enabled: bool) -> None:
     path.write_text(json.dumps({"schema": profiles.PATCH_SCHEMA, "rows": [{"id": ROW, "value": enabled}]}))
     path.chmod(0o600)

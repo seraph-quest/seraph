@@ -2265,7 +2265,7 @@ class RuntimeCompositionState(SQLModel, table=True):
     __tablename__ = "runtime_composition_states"
 
     runtime_domain: str = Field(primary_key=True)
-    owner_kind: str  # legacy | cordis
+    owner_kind: str  # legacy | cordis | native (seraph.coach.v1 only)
     epoch: int
     composition_digest: str
     state: str  # ready | draining | blocked

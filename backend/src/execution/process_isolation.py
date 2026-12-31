@@ -2458,20 +2458,260 @@ class MacosRssWatchdogResult:
         }
 
 
+_DOCUMENT_SANDBOX_EXEC_PATH: str = _seatbelt.SANDBOX_EXEC
+_MAX_DOCUMENT_SEATBELT_PROFILE_BYTES = 16384
+_MAX_DOCUMENT_SEATBELT_SEXP_DEPTH = 4
+_DOCUMENT_ASCII_WHITESPACE = frozenset((" ", "\t", "\n", "\r"))
+_DOCUMENT_ATOM_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789*-")
+_ALLOWED_DOCUMENT_DENY_OPS = frozenset({
+    "default",
+    "network*",
+    "network",
+    "process-fork",
+})
+_ALLOWED_DOCUMENT_SEATBELT_ALLOW_OPS = frozenset({
+    "process-exec",
+    "file-read*",
+    "file-read-data",
+    "file-read-metadata",
+    "file-write-data",
+})
+_DOCUMENT_SAFE_READ_DEV_LITERALS = frozenset({
+    "/dev/null",
+    "/dev/zero",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/stdin",
+    "/dev/stdout",
+    "/dev/stderr",
+})
+_ALLOWED_DOCUMENT_WRITE_DEV_LITERALS = frozenset({
+    "/dev/null",
+    "/dev/zero",
+    "/dev/stdout",
+    "/dev/stderr",
+})
+
+
+def _resolve_document_sandbox_exec_path() -> str | None:
+    """Return the pinned non-symlink executable path for ``sandbox-exec``, else ``None``."""
+    candidate = _DOCUMENT_SANDBOX_EXEC_PATH
+    if (
+        not isinstance(candidate, str)
+        or not candidate
+        or "\x00" in candidate
+        or not os.path.isabs(candidate)
+    ):
+        return None
+    try:
+        st = os.lstat(candidate)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or not os.access(candidate, os.X_OK):
+        return None
+    return candidate
+
+
+def _is_under_safe_prefix(path: str, prefixes: tuple[str, ...]) -> bool:
+    return any(path == prefix or path.startswith(prefix + "/") for prefix in prefixes)
+
+
+def _validate_document_target_path(target_path: str) -> str:
+    if (
+        not target_path
+        or not target_path.startswith("/")
+        or target_path == "/"
+        or any(ch.isspace() for ch in target_path)
+        or ".." in target_path.split("/")
+        or posixpath.normpath(target_path) != target_path
+    ):
+        raise ValueError(f"seatbelt target path rejected: {target_path!r}")
+    return target_path
+
+
+def _tokenize_seatbelt_sexp(profile: str) -> list[tuple[str, bool] | str]:
+    tokens: list[tuple[str, bool] | str] = []
+    idx = 0
+    length = len(profile)
+    while idx < length:
+        ch = profile[idx]
+        if ch in _DOCUMENT_ASCII_WHITESPACE:
+            idx += 1
+            continue
+        code = ord(ch)
+        if code < 0x20 or code > 0x7E:
+            raise ValueError("seatbelt profile must contain printable ASCII only")
+        if ch in ("(", ")"):
+            tokens.append(ch)
+            idx += 1
+            continue
+        if ch == '"':
+            idx += 1
+            start = idx
+            closed = False
+            while idx < length:
+                cur = profile[idx]
+                cur_code = ord(cur)
+                if cur == "\\":
+                    raise ValueError("seatbelt profile string must not contain backslash escapes")
+                if cur == '"':
+                    closed = True
+                    break
+                if cur_code < 0x20 or cur_code > 0x7E:
+                    raise ValueError("seatbelt profile string must contain printable ASCII only")
+                idx += 1
+            if not closed:
+                raise ValueError("seatbelt profile contains unclosed string literal")
+            tokens.append((profile[start:idx], True))
+            idx += 1
+            continue
+        start = idx
+        while (
+            idx < length
+            and profile[idx] not in _DOCUMENT_ASCII_WHITESPACE
+            and profile[idx] not in ("(", ")")
+        ):
+            atom_ch = profile[idx]
+            if atom_ch not in _DOCUMENT_ATOM_CHARS:
+                raise ValueError(f"seatbelt profile atom contains rejected character: {atom_ch!r}")
+            idx += 1
+        atom = profile[start:idx]
+        if not atom:
+            raise ValueError("seatbelt profile contains empty atom")
+        tokens.append((atom, False))
+    return tokens
+
+
+def _parse_seatbelt_sexp(profile: str) -> list[list[object]]:
+    tokens = _tokenize_seatbelt_sexp(profile)
+    forms: list[list[object]] = []
+    stack: list[list[object]] = []
+    for tok in tokens:
+        if tok == "(":
+            if len(stack) >= _MAX_DOCUMENT_SEATBELT_SEXP_DEPTH:
+                raise ValueError("seatbelt profile exceeds maximum nesting depth")
+            stack.append([])
+        elif tok == ")":
+            if not stack:
+                raise ValueError("seatbelt profile contains unexpected ')'")
+            finished = stack.pop()
+            if stack:
+                stack[-1].append(finished)
+            else:
+                forms.append(finished)
+        else:
+            if not stack:
+                raise ValueError("seatbelt profile contains trailing non-list token")
+            stack[-1].append(tok)
+    if stack:
+        raise ValueError("seatbelt profile contains unclosed '('")
+    return forms
+
+
+def _render_canonical_sexp(forms: list[list[object]]) -> str:
+    def _emit(node: object) -> str:
+        if isinstance(node, list):
+            return "(" + " ".join(_emit(item) for item in node) + ")"
+        if isinstance(node, tuple) and len(node) == 2 and isinstance(node[0], str) and isinstance(node[1], bool):
+            text, is_string = node
+            return f'"{text}"' if is_string else text
+        raise ValueError(f"invalid seatbelt AST node: {node!r}")
+
+    return "".join(_emit(form) for form in forms)
+
+
 def _validate_document_seatbelt_profile(profile: str) -> str:
-    """Fail closed if a Seatbelt profile is missing deny-by-default/network/fork guards."""
+    """Strictly parse a Seatbelt SBPL profile against a closed allowlist and emit canonical SBPL."""
     if not isinstance(profile, str) or not profile.strip() or "\x00" in profile:
         raise ValueError("seatbelt profile must be a non-empty string without NUL bytes")
-    normalized = " ".join(profile.lower().split())
-    if "(allow default" in normalized:
-        raise ValueError("seatbelt profile must not contain (allow default)")
-    if "(deny default)" not in normalized:
+    if len(profile.encode("utf-8")) > _MAX_DOCUMENT_SEATBELT_PROFILE_BYTES:
+        raise ValueError("seatbelt profile exceeds maximum allowed size")
+    if ";" in profile:
+        raise ValueError("seatbelt profile must not contain comments")
+    forms = _parse_seatbelt_sexp(profile)
+    if not forms:
+        raise ValueError("seatbelt profile must contain at least one form")
+    version_form: list[object] = [("version", False), ("1", False)]
+    if forms[0] != version_form:
+        raise ValueError("seatbelt profile must begin with (version 1)")
+    has_deny_default = False
+    has_deny_network = False
+    has_deny_fork = False
+    canonical_forms: list[list[object]] = []
+    for index, form in enumerate(forms):
+        if not form or not isinstance(form[0], tuple) or form[0][1]:
+            raise ValueError("seatbelt profile form must begin with an atom")
+        head = form[0][0]
+        if head == "import":
+            raise ValueError("seatbelt profile must not use (import ...)")
+        if head == "version":
+            if index != 0 or form != version_form:
+                raise ValueError("seatbelt profile must contain only leading (version 1)")
+            canonical_forms.append(form)
+            continue
+        if head == "deny":
+            if len(form) != 2 or not isinstance(form[1], tuple) or form[1][1]:
+                raise ValueError("seatbelt deny form must be a bare (deny <op>) without nested forms")
+            target_op = form[1][0]
+            if target_op not in _ALLOWED_DOCUMENT_DENY_OPS:
+                raise ValueError(f"seatbelt profile rejects deny operation: {target_op}")
+            if target_op == "default":
+                has_deny_default = True
+            elif target_op in ("network*", "network"):
+                has_deny_network = True
+            elif target_op == "process-fork":
+                has_deny_fork = True
+            canonical_forms.append(form)
+            continue
+        if head == "allow":
+            if len(form) < 2 or not isinstance(form[1], tuple) or form[1][1]:
+                raise ValueError("seatbelt allow form must specify an operation atom")
+            op = form[1][0]
+            if op == "default":
+                raise ValueError("seatbelt profile must not contain (allow default)")
+            if op not in _ALLOWED_DOCUMENT_SEATBELT_ALLOW_OPS:
+                raise ValueError(f"seatbelt profile forbids allow operation: {op}")
+            if len(form) < 3:
+                raise ValueError(f"seatbelt allow {op} must specify explicit path filters")
+            for arg in form[2:]:
+                if (
+                    not isinstance(arg, list)
+                    or len(arg) != 2
+                    or not isinstance(arg[0], tuple)
+                    or arg[0][1]
+                    or not isinstance(arg[1], tuple)
+                    or not arg[1][1]
+                ):
+                    raise ValueError(f"seatbelt allow {op} filter must be (literal|subpath \"...\")")
+                filter_kind = arg[0][0]
+                target_path = _validate_document_target_path(arg[1][0])
+                if filter_kind not in ("literal", "subpath"):
+                    raise ValueError(f"seatbelt allow {op} filter kind rejected: {filter_kind}")
+                if op == "file-write-data":
+                    allowed_target = (
+                        (filter_kind == "literal" and target_path in _ALLOWED_DOCUMENT_WRITE_DEV_LITERALS)
+                        or (filter_kind == "subpath" and target_path == "/dev/fd")
+                    )
+                elif op == "process-exec":
+                    allowed_target = _is_under_safe_prefix(target_path, _DOCUMENT_SAFE_READ_SUBPATHS)
+                else:
+                    allowed_target = (
+                        _is_under_safe_prefix(target_path, _DOCUMENT_SAFE_READ_SUBPATHS)
+                        or (filter_kind == "literal" and target_path in _DOCUMENT_SAFE_READ_DEV_LITERALS)
+                        or (filter_kind == "subpath" and target_path == "/dev/fd")
+                    )
+                if not allowed_target:
+                    raise ValueError(f"seatbelt allow {op} target rejected: {target_path}")
+            canonical_forms.append(form)
+            continue
+        raise ValueError(f"seatbelt profile forbids top-level directive: {head}")
+    if not has_deny_default:
         raise ValueError("seatbelt profile must contain (deny default)")
-    if "(deny network*)" not in normalized and "(deny network)" not in normalized:
+    if not has_deny_network:
         raise ValueError("seatbelt profile must deny network access")
-    if "(deny process-fork)" not in normalized:
+    if not has_deny_fork:
         raise ValueError("seatbelt profile must contain (deny process-fork)")
-    return profile
+    return _render_canonical_sexp(canonical_forms)
 
 
 def _linux_rlimit_seccomp_available() -> tuple[bool, str | None]:
@@ -2488,19 +2728,18 @@ def _linux_rlimit_seccomp_available() -> tuple[bool, str | None]:
 def probe_document_sandbox_posture(
     *,
     platform: str | None = None,
-    sandbox_exec_path: str | None = None,
     max_rss_bytes: int = DEFAULT_DOCUMENT_MAX_RSS_BYTES,
     wall_clock_seconds: float = DEFAULT_DOCUMENT_WALL_SECONDS,
 ) -> DocumentSandboxPosture:
     """Report the truthful document sandbox posture for this host, failing closed."""
-    if max_rss_bytes <= 0:
-        raise ValueError("max_rss_bytes must be positive")
+    if type(max_rss_bytes) is not int or max_rss_bytes <= 0:
+        raise ValueError("max_rss_bytes must be a positive integer")
     if not math.isfinite(wall_clock_seconds) or wall_clock_seconds <= 0:
         raise ValueError("wall_clock_seconds must be a finite positive number")
     target_platform = sys.platform if platform is None else platform
     if target_platform == "darwin":
-        candidate = sandbox_exec_path or _seatbelt.SANDBOX_EXEC
-        if not candidate or not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
+        candidate = _resolve_document_sandbox_exec_path()
+        if candidate is None:
             return DocumentSandboxPosture(
                 isolation_variant=DocumentSandboxVariant.UNAVAILABLE,
                 mechanism="seatbelt",
@@ -2645,7 +2884,6 @@ def run_under_macos_seatbelt_rss_watchdog(
     wall_clock_seconds: float = DEFAULT_DOCUMENT_WALL_SECONDS,
     input_bytes: bytes = b"",
     env: Mapping[str, str] | None = None,
-    sandbox_exec_path: str | None = None,
     poll_interval_seconds: float = 0.02,
     max_output_bytes: int = 16 * 1024 * 1024,
     rss_reader: Callable[[int], int | None] | None = None,
@@ -2654,23 +2892,33 @@ def run_under_macos_seatbelt_rss_watchdog(
 ) -> MacosRssWatchdogResult:
     """Execute ``target`` under macOS ``sandbox-exec`` with RSS and wall-clock kill.
 
-    Never falls back to unprotected execution: if ``sandbox-exec`` is missing
-    or not executable, raises ``ProcessIsolationBlocked``. Truthfully reports
+    Never falls back to unprotected execution: if not running on darwin or
+    pinned ``sandbox-exec`` is missing, symlinked, or not executable, raises
+    ``ProcessIsolationBlocked``. Truthfully reports
     ``isolation_variant=macos_seatbelt_rss_watchdog`` and ``rlimit_as_enforced=False``.
     """
     from src.utils.clock import get_clock
 
-    if not target or any(type(item) is not str or "\x00" in item for item in target):
+    if (
+        isinstance(target, (str, bytes))
+        or not target
+        or any(type(item) is not str or "\x00" in item for item in target)
+    ):
         raise ValueError("target argv must be non-empty strings without NUL bytes")
-    if max_rss_bytes <= 0:
-        raise ValueError("max_rss_bytes must be positive")
+    if target[0].startswith("-"):
+        raise ValueError("target executable must not start with '-'")
+    if type(max_rss_bytes) is not int or max_rss_bytes <= 0:
+        raise ValueError("max_rss_bytes must be a positive integer")
     if not math.isfinite(wall_clock_seconds) or wall_clock_seconds <= 0:
         raise ValueError("wall_clock_seconds must be a finite positive number")
     if not math.isfinite(poll_interval_seconds) or poll_interval_seconds <= 0:
         raise ValueError("poll_interval_seconds must be a finite positive number")
+    if type(max_output_bytes) is not int or max_output_bytes < 0:
+        raise ValueError("max_output_bytes must be a non-negative integer")
+    if sys.platform != "darwin":
+        raise blocked("macos_seatbelt_requires_darwin")
     posture = probe_document_sandbox_posture(
-        platform="darwin",
-        sandbox_exec_path=sandbox_exec_path,
+        platform=sys.platform,
         max_rss_bytes=max_rss_bytes,
         wall_clock_seconds=wall_clock_seconds,
     )
@@ -2719,9 +2967,6 @@ def run_under_macos_seatbelt_rss_watchdog(
         kwargs={"limit": max_output_bytes},
         daemon=True,
     )
-    stdout_thread.start()
-    stderr_thread.start()
-
     def _feed_stdin() -> None:
         stdin_stream = process.stdin
         if stdin_stream is None:
@@ -2739,14 +2984,16 @@ def run_under_macos_seatbelt_rss_watchdog(
                 pass
 
     stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
-    stdin_thread.start()
-
+    started_threads: list[threading.Thread] = []
     stop_event = threading.Event()
     peak_rss: int | None = None
     killed_reason: str | None = None
     forced_abort = False
     returncode: int | None = None
     try:
+        for thread in (stdout_thread, stderr_thread, stdin_thread):
+            thread.start()
+            started_threads.append(thread)
         while process.poll() is None:
             rss = reader(process.pid)
             if rss is not None and rss >= 0:
@@ -2781,9 +3028,9 @@ def run_under_macos_seatbelt_rss_watchdog(
         except subprocess.TimeoutExpired:
             _kill_process_group(process)
             returncode = process.poll()
-        stdin_thread.join(timeout=_WATCHDOG_THREAD_JOIN_SECONDS)
-        stdout_thread.join(timeout=_WATCHDOG_THREAD_JOIN_SECONDS)
-        stderr_thread.join(timeout=_WATCHDOG_THREAD_JOIN_SECONDS)
+        for thread in started_threads:
+            if thread.is_alive():
+                thread.join(timeout=_WATCHDOG_THREAD_JOIN_SECONDS)
     elapsed_total = max(0.0, float(monotonic()) - started)
     return MacosRssWatchdogResult(
         returncode=returncode,

@@ -260,9 +260,17 @@ only increases the epoch (rollback is another higher epoch) and refuses an epoch
 change while a leased attempt is bound to the prior owner.
 
 Methods without a native owner in this slice return a typed, operator-visible
-`blocked` result (the runtime status lists them). The deferred Memory
-composition-snapshot/census/frame-accounting amendments recorded on #1007 are
-not implemented by this slice. Current app details are in the
+`blocked` result (the runtime status lists them). Under
+[#1064](https://github.com/seraph-quest/seraph/issues/1064) slices S1, S3, and
+S4, `memory.forget`, `memory.applyReviewed` (`accept` and `reject`), and
+`memory.propose` run through the Python owner
+(`backend/src/runtime_plugins/memory_mutations.py`) under the dispatcher's
+immediate writer lock while cockpit HTTP routes stay native; under the
+2026-12-20 D3 amendment above, `runtime/cordis` expansion remains frozen and
+future retirement slices migrate these typed memory contracts to direct in-tier
+Python composition without dropping receipts or tombstone invariants. The
+deferred Memory composition-snapshot/census/frame-accounting amendments recorded
+on #1007 are not implemented by this slice. Current app details are in the
 [current app guide](../12-current-app-guide.md#cordis-typed-service-bridge-1007).
 
 ### Guardian research composition (#1008)

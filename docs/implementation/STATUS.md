@@ -450,19 +450,22 @@ The **Cordis typed service bridge core** from
 [#1007](https://github.com/seraph-quest/seraph/issues/1007) is **Partial**: the
 seventeen typed services and 37-method closed inventory exist as forwarding-only
 providers, with per-domain `RuntimeCompositionState` ownership epochs fencing
-Cordis-bound jobs. Nineteen methods have native Python owners: authority, goal
+Cordis-bound jobs. Twenty methods have native Python owners: authority, goal
 read, task admission/inspection/checkpoint/cancel, the four metadata reads, the
 read-artifact-audit journey with explicit `no_learning`, the three #1018
 governed methods (including composed Gmail/Calendar bound adapters gated by
 capability seams; only `gmail.send_reviewed_reply` has a production caller, and
 `_execute_governed` targets `cordis_legacy` only), and, since
-[#1064](https://github.com/seraph-quest/seraph/issues/1064) S1 and S3,
-`memory.forget` and `memory.applyReviewed`. That forget is an
+[#1064](https://github.com/seraph-quest/seraph/issues/1064) S1, S3, and S4,
+`memory.forget`, `memory.applyReviewed`, and `memory.propose`. That forget is an
 operator-admitted, irreversible canonical tombstone sealed with its receipt and
 audit row in one transaction; applyReviewed accepts or rejects an M5 proposal
-through the session-pure M5 core under the same writer. Neither has a
-production caller yet (the cockpit routes stay native). The other eighteen,
-including `memory.propose`, research, conversation/agent-loop
+and propose creates or replays a source-verified M5 proposal through the
+session-pure M5 cores under the same writer (with S5 distinguishing
+irreversible tombstones from reversible archives in M6 control receipts,
+including native `memory_live_control_propagate_delete_export`). None has a
+production caller yet (the cockpit routes stay native). The other seventeen,
+including research, conversation/agent-loop
 and scheduler, return typed `blocked` results. Memory composition-snapshot
 accounting is not shipped. See the
 [guide section](./12-current-app-guide.md#cordis-typed-service-bridge-1007).

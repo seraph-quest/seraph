@@ -14,8 +14,9 @@ Slice S1 ships ``memory.forget``: the irreversible canonical tombstone
 (delete/export semantics) with an explicit acknowledgement. Slice S3 adds
 ``memory.applyReviewed`` for the ``accept`` and ``reject`` review actions,
 through the session-pure M5 core ``apply_memory_proposal_action_in_session``;
-``edit_accept``, ``rollback`` and ``recover`` stay on the cockpit route, and
-``memory.propose`` stays blocked until S4. Nothing in production calls
+``edit_accept``, ``rollback`` and ``recover`` stay on the cockpit route. Slice
+S4 adds ``memory.propose`` through the session-pure M5 core
+``create_memory_proposal_in_session``. Nothing in production calls
 ``execute_memory_mutation`` yet; the cockpit routes stay native (ADR-003).
 
 Writer lock: every ``*_in_session`` owner core runs on the callback's single
@@ -40,10 +41,11 @@ from .dispatch import (MEMORY_MUTATION_METHODS, NativeServiceBlocked, _append_re
 MEMORY_JOB_KIND = "runtime_service_memory_v1"
 FORGET = "memory.forget"
 APPLY = "memory.applyReviewed"
-# Methods this module serves (the dispatcher routes exactly these here); S4 adds propose.
+PROPOSE = "memory.propose"
+# Methods this module serves (the dispatcher routes exactly these here).
 MEMORY_MUTATIONS = MEMORY_MUTATION_METHODS
 # The wire field that carries the job reference for each method.
-REF_FIELDS = MappingProxyType({FORGET: "request_ref", APPLY: "review_ref"})
+REF_FIELDS = MappingProxyType({FORGET: "request_ref", APPLY: "review_ref", PROPOSE: "request_ref"})
 RESULT_CHECKPOINT = "cordis-memory:result"
 FORGET_LABEL = "delete_permanently"
 CANDIDATE_SCHEMA = 1
@@ -58,6 +60,12 @@ _APPLY_OPTIONAL = ("decision_effect", "corrects_memory_id", "preferred_capabilit
 _APPLY_REQUEST = frozenset({"proposal_id", "action", "expected_preview_text_digest", *_REVISIONS, *_APPLY_OPTIONAL})
 _APPLY_CANDIDATE = frozenset({"schema_version", "method", "proposal_id", "action", "preview_mac",
                               *_REVISIONS, *_APPLY_OPTIONAL})
+_PROPOSE_REQUEST = frozenset({"task_id", "expected_task_revision", "attempt_id"})
+_PROPOSE_CANDIDATE = frozenset({"schema_version", "method", *_PROPOSE_REQUEST})
+# Fixed reason codes for ``memory.propose`` ``no_learning`` outcomes sealed blocked.
+PROPOSE_NO_LEARNING_CODES = frozenset({
+    "unknown_effect", "failed_attempt_no_learning", "readback_not_verified",
+    "decision_effect_invalid", "memory_candidate_rejected"})
 # Fixed refusal codes of the M5 review core that pass through as
 # ``native_memory_<code>``; any other owner refusal is ``native_memory_mutation_rejected``.
 OWNER_CODES = frozenset({
@@ -156,6 +164,10 @@ def memory_candidate(method: str, request, *, owner_session_id: str | None = Non
         raise NativeServiceBlocked("native_memory_request_invalid")
     if method == APPLY:
         return _review_candidate(request, owner_session_id)
+    if method == PROPOSE:
+        if set(request) != _PROPOSE_REQUEST:
+            raise NativeServiceBlocked("native_memory_request_invalid")
+        return validate_memory_candidate({"schema_version": CANDIDATE_SCHEMA, "method": PROPOSE, **request})
     if method == FORGET:
         if set(request) - {"memory_id", "acknowledge_irreversible"} or "memory_id" not in request:
             raise NativeServiceBlocked("native_memory_request_invalid")
@@ -175,6 +187,16 @@ def validate_memory_candidate(value) -> dict:
             raise NativeServiceBlocked("native_memory_candidate_invalid")
         try:
             ref(value["memory_id"])
+        except Exception as exc:  # ProtocolError or a non-string id
+            raise NativeServiceBlocked("native_memory_candidate_invalid") from exc
+    elif value["method"] == PROPOSE:
+        if (set(value) != _PROPOSE_CANDIDATE
+                or type(value["expected_task_revision"]) is not int
+                or value["expected_task_revision"] < 0):
+            raise NativeServiceBlocked("native_memory_candidate_invalid")
+        try:
+            ref(value["task_id"])
+            ref(value["attempt_id"])
         except Exception as exc:  # ProtocolError or a non-string id
             raise NativeServiceBlocked("native_memory_candidate_invalid") from exc
     else:
@@ -265,6 +287,24 @@ async def _review_target(db, *, principal_id: str, session_id: str, candidate: d
     return row
 
 
+async def _propose_target(db, *, principal_id: str, session_id: str, candidate: dict):
+    """The source task exists, belongs to the Root, and is at the requested revision."""
+    from sqlmodel import col
+    from src.db.models import WorkBoardTask
+    task = (await db.execute(select(WorkBoardTask).where(
+        col(WorkBoardTask.task_id) == candidate["task_id"],
+        col(WorkBoardTask.owner_principal_id) == principal_id,
+        col(WorkBoardTask.owner_session_id) == session_id,
+    ).execution_options(populate_existing=True))).scalars().first()
+    if task is None:
+        raise NativeServiceBlocked("native_memory_owner_forbidden")
+    if task.capability_id == "memory.opportunity-preference.v1":
+        raise NativeServiceBlocked("native_memory_opportunity_preference_requires_specialized_review")
+    if int(task.task_revision or 0) != candidate["expected_task_revision"]:
+        raise NativeServiceBlocked("native_memory_stale_task_revision")
+    return task
+
+
 def memory_admission(operator, origin_method: str, candidate):
     """Admission branch for ``admit_service_job``: gate, closed candidate and the
     current-row recheck that runs in ``admit_job``'s own insert writer."""
@@ -278,6 +318,8 @@ def memory_admission(operator, origin_method: str, candidate):
     async def current_rows(db, _run) -> None:
         if candidate["method"] == FORGET:
             await _forget_target(db, root_session_id=root_session_id, memory_id=candidate["memory_id"])
+        elif candidate["method"] == PROPOSE:
+            await _propose_target(db, principal_id=principal_id, session_id=root_session_id, candidate=candidate)
         else:
             await _review_target(db, principal_id=principal_id, session_id=root_session_id, candidate=candidate,
                                  admission=True)
@@ -369,6 +411,41 @@ async def _review_effect(db, run, candidate: dict) -> dict:
             "audit_event_id": applied.get("audit_event_id"), "binding_mac": binding_mac, "blocked": blocked_code}
 
 
+async def _propose_effect(db, run, candidate: dict) -> dict:
+    """Create or replay one source-verified M5 proposal in the caller's writer.
+
+    Only IDs, revisions and closed status/reason codes are returned so no
+    preview text or unkeyed preview digest enters the job's sealed context.
+    """
+    from src.db.models import MemoryProposalStatus
+    from src.memory import m5
+    principal_id, session_id = run.owner_principal_id, run.operator_session_id
+    await _propose_target(db, principal_id=principal_id, session_id=session_id, candidate=candidate)
+    proposed = await m5.create_memory_proposal_in_session(
+        db, owner_principal_id=principal_id, owner_session_id=session_id,
+        task_id=candidate["task_id"], expected_task_revision=candidate["expected_task_revision"],
+        attempt_id=candidate["attempt_id"])
+    await db.flush()
+    proposal_id = str(proposed.get("proposal_id") or "")
+    status = str(proposed.get("status") or "")
+    revision = int(proposed.get("revision") or 0)
+    reason_code = str(proposed.get("reason_code") or "")
+    if not proposal_id or revision < 1:
+        raise NativeServiceBlocked("native_memory_mutation_rejected")
+    if status == MemoryProposalStatus.no_learning.value:
+        blocked_code: str | None = (
+            "native_memory_" + reason_code if reason_code in PROPOSE_NO_LEARNING_CODES
+            else "native_memory_no_learning"
+        )
+    elif status in {MemoryProposalStatus.proposed.value, MemoryProposalStatus.blocked.value}:
+        blocked_code = None
+    else:
+        raise NativeServiceBlocked("native_memory_mutation_rejected")
+    return {"proposal_id": proposal_id, "task_id": candidate["task_id"], "attempt_id": candidate["attempt_id"],
+            "status": status, "revision": revision, "reason_code": reason_code,
+            "error_code": proposed.get("error_code"), "blocked": blocked_code}
+
+
 def _owner_refusal(exc: ValueError) -> str:
     code = exc.args[0] if exc.args else None
     return "native_memory_" + code if code in OWNER_CODES else "native_memory_mutation_rejected"
@@ -399,6 +476,8 @@ async def dispatch_memory_mutation(dispatcher, frame, payload, scope) -> dict:
             async with db.begin_nested():
                 if method == FORGET:
                     outcome = await _forget_effect(db, run, candidate)
+                elif method == PROPOSE:
+                    outcome = await _propose_effect(db, run, candidate)
                 else:
                     outcome = await _review_effect(db, run, candidate)
         except NativeServiceBlocked:
@@ -421,6 +500,12 @@ async def dispatch_memory_mutation(dispatcher, frame, payload, scope) -> dict:
         elif outcome["blocked"] is not None:
             # The owner recorded a recovery state: it commits, sealed blocked.
             value, target, result = None, None, blocked(outcome["blocked"])
+        elif method == PROPOSE:
+            await _verify_propose(db, root_session_id=run.operator_session_id, outcome=outcome)
+            value = {"proposal_ref": outcome["proposal_id"], "revision": outcome["revision"],
+                     "state": outcome["status"]}
+            target = "memory-proposal:" + outcome["proposal_id"]
+            result = succeeded(method, value)
         else:
             await _verify_review(db, root_session_id=run.operator_session_id, outcome=outcome)
             value = {"record_ref": outcome["accepted_memory_id"] or outcome["proposal_id"],
@@ -468,13 +553,15 @@ async def _sealed_for(jobs, job_id: str) -> dict | None:
 
 
 async def effect_committed(jobs, job_id: str, *, memory_id: str | None = None,
-                           proposal_id: str | None = None) -> bool:
+                           proposal_id: str | None = None, task_id: str | None = None,
+                           attempt_id: str | None = None) -> bool:
     """Derived, never stored: the effect and its seal commit in one transaction.
 
     If the job's private context cannot be read, the canonical rows decide
-    conservatively: a tombstone on the target memory, or a target proposal no
-    longer ``proposed`` (admission required it), counts as committed, so a
-    committed effect is never reported as not committed.
+    conservatively: a tombstone on the target memory, a target proposal no
+    longer ``proposed`` (admission required it), or a proposal recorded for the
+    target ``(task_id, attempt_id)`` counts as committed, so a committed effect
+    is never reported as not committed.
     """
     try:
         return await _sealed_for(jobs, job_id) is not None
@@ -489,6 +576,10 @@ async def effect_committed(jobs, job_id: str, *, memory_id: str | None = None,
                 status = (await db.execute(select(col(MemoryProposal.status)).where(
                     col(MemoryProposal.proposal_id) == proposal_id))).scalar_one_or_none()
                 return status is not None and status != MemoryProposalStatus.proposed
+            if task_id is not None and attempt_id is not None:
+                return (await db.execute(select(col(MemoryProposal.proposal_id)).where(
+                    col(MemoryProposal.source_task_id) == task_id,
+                    col(MemoryProposal.source_attempt_id) == attempt_id))).first() is not None
             return False
 
 
@@ -497,11 +588,27 @@ async def _readback(db, run) -> dict:
     sealed = _sealed(run)
     if sealed is None or sealed["projection"] is None:
         raise NativeServiceBlocked("native_memory_readback_mismatch")
-    if validate_memory_candidate(read_context(run)["candidate"])["method"] == FORGET:
+    method = validate_memory_candidate(read_context(run)["candidate"])["method"]
+    if method == FORGET:
         await _verify_tombstone(db, root_session_id=run.operator_session_id, outcome=sealed["outcome"])
+    elif method == PROPOSE:
+        await _verify_propose(db, root_session_id=run.operator_session_id, outcome=sealed["outcome"])
     else:
         await _verify_review(db, root_session_id=run.operator_session_id, outcome=sealed["outcome"])
     return sealed
+
+
+async def _verify_propose(db, *, root_session_id: str, outcome: dict) -> None:
+    """The proposed or blocked M5 proposal exists in the Root's session at the sealed revision."""
+    from src.db.models import MemoryProposal
+    row = (await db.execute(select(MemoryProposal).where(MemoryProposal.proposal_id == outcome["proposal_id"])
+                            .execution_options(populate_existing=True))).scalars().first()
+    if (row is None or row.owner_session_id != root_session_id
+            or row.source_task_id != outcome["task_id"]
+            or row.source_attempt_id != outcome["attempt_id"]
+            or row.status.value != outcome["status"]
+            or int(row.revision or 0) != outcome["revision"]):
+        raise NativeServiceBlocked("native_memory_readback_mismatch")
 
 
 async def _verify_review(db, *, root_session_id: str, outcome: dict) -> None:
@@ -574,8 +681,15 @@ async def execute_memory_mutation(*, operator, method: str, request: dict, idemp
         raise NativeServiceBlocked("memory_source_role_forbidden")
     require_memory_operator(operator)
     candidate = memory_candidate(method, request, owner_session_id=operator.session_id)
-    target = ({"memory_id": candidate["memory_id"]} if method == FORGET
-              else {"proposal_id": candidate["proposal_id"]})
+    if method == FORGET:
+        target = {"memory_id": candidate["memory_id"]}
+        summary = "Memory forgotten through Cordis (irreversible tombstone)"
+    elif method == PROPOSE:
+        target = {"task_id": candidate["task_id"], "attempt_id": candidate["attempt_id"]}
+        summary = "Memory proposal created through Cordis"
+    else:
+        target = {"proposal_id": candidate["proposal_id"]}
+        summary = f"Memory proposal review ({candidate['action']}) applied through Cordis"
     if not host.admitting or host.reviewed is None:
         raise NativeServiceBlocked("native_memory_host_unavailable")
     job, replayed = await admit_service_job(operator=operator, origin_method=method, native_branch="base",
@@ -611,8 +725,7 @@ async def execute_memory_mutation(*, operator, method: str, request: dict, idemp
             result={"method": method, "memory_status": MEMORY_STATUS[method],
                     "sealed_result_digest": sealed["result_digest"], "effect_committed": True,
                     "inference": "none"},
-            result_summary=("Memory forgotten through Cordis (irreversible tombstone)" if method == FORGET
-                            else f"Memory proposal review ({candidate['action']}) applied through Cordis"),
+            result_summary=summary,
             terminal_authority_check=readback)
     except (NativeServiceBlocked, HostBlocked, DurableJobError) as exc:
         reason = getattr(exc, "reason_code", None) or (

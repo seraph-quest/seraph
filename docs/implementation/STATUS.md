@@ -75,7 +75,7 @@ The 2026-12-20 architectural amendments (D1–D4) and core capabilities are impl
   - **Governed Write Bus & `SESSION_LOW_RISK` (`#1683`, `#1675`, `#1717`, `#1719`, partial `#1676` — Partial):** accepted `ADR-044`, `SESSION_LOW_RISK` auto-expiring grants (`LOCAL_UNSENT_DRAFT`, `BOUNDED_LOCAL_NOTE_APPEND`) wired end to end across approvals API, `ApprovalTool`, `ActionApprovalCard.tsx`, and `SanctumView.tsx` (`#1717`), exact-digest `POST /api/approvals/{id}/approve`, Slack/M365 registration, app-level 422 `input` redaction, `QuietHoursPolicy`, and scheduled `connector_triage` background polling (`#1719`, `f5071f00`) are merged on `develop`.
   - **Bidirectional `seraph-mcp-serve` (`#1685`, `#1716`, `#1718` — Partial):** Rust `seraph-mcp-serve` (`stdio` + loopback HTTP with distinct tokens and 4-tool allowlist), pure in-memory constant-time scoped bearer auth, flat local drafts API, and vault startup reload + token API + `manage.sh` launcher (`#1716`) are wired and tested; the previously standalone Slack/Discord bot adapters (`slack_bot.py`, `discord_bot.py`) were deleted in `#1718` as unwired dead code, with live Slack/Discord integrations unimplemented.
   - **Sandboxed `execute_code` & macOS Forwarder (`#1684`, `#1129`, `#1718` — Shipped):** `execute_code` UDS JSON-RPC (`0o700` owner-UID dir + `0o600` UDS + per-run stdin CSPRNG token verified with `hmac.compare_digest` and read-only tool allowlist) and macOS Seatbelt loopback socket forwarder (`LOCAL_PEERPID` + `backend/src/execution/seatbelt_supervisor.py`). The unused `seraph-mcp-host` secret-injecting egress proxy (`egress_proxy.rs`) and unused `CompanionStage` component were deleted in `#1718`.
-  - **Entity Wiki, On-Demand & Nightly Judgment Rules & `SKILL.md` Loop (`#1313`, `#1314`, `#1318`, `#1321`, `#1719` — Partial for `#1313` automated extraction and daily/weekly rollups, Shipped for wiki/rules/skills):** enabled `memory`/`connector_item` fact sources with ORM-hook cascades, owner-scoped Markdown Entity Wiki + Graph (mounted `EntityWikiTab.tsx`), drafted Judgment Rules (`BEGIN IMMEDIATE` CAS, mandatory preview digest, secret scan, explicit accept/edit/reject/revert via `POST /api/memory/dreaming/judgment-rules/draft`), scheduled `nightly_judgment_rules` drafting (`#1719`, `f5071f00`), and trace-to-`SKILL.md` diff/activate loop (mounted `SkillDiffReviewer.tsx`). Deterministic `extract_facts_from_connector_evidence` / `extract_facts_from_memory_records` helpers in `backend/src/memory/facts.py` have no live caller yet, and scheduled daily/weekly entity-wiki summary rollup archiving remains open under `#1313`.
+  - **Entity Wiki, On-Demand & Nightly Judgment Rules & `SKILL.md` Loop (`#1313`, `#1314`, `#1318`, `#1321`, `#1719` — Partial for `#1313` shared-entity 404 disclosure, Shipped for wiki/rollups/consented extraction/rules/skills):** enabled `memory`/`connector_item` fact sources with ORM-hook cascades, owner-scoped Markdown Entity Wiki + Graph (mounted `EntityWikiTab.tsx`), deterministic daily/weekly Entity Wiki summary rollups (`backend/src/memory/entity_wiki_rollups.py`, scheduled `entity_wiki_daily_rollup` and `entity_wiki_weekly_rollup` with `allow_model_inference=False`, `GET /api/memory/wiki/rollups`, `POST /api/memory/wiki/rollups/generate`), operator-consented deterministic extraction endpoint (`POST /api/memory/wiki/extract-proposals` requiring `consented: true`, proposal-only staging), drafted Judgment Rules (`BEGIN IMMEDIATE` CAS, mandatory preview digest, secret scan, explicit accept/edit/reject/revert via `POST /api/memory/dreaming/judgment-rules/draft`), scheduled `nightly_judgment_rules` drafting (`#1719`, `f5071f00`), and trace-to-`SKILL.md` diff/activate loop (mounted `SkillDiffReviewer.tsx`). Proposing a fact still reveals whether a shared `MemoryEntity.id` exists (`404 fact_entity_unavailable` / `fact_object_entity_unavailable`).
   - **Desktop Drivers, P10 Hardening & 2FA Handoff (`#1315`, `#1316`, `#1676`, `#1715` — Partial):** vault create-once HMAC approval secret, real `src/approval/` desktop mint seam + fail-closed destructive preview check, `O_NOFOLLOW`/`fchmod` WAL/SHM tightening, macOS `AXUIElement`/honest fail-closed Linux `AT-SPI2` drivers + P6 mesh `DESKTOP_RPC`, end-to-end desktop control RPC poll/result relay + `seraph-daemon` polling loop (`#1715`), and paired-phone 2FA/CAPTCHA handoff (`auto_solve_attempted=False`, honest `queued_for_phone_poll`). Phone push delivery and live macOS/Linux GUI execution remain unverified.
   - **Standing `/goal` Contracts, ADR-043 Recovery & Live Specialist Teams (`#1063`, `#1108`, `#1322`, `#1720` — Partial):** standing `/goal` contracts with `dir_fd` `O_NOFOLLOW` file gates, `PolicyGatedSubprocessRunner` (Linux `--unshare-net` / macOS Seatbelt), scheduled `standing_goal_driver` loop and `QuestLogView.tsx` Standing Goals card (`#1720`, `c17f7f3a`), `RepoRestartReconciler` under proposed ADR-043 (`POST /api/work-board/tasks/{task_id}/source-recovery`, boot-orphan delegation on `/api/workflows/repo-repair/{job_id}/source-recovery`, startup recovery inside the `with current_task_service():` block before `init_scheduler()`, canonical `WorkBoardTaskInspector.tsx` delegation, clock-free `CLOCK_SEAM_MODULES` compliant, in-transaction pre-commit `dir_fd` stage cleanup; Linux kernel-proof module/process test receipt on `jupyter` `Linux 7.0.0-48-generic x86_64`, `68 passed, 0 failed, 0 skipped` at `d5a378c8`), and live governed `SpecialistTeamRunner` (`DelegationBackedRoleExecutor` via `agent/specialists.py`, `CAPABILITY_EXECUTE` + mutating-role approval gate, mounted `SpecialistTeamPanel.tsx`). Slice 7 (publication restart), slice 8 (live full-service `seraph-host` crash/restart receipt), direct `bwrap` + `WorkBoard` endpoint E2E test, and ADR-043 closing/stage-removal spec reconciliation remain open under `#1063`.
   - **Cancelled evaluation harness retirement (`#1521` — shipped in `v2026.12.4`):** `backend/src/evals/` (6 modules) and cancelled consumer tests (`-55,665` net LOC) are removed with fail-closed `EvalHarnessRetiredError` (`HTTP 410`, `Cache-Control: no-store`) in accordance with the standing [No Evals](./00-project-constitution.md#no-evals-and-provider-free-implementation) boundary.
@@ -791,29 +791,40 @@ See the [guide section](./12-current-app-guide.md#legacy-owner-retirement-1211).
 
 **Sourced entity facts and Entity Wiki** from
 [#1313](https://github.com/seraph-quest/seraph/issues/1313) is **Partial**
-(Entity Wiki pages and Knowledge Graph are **Shipped**; automated extraction
-wiring and scheduled daily/weekly entity-wiki summary rollup archiving remain
-open). The canonical store has fact proposals, accepted facts, and one source
-row per piece of evidence owned by the stable operator identity. All four
-`FactSourceKind` sources (operator statement, conversation message, `memory`,
-and `connector_item`) are enabled in `backend/src/memory/facts.py` with
+(Entity Wiki pages, Knowledge Graph, operator-consented deterministic
+extraction endpoint, and scheduled daily/weekly summary rollup archiving are
+**Shipped**; shared-entity existence disclosure on `propose_fact` remains). The
+canonical store has fact proposals, accepted facts, and one source row per piece
+of evidence owned by the stable operator identity. All four `FactSourceKind`
+sources (operator statement, conversation message, `memory`, and
+`connector_item`) are enabled in `backend/src/memory/facts.py` with
 in-transaction ORM-hook cascades when source records are deleted (raw SQL
-mutations bypass the ORM hook). The deterministic extraction helpers
-(`extract_facts_from_connector_evidence` and `extract_facts_from_memory_records`)
-currently have no production caller in `backend/src/`. Owner-scoped Markdown
-Entity Wiki pages and the Knowledge Graph render in
+mutations bypass the ORM hook). `POST /api/memory/wiki/extract-proposals` calls
+`extract_facts_from_memory_records` / `extract_facts_from_connector_evidence`
+over authoritative owned database records only when `consented: true` is passed
+(failing closed with `403 extraction_consent_required` otherwise) and stages
+`proposed` proposals only (never auto-accepting). Owner-scoped Markdown Entity
+Wiki pages and the Knowledge Graph render in
 `packages/pixel-ui/src/components/EntityWikiTab.tsx` via
 `backend/src/memory/entity_wiki.py` and `backend/src/api/memory.py`, without
 reading shared `MemoryEntity.canonical_name` in rendered output or
-`memory_facts_fts` (`#1825`). Proposing a fact still reveals whether a shared
-`MemoryEntity.id` exists (`404 fact_entity_unavailable` /
+`memory_facts_fts` (`#1825`). Deterministic daily (`YYYY-MM-DD`) and weekly
+(`YYYY-Www`, ISO week) Markdown summary rollups are generated and archived by
+`backend/src/memory/entity_wiki_rollups.py` under
+`artifacts/entity-wiki/rollups/{owner_hash}/{daily,weekly}/{period_key}.md`
+(`0o700` private dir checks, `dir_fd` + `O_NOFOLLOW`, `0o600` atomic temp-file
+rename, SHA-256 `content_digest`, idempotent replay, zero
+`MemoryEntity.canonical_name` reads, zero inference), scheduled by
+`entity_wiki_daily_rollup` and `entity_wiki_weekly_rollup`
+(`allow_model_inference=False`), and exposed via `GET /api/memory/wiki/rollups`
+and `POST /api/memory/wiki/rollups/generate`. Proposing a fact still reveals
+whether a shared `MemoryEntity.id` exists (`404 fact_entity_unavailable` /
 `fact_object_entity_unavailable`). Proposal-route writes (`POST
 /api/memory/fact-proposals/{id}/review` and `.../revise`) require separate
 acceptance of the exact proposal revision and preview, whereas Entity Wiki
 `PATCH` edits (`EntityWikiService.edit_entity_fact`) atomically propose and
 accept in one request gated by the active fact's `expected_revision`. See the
-[guide section](./12-current-app-guide.md#sourced-entity-facts-1313) (note: that
-guide section still reflects slice 1/2a wording).
+[guide section](./12-current-app-guide.md#sourced-entity-facts-1313).
 
 **Optional Coach bundle** from
 [#1471](https://github.com/seraph-quest/seraph/issues/1471) is **Partial**.

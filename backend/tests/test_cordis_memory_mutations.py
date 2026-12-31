@@ -98,12 +98,12 @@ async def _assert_untouched(memory_id):
 
 # ------------------------------------------------------------------ partition (no child)
 
-def test_forget_and_apply_reviewed_are_served_and_propose_stays_blocked():
-    # S3 (#1064) moved memory.applyReviewed from blocked to served; propose waits for S4.
-    for method in (FORGET, "memory.applyReviewed"):
+def test_forget_apply_reviewed_and_propose_are_served():
+    # S1 (#1064) served memory.forget, S3 served memory.applyReviewed, S4 served memory.propose.
+    for method in (FORGET, "memory.applyReviewed", "memory.propose"):
         assert method in SUPPORTED_METHODS and method not in BLOCKED_METHODS
-    assert memory_mutations.MEMORY_MUTATIONS == MEMORY_MUTATION_METHODS == frozenset({FORGET, "memory.applyReviewed"})
-    assert BLOCKED_METHODS["memory.propose"] == "native_memory_mutation_deferred"
+    assert memory_mutations.MEMORY_MUTATIONS == MEMORY_MUTATION_METHODS == frozenset({
+        FORGET, "memory.applyReviewed", "memory.propose"})
 
 
 def test_forget_requires_an_explicit_irreversible_acknowledgement_and_a_closed_request():
@@ -225,7 +225,7 @@ async def test_missing_acknowledgement_admits_nothing(service_db):
 @pytest.mark.parametrize("method", sorted(MEMORY_MUTATION_METHODS))
 async def test_a_memory_callback_without_a_memory_job_is_typed_never_silent(service_db, method):
     """Keeps the intent of the core suite's typed-blocked loop now that forget
-    (S1) and applyReviewed (S3) left it."""
+    (S1), applyReviewed (S3) and propose (S4) left it."""
     dispatcher = NativeServiceDispatcher()
     async with get_session() as db:
         binding = await bind_invocation(db, method=method, native_branch="base")

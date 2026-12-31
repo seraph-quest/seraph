@@ -284,8 +284,30 @@ acceptance binding by MAC, the memory in the Root's session) or a reject
 one session after `BEGIN IMMEDIATE`, so the cores' contract that their caller
 holds SQLite's writer lock holds; a test probes the lock while the core runs.
 
+`memory.propose` has the same Python owner since #1064 (slice S4), again with
+no production caller; the cockpit proposal route stays native. The closed
+request names only `task_id`, `expected_task_revision` and `attempt_id` (no
+candidate text or optional overrides). Admission rechecks inside its own writer
+that the task exists, belongs to the Root's principal and session, is not an
+`opportunity-preference` task and matches `expected_task_revision`. The
+callback runs the session-pure M5 core `create_memory_proposal_in_session`
+inside the dispatcher's immediate writer (a SAVEPOINT) and seals only IDs,
+revision and status/reason codes (never preview text or unkeyed digests).
+`proposed` and `blocked` proposals (including stale-goal and journal-key outage
+recovery rows) return `succeeded` with `proposal_only` and
+`{proposal_ref, revision, state}` plus a verified readback receipt;
+`no_learning` proposals commit and seal `blocked` with `effect_committed: true`
+and no readback receipt. Completion reads the proposal back in the Root's
+session. In M6 control receipts (`src/memory/superiority.py`, #1064 S5),
+irreversible tombstones (Cordis `memory.forget` and native
+`memory_live_control_propagate_delete_export`) report
+`action: delete_permanently`, `mode: tombstone`, `irreversible: true` and
+`operator_label: delete_permanently`, distinct from reversible archive
+(`action: forget`, `mode: archive`, `irreversible: false`) and redact
+(`action: forget`, `mode: redact`, `irreversible: true`).
+
 All other methods (`tasks.settle`,
-`memory.propose`, `research.*`, `conversation.*`,
+`research.*`, `conversation.*`,
 `agent-loop.*`, `scheduler.*`, `connections.invokeBoundAdapter`,
 `source-extraction.extract`) return a typed `blocked` reason as Python callbacks
 (`research.*` and `source-extraction.extract` are Cordis-owned since #1008 and

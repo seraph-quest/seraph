@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Any
 
 from sqlalchemy import exists, func
@@ -26,18 +27,73 @@ M6_MEMORY_SUPERIORITY_BENCHMARK_SCENARIO_NAMES = (
     "m6_operator_surface_behavior",
 )
 
+class MemoryControlForgetMode(str, Enum):
+    """Durability class surfaced on M6 operator memory-control receipts."""
+
+    TOMBSTONE = "tombstone"
+    REDACT = "redact"
+    ARCHIVE = "archive"
+
+
+_DELETE_PERMANENTLY_LABEL = "delete_permanently"
+_LIVE_CONTROL_DELETE_EXPORT_EVENT = "memory_live_control_propagate_delete_export"
+
 _CONTROL_EVENT_TYPES = {
     "memory_corrected",
     "memory_pinned",
     "memory_forgotten",
+    _LIVE_CONTROL_DELETE_EXPORT_EVENT,
     "memory_audited",
 }
 _CONTROL_EVENT_ACTIONS = {
     "memory_corrected": "correct",
     "memory_pinned": "pin",
     "memory_forgotten": "forget",
+    _LIVE_CONTROL_DELETE_EXPORT_EVENT: _DELETE_PERMANENTLY_LABEL,
     "memory_audited": "audit",
 }
+
+
+def _classify_control_receipt(
+    event_type: str,
+    details: dict[str, Any],
+) -> tuple[str, str | None, bool | None, str | None]:
+    """Return ``(action, mode, irreversible, operator_label)`` for one control audit event."""
+    if event_type == _LIVE_CONTROL_DELETE_EXPORT_EVENT:
+        return (
+            _DELETE_PERMANENTLY_LABEL,
+            MemoryControlForgetMode.TOMBSTONE.value,
+            True,
+            _DELETE_PERMANENTLY_LABEL,
+        )
+    if event_type == "memory_forgotten":
+        raw_mode = str(details.get("mode") or "").strip().lower()
+        raw_label = str(details.get("operator_label") or "").strip() or None
+        raw_label_lower = raw_label.lower() if raw_label else ""
+        if raw_mode == MemoryControlForgetMode.TOMBSTONE.value:
+            return (
+                _DELETE_PERMANENTLY_LABEL,
+                MemoryControlForgetMode.TOMBSTONE.value,
+                True,
+                raw_label or _DELETE_PERMANENTLY_LABEL,
+            )
+        if raw_mode == MemoryControlForgetMode.REDACT.value:
+            if raw_label_lower == _DELETE_PERMANENTLY_LABEL:
+                return ("forget", None, None, raw_label)
+            return ("forget", MemoryControlForgetMode.REDACT.value, True, raw_label)
+        if raw_mode == MemoryControlForgetMode.ARCHIVE.value:
+            if raw_label_lower == _DELETE_PERMANENTLY_LABEL:
+                return ("forget", None, None, raw_label)
+            return ("forget", MemoryControlForgetMode.ARCHIVE.value, False, raw_label)
+        if not raw_mode and raw_label_lower == _DELETE_PERMANENTLY_LABEL:
+            return (
+                _DELETE_PERMANENTLY_LABEL,
+                MemoryControlForgetMode.TOMBSTONE.value,
+                True,
+                raw_label,
+            )
+        return ("forget", None, None, raw_label)
+    return (_CONTROL_EVENT_ACTIONS.get(event_type, event_type), None, None, None)
 
 
 def _now() -> datetime:
@@ -222,30 +278,41 @@ async def _list_memory_records(*, limit: int = 8) -> list[dict[str, Any]]:
     return records
 
 
-async def _recent_control_receipts(*, limit: int = 8) -> list[dict[str, Any]]:
+async def _recent_control_receipts(
+    *,
+    limit: int = 8,
+    owner_session_id: str | None = None,
+) -> list[dict[str, Any]]:
+    stmt = (
+        select(AuditEvent)
+        .where(col(AuditEvent.event_type).in_(_CONTROL_EVENT_TYPES))
+    )
+    if owner_session_id is not None:
+        stmt = stmt.where(col(AuditEvent.session_id) == owner_session_id)
+    stmt = stmt.order_by(col(AuditEvent.created_at).desc(), col(AuditEvent.id).desc()).limit(limit)
     async with get_session() as db:
-        events = (
-            await db.execute(
-                select(AuditEvent)
-                .where(col(AuditEvent.event_type).in_(_CONTROL_EVENT_TYPES))
-                .order_by(col(AuditEvent.created_at).desc())
-                .limit(limit)
-            )
-        ).scalars().all()
+        events = (await db.execute(stmt)).scalars().all()
         for event in events:
             db.expunge(event)
     receipts: list[dict[str, Any]] = []
     for event in events:
         try:
             details = json.loads(event.details_json or "{}")
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, TypeError):
             details = {}
         if not isinstance(details, dict):
             details = {}
+        action, mode, irreversible, operator_label = _classify_control_receipt(
+            event.event_type,
+            details,
+        )
         receipts.append(
             {
                 "id": event.id,
-                "action": _CONTROL_EVENT_ACTIONS.get(event.event_type, event.event_type),
+                "action": action,
+                "mode": mode,
+                "irreversible": irreversible,
+                "operator_label": operator_label,
                 "event_type": event.event_type,
                 "memory_id": details.get("memory_id"),
                 "summary": event.summary,
@@ -425,7 +492,7 @@ async def build_m6_memory_superiority_payload(
         reconciliation=reconciliation,
     )
     records = await _list_memory_records(limit=10)
-    receipts = await _recent_control_receipts(limit=8)
+    receipts = await _recent_control_receipts(limit=8, owner_session_id=owner_session_id)
     behavior_receipt = behavior_change_receipt_from_guardian_state(state)
     privacy_boundaries = sorted(
         {

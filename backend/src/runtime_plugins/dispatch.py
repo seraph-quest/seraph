@@ -36,15 +36,15 @@ SUPPORTED_METHODS = frozenset({
     "authority.resolve", "goals.read", "tasks.admit", "tasks.inspect", "tasks.checkpoint", "tasks.cancel",
     "capabilities.list", "capabilities.describe", "connections.inspect", "memory.retrieve",
     # #1064 S1: the operator-admitted canonical tombstone; S3: reviewed accept
-    # and reject of an M5 proposal (both in memory_mutations.py).
-    "memory.forget", "memory.applyReviewed",
+    # and reject of an M5 proposal; S4: source-verified proposal creation
+    # (all in memory_mutations.py).
+    "memory.forget", "memory.applyReviewed", "memory.propose",
     "artifacts.stage", "artifacts.adopt", "artifacts.read", "audit.append",
     # #1018 governed executors (CapabilityExecutionHost, model fabric + shared broker).
     "capabilities.invoke", "inference.request", "connections.invokeBoundAdapter"})
 # Operator-visible reasons for every method without a native owner here.
 BLOCKED_METHODS = MappingProxyType({
     "tasks.settle": "native_settlement_python_owner_only",
-    "memory.propose": "native_memory_mutation_deferred",
     # Cordis owns research planning/execution (#1008); Python originates these
     # calls and never serves them as callbacks.
     "research.buildPlan": "native_research_plan_not_bound",
@@ -65,7 +65,7 @@ BLOCKED_METHODS = MappingProxyType({
     "source-extraction.extract": "native_research_execution_not_bound",
 })
 # Operator-admitted memory mutations, served by memory_mutations.py (#1064).
-MEMORY_MUTATION_METHODS = frozenset({"memory.forget", "memory.applyReviewed"})
+MEMORY_MUTATION_METHODS = frozenset({"memory.forget", "memory.applyReviewed", "memory.propose"})
 assert MEMORY_MUTATION_METHODS <= SUPPORTED_METHODS
 assert SUPPORTED_METHODS | set(BLOCKED_METHODS) == set(METHOD_DOMAINS)
 assert not SUPPORTED_METHODS & set(BLOCKED_METHODS)

@@ -5,10 +5,12 @@ import { McpInstallForm } from "./McpInstallForm";
 import { connectorsApi, type ConnectorItem, type McpCard } from "../../lib/connectorsApi";
 
 /**
- * The SDK connectors on Settings → Accounts (#1309 slice 5): one generic card
- * each. With no reviewed connector (today) it renders none. Each installed MCP
- * server shows as its own card too (slice 6), and "Add an MCP server" is the
- * cockpit's way to add one: it starts off with no tool allowed.
+ * The SDK connectors on Settings → Accounts (#1309 slice 5, #1675): one
+ * generic card per registered provider — migrated M1 entries (`gmail`,
+ * `google_calendar`, `github`, `forgejo`, default enabled) and Python-native
+ * SDK entries (`slack`, `m365`, default disabled until configured). Each
+ * installed MCP server shows as its own card too (slice 6), and "Add an MCP
+ * server" is the cockpit's way to add one: it starts off with no tool allowed.
  */
 export function ConnectorAccounts({ api = connectorsApi }: { api?: typeof connectorsApi } = {}) {
   const [items, setItems] = useState<ConnectorItem[]>([]);

@@ -124,7 +124,10 @@ DOMAIN_INTRODUCTIONS = {"seraph.agent-presets.v1": "1020", "seraph.guardian.v1":
                         "seraph.delegation.v1": "1020", "seraph.board-workers.v1": "1020"}
 PRESETS_DOMAIN = "seraph.agent-presets.v1"
 STATES = frozenset({"ready", "draining", "blocked"})
-OWNER_KINDS = frozenset({"legacy", "cordis"})
+OWNER_KINDS = frozenset({"legacy", "cordis", "native"})
+# Only Coach currently implements a native-owned service seam; every other
+# domain treats non-"cordis" owners as legacy in downstream gates.
+NATIVE_OWNER_DOMAINS = frozenset({COACH_DOMAIN})
 # Where a domain's implementation runs (design #1026 §4, decision D2 on #1026):
 # a column of its own, never part of ``owner_kind``, the dependency vector or
 # any binding digest, so recording it changes no in-flight or Unknown job's
@@ -175,6 +178,7 @@ class CompositionDependency:
 
     def __post_init__(self):
         if (self.runtime_domain not in DOMAINS or self.owner_kind not in OWNER_KINDS
+                or (self.owner_kind == "native" and self.runtime_domain not in NATIVE_OWNER_DOMAINS)
                 or type(self.epoch) is not int or not 1 <= self.epoch <= _MAX_EPOCH
                 or type(self.composition_digest) is not str or not _SHA.fullmatch(self.composition_digest)):
             raise CompositionBindingError("composition_binding_invalid")
@@ -917,14 +921,26 @@ def domain_ready_predicate(runtime_domain: str, owner_kind: str, epoch: int, com
 def _boot_proved(runtime_domain: str, owner_kind: str, composition_digest: str, boot_host) -> bool:
     if owner_kind == "legacy":
         return composition_digest == legacy_composition_digest(runtime_domain)
-    from .bridge import CordisHost
-    reviewed = getattr(boot_host, "reviewed", None)
-    # The provider must be composed and running in this boot, not merely listed.
-    running = [plugin for plugin in getattr(boot_host, "_plugins", ())
-               if plugin.get("id") == runtime_domain and plugin.get("state") == "ready"
-               and plugin.get("digest") == composition_digest]
-    return (type(boot_host) is CordisHost and boot_host.admitting and reviewed is not None
-            and (reviewed.plugin_digests or {}).get(runtime_domain) == composition_digest and len(running) == 1)
+    if owner_kind == "native":
+        from .native_host import NativeCompositionHost
+        reviewed = getattr(boot_host, "reviewed", None)
+        running = [plugin for plugin in getattr(boot_host, "_plugins", ())
+                   if plugin.get("id") == runtime_domain and plugin.get("state") == "ready"
+                   and plugin.get("digest") == composition_digest]
+        return (type(boot_host) is NativeCompositionHost and boot_host.admitting and reviewed is not None
+                and (reviewed.plugin_digests or {}).get(runtime_domain) == composition_digest
+                and len(running) == 1
+                and boot_host.boot_proof(runtime_domain, composition_digest) is not None)
+    if owner_kind == "cordis":
+        from .bridge import CordisHost
+        reviewed = getattr(boot_host, "reviewed", None)
+        # The provider must be composed and running in this boot, not merely listed.
+        running = [plugin for plugin in getattr(boot_host, "_plugins", ())
+                   if plugin.get("id") == runtime_domain and plugin.get("state") == "ready"
+                   and plugin.get("digest") == composition_digest]
+        return (type(boot_host) is CordisHost and boot_host.admitting and reviewed is not None
+                and (reviewed.plugin_digests or {}).get(runtime_domain) == composition_digest and len(running) == 1)
+    return False
 
 
 @asynccontextmanager
@@ -958,7 +974,7 @@ async def transition_owner(db, *, runtime_domain: str, expected: CompositionDepe
     draining|blocked -> blocked at a strictly higher epoch (quiesced; owner may
     change only here; unstarted jobs bound to the prior owner become visibly
     blocked); blocked -> ready at the same epoch only with a boot proof: the
-    fixed legacy digest, or for ``cordis`` the currently admitting host whose
+    fixed legacy digest, or for ``cordis``/``native`` the currently admitting host whose
     verified build reports exactly this domain's plugin digest. Epochs never
     decrease and an owner change always takes a new epoch, so racing cutovers
     from one expected row produce exactly one winner.

@@ -557,8 +557,13 @@ keeps Python-owned domains ready and migrates non-retired, non-pinned
 epoch (deferring `native_host_not_admitting`, missing production owner lease,
 `LEGACY_RETIRED_SCHEMA` workspaces — emitting a
 `runtime_composition_native_migration` audit event per existing
-`owner_kind == 'cordis'` row encountered — and `seraph.coach.v1` with
-`coach_requires_cordis`). Partial because default `native` mode keeps these
+`owner_kind == 'cordis'` row encountered). For `seraph.coach.v1`, native boot
+migrates the row to `owner_kind == 'native'` when `seraph-coach` is selected
+and `NativeCompositionHost` proves the service (deferring with
+`coach_bundle_not_selected` or `native_boot_proof_missing` otherwise); Coach
+conversation turns still require `seraph.agent-loop.v1` to be `cordis`-owned
+(`backend/src/runtime_plugins/agent_turns.py`,
+`backend/src/coach/conversation.py:109`). Partial because default `native` mode keeps these
 domains Python-owned on non-retired workspaces (R1 cutover applies only under
 explicit `cordis_legacy` opt-in), the pinned trust facades still only report
 readiness, and restore and rollback stay with the host CLI against a stopped

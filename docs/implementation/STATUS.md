@@ -77,10 +77,10 @@ The 2026-12-20 architectural amendments (D1–D4) and core capabilities are impl
   - **Sandboxed `execute_code` & macOS Forwarder (`#1684`, `#1129`, `#1718` — Shipped):** `execute_code` UDS JSON-RPC (`0o700` owner-UID dir + `0o600` UDS + per-run stdin CSPRNG token verified with `hmac.compare_digest` and read-only tool allowlist) and macOS Seatbelt loopback socket forwarder (`LOCAL_PEERPID` + `backend/src/execution/seatbelt_supervisor.py`). The unused `seraph-mcp-host` secret-injecting egress proxy (`egress_proxy.rs`) and unused `CompanionStage` component were deleted in `#1718`.
   - **Entity Wiki, On-Demand & Nightly Judgment Rules & `SKILL.md` Loop (`#1313`, `#1314`, `#1318`, `#1321`, `#1719` — Partial for `#1313` automated extraction and daily/weekly rollups, Shipped for wiki/rules/skills):** enabled `memory`/`connector_item` fact sources with ORM-hook cascades, owner-scoped Markdown Entity Wiki + Graph (mounted `EntityWikiTab.tsx`), drafted Judgment Rules (`BEGIN IMMEDIATE` CAS, mandatory preview digest, secret scan, explicit accept/edit/reject/revert via `POST /api/memory/dreaming/judgment-rules/draft`), scheduled `nightly_judgment_rules` drafting (`#1719`, `f5071f00`), and trace-to-`SKILL.md` diff/activate loop (mounted `SkillDiffReviewer.tsx`). Deterministic `extract_facts_from_connector_evidence` / `extract_facts_from_memory_records` helpers in `backend/src/memory/facts.py` have no live caller yet, and scheduled daily/weekly entity-wiki summary rollup archiving remains open under `#1313`.
   - **Desktop Drivers, P10 Hardening & 2FA Handoff (`#1315`, `#1316`, `#1676`, `#1715` — Partial):** vault create-once HMAC approval secret, real `src/approval/` desktop mint seam + fail-closed destructive preview check, `O_NOFOLLOW`/`fchmod` WAL/SHM tightening, macOS `AXUIElement`/honest fail-closed Linux `AT-SPI2` drivers + P6 mesh `DESKTOP_RPC`, end-to-end desktop control RPC poll/result relay + `seraph-daemon` polling loop (`#1715`), and paired-phone 2FA/CAPTCHA handoff (`auto_solve_attempted=False`, honest `queued_for_phone_poll`). Phone push delivery and live macOS/Linux GUI execution remain unverified.
-  - **Standing `/goal` Contracts, ADR-043 Recovery & Live Specialist Teams (`#1063`, `#1108`, `#1322`, `#1720` — Partial):** standing `/goal` contracts with `dir_fd` `O_NOFOLLOW` file gates, `PolicyGatedSubprocessRunner` (Linux `--unshare-net` / macOS Seatbelt), scheduled `standing_goal_driver` loop and `QuestLogView.tsx` Standing Goals card (`#1720`, `c17f7f3a`), `RepoRestartReconciler` under ADR-043 (`POST /api/work-board/tasks/{task_id}/source-recovery`, startup recovery inside `current_task_service()` before `init_scheduler()`, canonical `WorkBoardTaskInspector.tsx` delegation, clock-free `CLOCK_SEAM_MODULES` compliant, post-CAS `dir_fd` stage cleanup), and live governed `SpecialistTeamRunner` (`DelegationBackedRoleExecutor` via `agent/specialists.py`, `CAPABILITY_EXECUTE` + mutating-role approval gate, mounted `SpecialistTeamPanel.tsx`). Live Linux `bwrap`/`pidfd_open`/subreaper crash-restart verification remains host-dependent.
+  - **Standing `/goal` Contracts, ADR-043 Recovery & Live Specialist Teams (`#1063`, `#1108`, `#1322`, `#1720` — Partial):** standing `/goal` contracts with `dir_fd` `O_NOFOLLOW` file gates, `PolicyGatedSubprocessRunner` (Linux `--unshare-net` / macOS Seatbelt), scheduled `standing_goal_driver` loop and `QuestLogView.tsx` Standing Goals card (`#1720`, `c17f7f3a`), `RepoRestartReconciler` under proposed ADR-043 (`POST /api/work-board/tasks/{task_id}/source-recovery`, boot-orphan delegation on `/api/workflows/repo-repair/{job_id}/source-recovery`, startup recovery inside the `with current_task_service():` block before `init_scheduler()`, canonical `WorkBoardTaskInspector.tsx` delegation, clock-free `CLOCK_SEAM_MODULES` compliant, in-transaction pre-commit `dir_fd` stage cleanup; Linux kernel-proof module/process test receipt on `jupyter` `Linux 7.0.0-48-generic x86_64`, `68 passed, 0 failed, 0 skipped` at `d5a378c8`), and live governed `SpecialistTeamRunner` (`DelegationBackedRoleExecutor` via `agent/specialists.py`, `CAPABILITY_EXECUTE` + mutating-role approval gate, mounted `SpecialistTeamPanel.tsx`). Slice 7 (publication restart), slice 8 (live full-service `seraph-host` crash/restart receipt), direct `bwrap` + `WorkBoard` endpoint E2E test, and ADR-043 closing/stage-removal spec reconciliation remain open under `#1063`.
   - **Cancelled evaluation harness retirement (`#1521` — shipped in `v2026.12.4`):** `backend/src/evals/` (6 modules) and cancelled consumer tests (`-55,665` net LOC) are removed with fail-closed `EvalHarnessRetiredError` (`HTTP 410`, `Cache-Control: no-store`) in accordance with the standing [No Evals](./00-project-constitution.md#no-evals-and-provider-free-implementation) boundary.
 
-**Bounded iterative repository work: Partial; original-producer crash recovery: Partial (ADR-043 reconciler Shipped on WorkBoard task recovery, live Linux host crash verification pending).**
+**Bounded iterative repository work: Partial; original-producer crash recovery: Partial (ADR-043 remains Proposed pending slices 7–8, live full-service crash/restart receipt, and spec reconciliation).**
 [ADR-030](./decisions/030-bounded-iterative-repository-work.md) (#1009) ships one
 `repository_work` Task per bug or change request, whether the operator supplies the
 plan or accepts a reviewed planner proposal. After selected-source consent, up to
@@ -110,13 +110,21 @@ no live operator session required. Only an unproven process closure stays held:
 a lost or still-running original producer, or an Unknown result.
 [ADR-043](./decisions/043-repository-restart-recovery-by-kernel-proof.md) kernel-proof
 restart reconciliation (`RepoRestartReconciler`, [#1063](https://github.com/seraph-quest/seraph/issues/1063),
-[PR #1694](https://github.com/seraph-quest/seraph/pull/1694)) is now wired on
-`POST /api/work-board/tasks/{task_id}/source-recovery` with unit/integration proof
-(zero wall-clock heuristics, `BEGIN IMMEDIATE` CAS, post-CAS `dir_fd` `O_NOFOLLOW`
-stage cleanup, fail-closed `409` on live/unproven producers); the legacy
-same-boot `/api/workflows/repo-repair/{job_id}/source-recovery` route retains
-its existing fail-closed contract, and live Linux host `pidfd_open`/subreaper
-crash verification remains pending. New admissions record the
+[PR #1694](https://github.com/seraph-quest/seraph/pull/1694)) is wired on
+`POST /api/work-board/tasks/{task_id}/source-recovery` and boot-orphan delegation
+on `/api/workflows/repo-repair/{job_id}/source-recovery` (zero wall-clock
+heuristics, `BEGIN IMMEDIATE` CAS, in-transaction pre-commit `dir_fd`
+`O_NOFOLLOW` stage cleanup). On `jupyter` (`Linux 7.0.0-48-generic x86_64`,
+`d5a378c8`), `test_process_gone.py`, `test_repo_restart_recovery.py`, and
+`test_repo_restart_reconciler.py` passed (`68 passed, 0 failed, 0 skipped`,
+`11.45s`), verifying kernel-proof `process_gone`/marker/classifier mechanics on
+real Linux child processes and mocked-`observe_producer` reconciler delegation;
+the legacy `/api/workflows/repo-repair/{job_id}/source-recovery` route retains
+HTTP 503 for non-boot-orphan and live-producer cases. ADR-043 remains
+**Proposed** pending publication restart (slice 7), live full-service
+`seraph-host` `SIGKILL`/restart (slice 8), direct `bwrap` + `WorkBoard`
+endpoint HTTP `409` E2E verification, and reconciling `repo_restart_reconciler.py`
+closing/stage-removal semantics with ADR-043. New admissions record the
 [ADR-032](./decisions/032-repository-crash-recovery-evidence.md) v4 evidence.
 
 Repository command isolation ([#1065](https://github.com/seraph-quest/seraph/issues/1065))

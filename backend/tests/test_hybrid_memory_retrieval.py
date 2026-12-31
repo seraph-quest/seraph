@@ -545,8 +545,31 @@ async def test_fts5_owner_isolation_before_ranking_triggers_upgrade_and_fallback
         await conn.exec_driver_sql(
             "CREATE VIRTUAL TABLE memory_fts USING fts5(memory_id UNINDEXED, summary, content)"
         )
+        # Simulate pre-existing legacy memory_facts_fts_entity_au trigger and
+        # stale canonical_name row while remove_diacritics 2 is already set.
+        await conn.exec_driver_sql(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS memory_facts_fts USING fts5("
+            "fact_id UNINDEXED, owner_identity_id UNINDEXED, entity_name, predicate, value_text, "
+            "tokenize='unicode61 remove_diacritics 2')"
+        )
+        await conn.exec_driver_sql(
+            "INSERT INTO memory_facts_fts (fact_id, owner_identity_id, entity_name, predicate, value_text) "
+            "VALUES ('fact-stale', 'iso-a', 'LegacyLeakedEntity', 'notes', 'old value')"
+        )
+        await conn.exec_driver_sql(
+            "CREATE TRIGGER IF NOT EXISTS memory_facts_fts_entity_au "
+            "AFTER UPDATE OF canonical_name ON memory_entities "
+            "BEGIN DELETE FROM memory_facts_fts WHERE fact_id = ''; END"
+        )
         await _ensure_search_indexes(conn)
         await _ensure_search_indexes(conn)  # idempotent second pass
+
+        stale_rows = (
+            await conn.exec_driver_sql(
+                "SELECT fact_id FROM memory_facts_fts WHERE memory_facts_fts MATCH '\"LegacyLeakedEntity\"'"
+            )
+        ).all()
+        assert stale_rows == []
 
         schema_sql = (
             await conn.exec_driver_sql(
@@ -603,9 +626,26 @@ async def test_fts5_owner_isolation_before_ranking_triggers_upgrade_and_fallback
             )
         )
         await db.flush()
-        # Rename entity -> memory_facts_fts_entity_au trigger must keep FTS synchronized.
+        # Legacy memory_facts_fts_entity_au trigger must not exist so shared
+        # entity renames never become a cross-owner FTS5 oracle.
+        entity_trigger = (
+            await db.execute(
+                text(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type = 'trigger' AND name = 'memory_facts_fts_entity_au'"
+                )
+            )
+        ).first()
+        assert entity_trigger is None
         await db.execute(
             text("UPDATE memory_entities SET canonical_name = 'RenamedSignalEntity' WHERE id = 'entity-iso'")
+        )
+        # Updating Owner A's own fact keeps memory_facts_fts synced via memory_facts_fts_au.
+        await db.execute(
+            text(
+                "UPDATE memory_facts SET value_text = 'quartzsignal owner A entry syncedtoken' "
+                "WHERE fact_id = 'fact-a-only'"
+            )
         )
 
     await memory_repository.create_memory(
@@ -636,8 +676,11 @@ async def test_fts5_owner_isolation_before_ranking_triggers_upgrade_and_fallback
         assert "owner A entry" in res.hits[0].text
 
         renamed_res = await retrieve_hybrid_memory(query="RenamedSignalEntity", limit=3, trust_principal=principal_a)
-        assert any("owner A entry" in hit.text for hit in renamed_res.hits)
-        assert all("quartzsignal quartzsignal" not in hit.text for hit in renamed_res.hits)
+        assert renamed_res.hits == ()
+
+        synced_res = await retrieve_hybrid_memory(query="syncedtoken", limit=3, trust_principal=principal_a)
+        assert len(synced_res.hits) == 1
+        assert "syncedtoken" in synced_res.hits[0].text
 
     # Simulate OperationalError (missing memory_fts) -> LIKE fallback still finds matching row, never unrelated rows.
     async with async_db() as db:

@@ -502,25 +502,35 @@ class _FakeProc:
         return -9 if self._killed else self._returncode
 
 
-def test_macos_document_sandbox_posture_and_fail_closed_missing_binary(tmp_path):
+def test_macos_document_sandbox_posture_and_fail_closed_missing_binary(monkeypatch, tmp_path):
+    from src.execution import process_isolation as pi
+
+    monkeypatch.setattr(pi.sys, "platform", "darwin")
     missing = tmp_path / "does-not-exist-sandbox-exec"
-    unavailable = probe_document_sandbox_posture(platform="darwin", sandbox_exec_path=str(missing))
+    monkeypatch.setattr(pi, "_DOCUMENT_SANDBOX_EXEC_PATH", str(missing))
+    unavailable = probe_document_sandbox_posture(platform="darwin")
     assert not unavailable.available
     assert unavailable.isolation_variant == DocumentSandboxVariant.UNAVAILABLE
     assert unavailable.reason == "sandbox_exec_missing"
     assert unavailable.rlimit_as_enforced is False
 
     with pytest.raises(ProcessIsolationBlocked) as blocked_exc:
-        run_under_macos_seatbelt_rss_watchdog(
-            ["/usr/bin/true"],
-            sandbox_exec_path=str(missing),
-        )
+        run_under_macos_seatbelt_rss_watchdog(["/usr/bin/true"])
     assert "sandbox_exec_missing" in blocked_exc.value.code
 
     fake_exec = tmp_path / "sandbox-exec"
     fake_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     fake_exec.chmod(0o755)
-    posture = probe_document_sandbox_posture(platform="darwin", sandbox_exec_path=str(fake_exec))
+    # Symlinked binary must fail closed.
+    symlink_exec = tmp_path / "sandbox-exec-link"
+    symlink_exec.symlink_to(fake_exec)
+    monkeypatch.setattr(pi, "_DOCUMENT_SANDBOX_EXEC_PATH", str(symlink_exec))
+    symlink_posture = probe_document_sandbox_posture(platform="darwin")
+    assert not symlink_posture.available
+    assert symlink_posture.reason == "sandbox_exec_missing"
+
+    monkeypatch.setattr(pi, "_DOCUMENT_SANDBOX_EXEC_PATH", str(fake_exec))
+    posture = probe_document_sandbox_posture(platform="darwin")
     assert posture.available
     assert posture.isolation_variant == DocumentSandboxVariant.MACOS_SEATBELT_RSS_WATCHDOG
     assert posture.rlimit_as_enforced is False
@@ -534,6 +544,8 @@ def test_macos_rss_watchdog_kills_on_rss_breach_wall_clock_and_reports_truthfull
     fake_exec = tmp_path / "sandbox-exec"
     fake_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     fake_exec.chmod(0o755)
+    monkeypatch.setattr(pi.sys, "platform", "darwin")
+    monkeypatch.setattr(pi, "_DOCUMENT_SANDBOX_EXEC_PATH", str(fake_exec))
 
     captured: list[_FakeProc] = []
     killed_groups: list[tuple[int, int]] = []
@@ -556,7 +568,6 @@ def test_macos_rss_watchdog_kills_on_rss_breach_wall_clock_and_reports_truthfull
         ["/usr/bin/python3", "-c", "pass"],
         max_rss_bytes=256 * 1024 * 1024,
         wall_clock_seconds=30.0,
-        sandbox_exec_path=str(fake_exec),
         poll_interval_seconds=0.001,
         rss_reader=lambda _pid: next(rss_samples, 600 * 1024 * 1024),
         popen_factory=make_rss_proc,
@@ -581,7 +592,6 @@ def test_macos_rss_watchdog_kills_on_rss_breach_wall_clock_and_reports_truthfull
         ["/usr/bin/python3", "-c", "pass"],
         max_rss_bytes=512 * 1024 * 1024,
         wall_clock_seconds=10.0,
-        sandbox_exec_path=str(fake_exec),
         poll_interval_seconds=0.001,
         rss_reader=lambda _pid: 1024,
         popen_factory=make_wall_proc,
@@ -597,7 +607,6 @@ def test_macos_rss_watchdog_kills_on_rss_breach_wall_clock_and_reports_truthfull
         ["/usr/bin/python3", "-c", "print('ok')"],
         max_rss_bytes=512 * 1024 * 1024,
         wall_clock_seconds=30.0,
-        sandbox_exec_path=str(fake_exec),
         poll_interval_seconds=0.001,
         rss_reader=lambda _pid: 4096,
         popen_factory=lambda argv, **_kwargs: _FakeProc(argv, polls_before_exit=1, stdout_bytes=b"hello"),
@@ -617,29 +626,82 @@ def test_macos_watchdog_rejects_allow_default_nan_clock_and_kills_pg_on_reader_e
     fake_exec = tmp_path / "sandbox-exec"
     fake_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     fake_exec.chmod(0o755)
+    monkeypatch.setattr(pi.sys, "platform", "darwin")
+    monkeypatch.setattr(pi, "_DOCUMENT_SANDBOX_EXEC_PATH", str(fake_exec))
 
-    # Reject (allow default) and missing (deny process-fork).
-    with pytest.raises(ValueError, match="allow default"):
+    # Reject (allow default), missing (deny process-fork), nested deny forms,
+    # unrestricted read/exec paths, parser differentials, and deep nesting.
+    bad_profiles = [
+        ("(version 1)(allow default)(deny network*)(deny process-fork)", "allow default"),
+        ("(version 1)(deny default)(deny network*)", "process-fork"),
+        ("(version 1)(deny default)(deny network*)(deny process-fork) ; comment", "comments"),
+        ("(version 1)(deny default)(deny network*)(deny process-fork)(allow network* (remote ip))", "network"),
+        ("(version 1)(deny default)(deny network*)(deny process-fork)(allow process-fork (subpath \"/bin\"))", "process-fork"),
+        ("(version 1)(deny default)(deny network*)(deny process-fork)(allow file-write* (subpath \"/tmp\"))", "file-write\\*"),
+        ('(version 1)(deny default)(deny network*)(deny process-fork)(import "bsd.sb")', "import"),
+        ('(version 1)(deny default)(deny network*)(deny process-fork)(allow file-write-data (subpath "/tmp"))', "target rejected"),
+        ('(version 1)(deny default)(deny network*)(deny process-fork)(deny file-read* (begin (allow default) (literal "/nonexistent")))', "without nested forms"),
+        ('(version 1)(deny default)(deny network*)(deny process-fork)(deny file-read* (allow default))', "without nested forms"),
+        ('(version 1)(deny default)(deny network*)(deny process-fork)(deny file-read* (import "bsd.sb"))', "without nested forms"),
+        ('(version 1)(deny default)(deny network*)(deny process-fork)(deny network* (allow network*))', "without nested forms"),
+        ('(version 1)(deny default)(deny network*)(deny process-fork)(allow file-read* (subpath "/"))', "target path rejected"),
+        ('(version 1)(deny default)(deny network*)(deny process-fork)(allow process-exec (subpath "/"))', "target path rejected"),
+        ('(version 1)(deny default)(deny network*)(deny process-fork)(allow file-read* (literal "/Users/victim/.ssh/id_rsa"))', "target rejected"),
+        ('(version 1)(deny default)(deny network*)(deny process-fork)(allow file-read* (subpath "/usr/bin/../etc"))', "target path rejected"),
+        ('(version 1)(deny\u00a0default)(deny network*)(deny process-fork)', "rejected character"),
+        ('(version 1)(DENY NETWORK*)(deny default)(deny process-fork)', "rejected character"),
+        ('(version 1)(deny default)(deny network*)(deny process-fork)(allow file-read* (literal "/usr/bin/a\\b"))', "backslash"),
+        ('(version 1)(deny default)(deny network*)(deny process-fork)' + ("(" * 20) + (")" * 20), "nesting depth"),
+    ]
+    for bad_profile, match in bad_profiles:
+        with pytest.raises(ValueError, match=match):
+            run_under_macos_seatbelt_rss_watchdog(
+                ["/usr/bin/true"],
+                profile=bad_profile,
+                popen_factory=lambda argv, **_kwargs: _FakeProc(argv),
+            )
+
+    # Canonicalized SBPL is emitted from the validated AST (not raw caller whitespace).
+    canon_procs: list[_FakeProc] = []
+    run_under_macos_seatbelt_rss_watchdog(
+        ["/usr/bin/true"],
+        profile="  (version   1)\n(deny\tdefault)(deny network*)(deny process-fork) ",
+        rss_reader=lambda _pid: 1024,
+        popen_factory=lambda argv, **_kwargs: (canon_procs.append(_FakeProc(argv, polls_before_exit=1)) or canon_procs[-1]),
+        clock=_FakeClock(step=0.01),
+    )
+    assert canon_procs[0].argv[2] == "(version 1)(deny default)(deny network*)(deny process-fork)"
+
+    # Reject leading '-' executable flag, invalid max_rss_bytes, and negative/bool max_output_bytes.
+    with pytest.raises(ValueError, match="must not start with '-'"):
         run_under_macos_seatbelt_rss_watchdog(
-            ["/usr/bin/true"],
-            profile="(version 1)(allow default)(deny network*)(deny process-fork)",
-            sandbox_exec_path=str(fake_exec),
+            ["-D", "foo=bar"],
             popen_factory=lambda argv, **_kwargs: _FakeProc(argv),
         )
-    with pytest.raises(ValueError, match="process-fork"):
-        run_under_macos_seatbelt_rss_watchdog(
-            ["/usr/bin/true"],
-            profile="(version 1)(deny default)(deny network*)",
-            sandbox_exec_path=str(fake_exec),
-            popen_factory=lambda argv, **_kwargs: _FakeProc(argv),
-        )
+    for bad_rss in (True, float("nan"), 0, -10):
+        with pytest.raises(ValueError, match="max_rss_bytes"):
+            run_under_macos_seatbelt_rss_watchdog(
+                ["/usr/bin/true"],
+                max_rss_bytes=bad_rss,  # type: ignore[arg-type]
+                popen_factory=lambda argv, **_kwargs: _FakeProc(argv),
+            )
+    for bad_limit in (-1, True):
+        with pytest.raises(ValueError, match="max_output_bytes"):
+            run_under_macos_seatbelt_rss_watchdog(
+                ["/usr/bin/true"],
+                max_output_bytes=bad_limit,
+                popen_factory=lambda argv, **_kwargs: _FakeProc(argv),
+            )
 
     # Reject NaN / Inf wall_clock_seconds.
     for bad_wall in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValueError, match="finite"):
-            probe_document_sandbox_posture(
-                platform="darwin", sandbox_exec_path=str(fake_exec), wall_clock_seconds=bad_wall
-            )
+            probe_document_sandbox_posture(platform="darwin", wall_clock_seconds=bad_wall)
+
+    # Non-darwin host fails closed in watchdog even if pinned executable exists.
+    monkeypatch.setattr(pi.sys, "platform", "linux")
+    with pytest.raises(ProcessIsolationBlocked, match="macos_seatbelt_requires_darwin"):
+        run_under_macos_seatbelt_rss_watchdog(["/usr/bin/true"])
 
     # Linux posture fails closed when libseccomp is unavailable.
     monkeypatch.setattr(pi, "_linux_rlimit_seccomp_available", lambda: (False, "libseccomp_unavailable"))
@@ -648,6 +710,7 @@ def test_macos_watchdog_rejects_allow_default_nan_clock_and_kills_pg_on_reader_e
     assert linux_posture.reason == "libseccomp_unavailable"
 
     # When rss_reader raises, killpg is called and streams are closed cleanly.
+    monkeypatch.setattr(pi.sys, "platform", "darwin")
     killed_groups: list[tuple[int, int]] = []
     monkeypatch.setattr(pi.os, "killpg", lambda pgid, sig: killed_groups.append((pgid, sig)))
     proc_holder: list[_FakeProc] = []
@@ -658,7 +721,6 @@ def test_macos_watchdog_rejects_allow_default_nan_clock_and_kills_pg_on_reader_e
     with pytest.raises(RuntimeError, match="rss read boom"):
         run_under_macos_seatbelt_rss_watchdog(
             ["/usr/bin/python3", "-c", "pass"],
-            sandbox_exec_path=str(fake_exec),
             poll_interval_seconds=0.001,
             rss_reader=boom_reader,
             popen_factory=lambda argv, **_kwargs: (proc_holder.append(_FakeProc(argv, polls_before_exit=100)) or proc_holder[-1]),
@@ -668,6 +730,34 @@ def test_macos_watchdog_rejects_allow_default_nan_clock_and_kills_pg_on_reader_e
     assert proc_holder[0].stdout.closed
     assert proc_holder[0].stderr.closed
     assert proc_holder[0].stdin.closed
+
+    # Thread-start failure still kills process group and reaps child cleanly.
+    thread_kill_groups: list[tuple[int, int]] = []
+    monkeypatch.setattr(pi.os, "killpg", lambda pgid, sig: thread_kill_groups.append((pgid, sig)))
+    thread_proc_holder: list[_FakeProc] = []
+    orig_start = pi.threading.Thread.start
+    calls = 0
+
+    def flaky_start(self):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("thread start boom")
+        return orig_start(self)
+
+    monkeypatch.setattr(pi.threading.Thread, "start", flaky_start)
+    with pytest.raises(RuntimeError, match="thread start boom"):
+        run_under_macos_seatbelt_rss_watchdog(
+            ["/usr/bin/python3", "-c", "pass"],
+            poll_interval_seconds=0.001,
+            rss_reader=lambda _pid: 1024,
+            popen_factory=lambda argv, **_kwargs: (thread_proc_holder.append(_FakeProc(argv, polls_before_exit=100)) or thread_proc_holder[-1]),
+            clock=_FakeClock(step=0.01),
+        )
+    assert thread_kill_groups and thread_kill_groups[0][0] == thread_proc_holder[0].pid
+    assert thread_proc_holder[0].stdout.closed
+    assert thread_proc_holder[0].stderr.closed
+    assert thread_proc_holder[0].stdin.closed
 
 
 # ----------------------------- 3. Per-repository repository_work leases

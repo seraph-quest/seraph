@@ -161,8 +161,8 @@ _REVIEWED_SANDBOX_SPAWNS = {
                                               "bootstrap -> Seatbelt supervisor -> sandbox-exec",
     "src.execution.seatbelt_supervisor:main": "starts sandbox-exec with the launch's profile (#1129)",
     "src.execution.process_isolation:run_under_macos_seatbelt_rss_watchdog": (
-        "macOS sandbox-exec document/helper subprocess with RSS and wall-clock watchdog (#1319/#1818); "
-        "fails closed if sandbox-exec is missing"
+        "darwin-only pinned non-symlink /usr/bin/sandbox-exec document/helper subprocess with strict "
+        "S-expression profile allowlist and RSS/wall-clock watchdog (#1319/#1818/#1825); fails closed"
     ),
     "src.execution.process_seatbelt:_probe_launch": "the fixed macOS probe program in a synthetic view (#1129)",
     # Sandbox self-tests: fixed programs, no agent input.

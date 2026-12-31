@@ -710,6 +710,15 @@ async def test_wiki_isolation_tools_snapshot_and_repeated_trace_detector(
     assert "staff architect" in prefix_text
     assert "SECRET_OTHER_OWNER_NAME" not in prefix_text
 
+    # Direct FTS5 query must not match shared MemoryEntity.canonical_name either.
+    async with db_engine.get_session() as s:
+        assert await _search_facts_fts(
+            s,
+            owner_identity_id="id-w1",
+            terms=("secret_other_owner_name",),
+            limit=5,
+        ) == []
+
     tokens = set_runtime_context("sess-w1", "balanced", trust_principal=op1.principal)
     try:
         search_res = json.loads(await wiki_search_async(query="staff"))

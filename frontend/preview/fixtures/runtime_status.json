@@ -1,6 +1,6 @@
 {
- "version": "2026.12.14",
- "build_id": "SERAPH_PRIME_v2026.12.14",
+ "version": "2026.12.15",
+ "build_id": "SERAPH_PRIME_v2026.12.15",
  "provider": "near_tee",
  "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
  "model_label": "DeepSeek-V4.1-Flash-1017",

@@ -8528,7 +8528,8 @@ unverified.
 
 ### Sourced entity facts (#1313)
 
-**Partial (slices 1 and 2a).** A fact is a typed claim about one entity
+**Partial (wiki, knowledge graph, consented extraction endpoint, and daily/weekly rollups shipped; shared-entity 404 disclosure remains).**
+A fact is a typed claim about one entity
 (`memory_entities`): a predicate from a closed list (`role`, `located_in`,
 `works_on`, `member_of`, `prefers`, `committed_to`, `note`) and a value,
 optionally naming a second entity. `role` and `located_in` hold one active
@@ -8553,26 +8554,36 @@ value per entity; the others may hold several.
   Accepting a correction marks the old fact `superseded` and links it to the
   new one; nothing is rewritten in place.
 - **Sources.** Every fact has source rows (`source_kind`, `source_ref`,
-  optional excerpt). Two kinds are enabled. An operator-stated fact's source
-  is the operator's own request id, and nothing is copied. A
-  `conversation_message` source (slice 2a) must be a message whose
-  operator-session lineage belongs to the same operator identity and that is
-  the operator's own user-role message. Its excerpt must be at least 8
-  characters after normalisation and must quote whole words of the message
+  optional excerpt). All four `FactSourceKind` values are enabled in
+  `backend/src/memory/facts.py`: `operator` statements, `conversation_message`,
+  `memory`, and `connector_item`. An operator-stated fact's source is the
+  operator's own request id, and nothing is copied. Non-operator sources must
+  exist, be live (not forgotten, tombstoned, or purged), and belong to the same
+  operator identity; their excerpt must be at least 8 characters after
+  normalisation and must quote whole words of the canonical source text
   (spacing and case aside): a shorter excerpt, or one found only inside a
-  word, is refused with `fact_source_excerpt_invalid`; an excerpt the message
+  word, is refused with `fact_source_excerpt_invalid`; an excerpt the source
   does not contain at all is refused with `fact_source_excerpt_mismatch`. The
-  stored excerpt is the message's own words. Another owner's message, a
-  missing one and one without lineage all answer `fact_source_unavailable`.
-  Accepting checks the source again. The HTTP route takes operator statements
-  only; message sources come from the extractor (a later slice). Memory and
-  connector sources wait for their own deletion cascades.
-- **Deleting a conversation** removes its evidence in the same transaction:
-  - the source rows citing its messages go;
-  - an active fact left with no source is `retracted`, unless the operator
-    edited its value, in which case the operator's review becomes its source;
-    facts that are not active are left alone;
-  - every proposal citing the messages loses its excerpt;
+  stored excerpt is the source's own words. Another owner's source, a missing
+  one and one without lineage all answer `fact_source_unavailable`. Accepting
+  checks the source again.
+- **Consented deterministic extraction.** `POST /api/memory/wiki/extract-proposals`
+  requires an explicit `consented: true` flag (failing closed with `403
+  extraction_consent_required` otherwise) and `source_kind` (`memory` or
+  `connector_item`). It reads authoritative owned database records (ignoring
+  any caller-supplied `items[].text`), calls
+  `extract_facts_from_memory_records` or `extract_facts_from_connector_evidence`,
+  and stages `proposed` proposals only (`memory_status: "proposal_only"`),
+  never auto-accepting.
+- **Deleting a source** removes its evidence in the same transaction (ORM hooks
+  for `memory` and `connector_item` sources; raw SQL mutations bypass ORM hooks
+  and must call the explicit cascade helper):
+  - the source rows citing removed records go;
+  - an active fact left with no source is `retracted` (for deleted
+    conversations, unless the operator edited its value, in which case the
+    operator's review becomes its source); facts that are not active are left
+    alone;
+  - every proposal citing the removed records loses its excerpt;
   - pending proposals are `withdrawn`, and withdrawn and rejected proposals
     also lose their value: their claim, request-idempotency and preview keys
     become random `removed:` tokens, so no hash of the deleted text survives;
@@ -8584,6 +8595,18 @@ value per entity; the others may hold several.
 
   Accepted values stay, because the operator reviewed them. One audit event
   records the counts, including withdrawn corrections.
+- **Entity Wiki and daily/weekly rollups.** Owner-scoped Markdown Entity Wiki
+  pages and the Knowledge Graph render via `GET /api/memory/wiki/entities`,
+  `GET /api/memory/wiki/entities/{entity_id}`, and `GET /api/memory/wiki/graph`
+  without reading shared `MemoryEntity.canonical_name`. Deterministic daily
+  (`YYYY-MM-DD`) and weekly (`YYYY-Www`, ISO week) summary rollups archive to
+  `artifacts/entity-wiki/rollups/{owner_hash}/{daily,weekly}/{period_key}.md`
+  with `0o700` private dir checks, `dir_fd` + `O_NOFOLLOW`, `0o600` atomic
+  rename writes, SHA-256 `content_digest`, idempotent replay, zero inference,
+  and zero shared `canonical_name` reads. Scheduled jobs
+  `entity_wiki_daily_rollup` and `entity_wiki_weekly_rollup` run with
+  `allow_model_inference=False`; operators can list and trigger rollups via
+  `GET /api/memory/wiki/rollups` and `POST /api/memory/wiki/rollups/generate`.
 - **Reading.** `GET /api/memory/entities/{id}/facts` returns the active facts
   (`include_history=true` adds superseded ones), each with every source, at
   most 50 per page with a `next_cursor`. `GET /api/memory/fact-proposals` is
@@ -8591,7 +8614,9 @@ value per entity; the others may hold several.
   only the entity type, and it returns 404 `fact_entity_unavailable` unless
   the reader has a fact or proposal on that entity. Proposing a fact does
   reveal whether a shared entity id exists (an unknown id answers 404); entity
-  ids are random, and the entity page slice decides whether to close this.
+  ids are random, and closing that shared-entity existence disclosure remains
+  open. `POST /api/memory/wiki/extract-proposals` shares the same 404
+  entity-existence check when one or more candidates are extracted.
 - **Ownership and lifetime.** Rows belong to the stable operator identity and
   survive re-login. A session without proven ownership continuity is refused
   with 403 `ownership_proof_required`; a revoked or expired session gets 401

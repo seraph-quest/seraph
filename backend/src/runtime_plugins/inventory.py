@@ -307,6 +307,9 @@ OWNERS: tuple[Owner, ...] = (
         f"{_LS}sync_mcp_memory_providers]": "lifespan_step",
         "src.memory.mcp_provider:McpMemoryProviderAdapter.retrieve": "thread",
         "src.memory.mcp_provider:McpMemoryProviderAdapter.writeback": "thread",
+        # Deterministic Entity Wiki rollup file I/O off the event loop (#1313).
+        "src.api.memory:get_wiki_rollups": "thread",
+        "src.memory.entity_wiki_rollups:generate_entity_wiki_rollup": "thread",
     }),
     *_owned("seraph.artifacts.v1", "seraph-domains",
             {f"{_LS}cleanup_retired_audio_quarantine_at_startup]": "lifespan_step"}),
@@ -350,7 +353,8 @@ OWNERS: tuple[Owner, ...] = (
             "evening_review", "activity_digest", "end_of_day_goal_report", "weekly_activity_review",
             "screenshot_folder_ingest", "screenshot_folder_analysis", "screenshot_observation_digest",
             "inference_ledger_verification", "nightly_judgment_rule_drafting", "connector_triage_ingest",
-            "standing_goal_driver", "research_dossier_daily")},
+            "standing_goal_driver", "research_dossier_daily",
+            "entity_wiki_daily_rollup", "entity_wiki_weekly_rollup")},
     }),
     *_owned("seraph.dispatch.v1", "seraph-lifecycle", {
         f"{_JOB}work_board_dispatch]": "scheduler_job",

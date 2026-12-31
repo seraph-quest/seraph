@@ -1,12 +1,14 @@
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 from fastapi import APIRouter
 from fastapi import HTTPException
 from fastapi import Query
 from fastapi import Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from src.approval.runtime import reset_runtime_context, set_runtime_context
 from src.auth.cancellation import RuntimeRevokedError, assert_runtime_not_revoked
@@ -169,10 +171,11 @@ class FactReviewRequest(BaseModel):
 
 @asynccontextmanager
 async def _fact_errors():
+    from src.memory.entity_wiki_rollups import EntityWikiRollupError
     from src.memory.facts import FactReviewError
     try:
         yield
-    except FactReviewError as exc:
+    except (FactReviewError, EntityWikiRollupError) as exc:
         raise HTTPException(status_code=exc.status_code, detail={"code": exc.code}) from exc
 
 
@@ -250,6 +253,43 @@ class WikiFactEditRequest(BaseModel):
     request_id: str | None = Field(default=None, min_length=1, max_length=128)
     object_entity_id: str | None = Field(default=None, min_length=1, max_length=64)
     update_object_entity: bool = False
+
+
+class WikiExtractSourceKind(StrEnum):
+    MEMORY = "memory"
+    CONNECTOR_ITEM = "connector_item"
+
+
+class WikiRollupPeriod(StrEnum):
+    DAILY = "daily"
+    WEEKLY = "weekly"
+
+
+class WikiRollupGenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    period: WikiRollupPeriod
+    period_key: str | None = Field(default=None, min_length=1, max_length=16)
+
+
+class WikiExtractSourceItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_id: str = Field(min_length=1, max_length=128)
+    text: str | None = Field(default=None, max_length=24_576)
+    connector_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class WikiExtractProposalsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    consented: StrictBool = False
+    source_kind: WikiExtractSourceKind
+    entity_id: str = Field(min_length=1, max_length=64)
+    object_entity_id: str | None = Field(default=None, min_length=1, max_length=64)
+    source_ids: list[str] = Field(default_factory=list, max_length=50)
+    items: list[WikiExtractSourceItem] = Field(default_factory=list, max_length=50)
+    max_candidates: int = Field(default=8, ge=1, le=50)
 
 
 @router.get("/memory/wiki/entities")
@@ -346,6 +386,211 @@ async def delete_wiki_entity_fact(
             expected_revision=expected_revision,
             reason=reason,
         )
+
+
+@router.get("/memory/wiki/rollups")
+async def get_wiki_rollups(
+    http_request: Request,
+    period: str | None = Query(default=None, max_length=16),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    """List archived Entity Wiki summary rollups strictly for the authenticated operator."""
+    authenticated_memory_context(http_request)
+    from src.db.engine import get_session
+    from src.memory.entity_wiki_rollups import EntityWikiRollupError, RollupPeriod, list_entity_wiki_rollups
+    from src.memory.facts import _owner
+
+    async with _fact_errors():
+        parsed_period: RollupPeriod | None = None
+        if period is not None:
+            try:
+                parsed_period = RollupPeriod(period.strip().lower())
+            except ValueError as exc:
+                raise EntityWikiRollupError("rollup_period_invalid", 422) from exc
+        async with get_session() as db:
+            owner = await _owner(db, http_request.state.operator)
+        rollups = await asyncio.to_thread(
+            list_entity_wiki_rollups,
+            owner,
+            period=parsed_period,
+            limit=limit,
+        )
+        return {
+            "rollups": [item.to_dict() for item in rollups],
+            "total": len(rollups),
+        }
+
+
+@router.post("/memory/wiki/rollups/generate")
+async def post_wiki_rollup_generate(
+    http_request: Request,
+    request: WikiRollupGenerateRequest,
+):
+    """Generate and atomically archive one deterministic Entity Wiki rollup for the authenticated operator."""
+    authenticated_memory_context(http_request)
+    from src.db.engine import get_session
+    from src.memory.entity_wiki_rollups import EntityWikiRollupError, RollupPeriod, generate_entity_wiki_rollup
+    from src.memory.facts import _owner
+
+    async with _fact_errors():
+        parsed_period = RollupPeriod(request.period.value)
+        async with get_session() as db:
+            owner = await _owner(db, http_request.state.operator)
+        rollup = await generate_entity_wiki_rollup(
+            owner,
+            parsed_period,
+            period_key=request.period_key,
+        )
+        return rollup.to_dict()
+
+
+@router.post("/memory/wiki/extract-proposals", status_code=201)
+async def post_wiki_extract_proposals(
+    http_request: Request,
+    request: WikiExtractProposalsRequest,
+):
+    """Deterministically extract cited fact proposals from consented owned sources (proposal-only, zero LLM).
+
+    Any caller-supplied ``items[].text`` is ignored in favor of authoritative
+    database readback so unowned or forged excerpts can never be staged.
+    """
+    authenticated_memory_context(http_request)
+    if request.consented is not True:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "extraction_consent_required"},
+        )
+
+    from sqlalchemy import select
+    from sqlmodel import col
+
+    from src.db.engine import get_session
+    from src.db.models import ConnectorEvidence, Memory, MemoryTombstone
+    from src.memory.facts import (
+        _FORGOTTEN_MEMORY_SENTINEL,
+        FactReviewError,
+        FactSourceKind,
+        _decrypt_connector_evidence_in_session,
+        _memory_owner,
+        _owner,
+        _principal_belongs_to_owner,
+        _writer,
+        extract_facts_from_connector_evidence,
+        extract_facts_from_memory_records,
+        propose_fact_in_session,
+    )
+
+    ordered_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for raw_id in request.source_ids:
+        clean_id = str(raw_id or "").strip()
+        if clean_id and clean_id not in seen_ids:
+            seen_ids.add(clean_id)
+            ordered_ids.append(clean_id)
+    for item in request.items:
+        clean_id = str(item.source_id or "").strip()
+        if clean_id and clean_id not in seen_ids:
+            seen_ids.add(clean_id)
+            ordered_ids.append(clean_id)
+
+    if not ordered_ids:
+        raise HTTPException(status_code=422, detail={"code": "extraction_sources_required"})
+
+    async with _fact_errors():
+        source_kind = FactSourceKind(request.source_kind.value)
+
+        proposals: list[dict[str, Any]] = []
+        skipped: list[dict[str, str]] = []
+        async with get_session() as db:
+            await _writer(db)
+            owner = await _owner(db, http_request.state.operator)
+            actor = http_request.state.operator.principal.principal_id
+
+            candidates = []
+            if source_kind is FactSourceKind.MEMORY:
+                owned_memories: list[Memory] = []
+                for mem_id in ordered_ids:
+                    memory = await db.get(Memory, mem_id)
+                    tombstone = await db.scalar(
+                        select(col(MemoryTombstone.id))
+                        .where(col(MemoryTombstone.memory_id) == mem_id)
+                        .limit(1)
+                    )
+                    if (
+                        memory is None
+                        or memory.status != MemoryStatus.active
+                        or tombstone is not None
+                        or memory.content == _FORGOTTEN_MEMORY_SENTINEL
+                        or await _memory_owner(db, memory) != owner
+                    ):
+                        skipped.append({"source_ref": mem_id, "reason": "fact_source_unavailable"})
+                        continue
+                    owned_memories.append(memory)
+                if owned_memories:
+                    candidates = extract_facts_from_memory_records(
+                        owned_memories,
+                        entity_id=request.entity_id,
+                        object_entity_id=request.object_entity_id,
+                        max_candidates=request.max_candidates,
+                    )
+            else:
+                remaining = request.max_candidates
+                for evidence_id in ordered_ids:
+                    if remaining <= 0:
+                        break
+                    evidence = await db.get(ConnectorEvidence, evidence_id)
+                    if (
+                        evidence is None
+                        or evidence.body_cipher is None
+                        or evidence.purged_at is not None
+                        or not await _principal_belongs_to_owner(db, owner, evidence.owner_principal_id)
+                    ):
+                        skipped.append({"source_ref": evidence_id, "reason": "fact_source_unavailable"})
+                        continue
+                    decrypted = await _decrypt_connector_evidence_in_session(db, evidence)
+                    if decrypted is None:
+                        skipped.append({"source_ref": evidence_id, "reason": "fact_source_unavailable"})
+                        continue
+                    extracted = extract_facts_from_connector_evidence(
+                        evidence.evidence_id,
+                        decrypted,
+                        entity_id=request.entity_id,
+                        connector_id=evidence.connector_id,
+                        object_entity_id=request.object_entity_id,
+                        max_candidates=remaining,
+                    )
+                    candidates.extend(extracted)
+                    remaining -= len(extracted)
+
+            for candidate in candidates:
+                try:
+                    staged = await propose_fact_in_session(db, owner, actor, candidate)
+                except FactReviewError as exc:
+                    if exc.code in {
+                        "fact_claim_already_active",
+                        "fact_claim_pending",
+                        "fact_request_conflict",
+                    }:
+                        skipped.append(
+                            {
+                                "source_ref": candidate.source_ref,
+                                "predicate": candidate.predicate,
+                                "reason": exc.code,
+                            }
+                        )
+                        continue
+                    raise
+                proposals.append(staged)
+
+        return {
+            "source_kind": source_kind.value,
+            "consented": True,
+            "memory_status": "proposal_only",
+            "proposals": proposals,
+            "skipped": skipped,
+            "proposed_count": len(proposals),
+            "skipped_count": len(skipped),
+        }
 
 
 class MemoryCorrectionRequest(BaseModel):

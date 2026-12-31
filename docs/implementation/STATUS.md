@@ -71,16 +71,16 @@ The 2026-12-20 architectural amendments (D1–D4) and core capabilities are impl
 - **D2 packaging, one-line installer, `seraph-app` README & local model pack bootstrapper ([ADR-040](./decisions/040-operator-own-model-server.md), `#1323`, `#1478` README, `#1714` — Partial):** `scripts/install_local.sh` (one-line macOS/Linux installer with atomic `sqlite3.Connection.backup()` pre-upgrade backups, symlink refusal, `--venv-dir` XDG support, and `.env` preservation), `scripts/package_release.py` (deterministic tarball, AppImage `AppRun`, Homebrew `seraph.rb`, optional `.dmg`, `SHA256SUMS.txt`), `seraph-rs/apps/seraph-app/README.md` (Xcode + SideStore free-Apple-ID steps), and the ADR-040 D2 local model pack & `local_onnx` asset bootstrapper (`backend/src/model_fabric/local_model_pack.py`, `backend/src/api/local_model_pack.py`, `LocalModelPackCard.tsx` mounted in `SettingsDrawer.tsx` and `SetupWizardModal.tsx` in `#1714`). Default production catalog manifests carry `ManifestPinStatus.PENDING_REVIEW` (`binary_sha256`/`model_sha256`/`tokenizer_sha256`/`bundle_sha256` set to `None`) and fail closed (`409 manifest_digest_unpinned`) until real upstream digests are reviewed and pinned; live `hdiutil` and physical iPhone SideStore verification remain operator-only.
 - **D3 native Python + Rust composition host, MCP schema-drift detection & monolith decomposition ([ADR-026](./decisions/026-all-plugin-cordis-architecture.md), `#1520`, `#1553`, `#1622`, `#1713` — Partial):** `NativeCompositionHost` (`backend/src/runtime_plugins/native_host.py`, `RuntimeCompositionMode.NATIVE` default) eliminates Node.js / `runtime/cordis/dist` on default boot while retaining `seraph-trust` pins, DAG validation, fenced epochs, Tier 2 Rust descriptor projection, and `cordis_legacy` opt-in; `#1553` is complete with canonical SHA-256 MCP tool description/schema rug-pull drift detection + `POST /api/mcp/servers/{name}/tools/{tool_name}/reallow` (`409` TOCTOU guard, wired into `McpConnectorCard.tsx`); `backend/src/memory/repository.py` (`8,278 → 396` LOC) and `backend/src/work_board/dispatcher.py` (`13,359 → 2,634` LOC) were decomposed in `#1696` into `< 3,000`-LOC owners with `-655` mypy errors at that point-in-time snapshot (`6,353 → 5,698`; subsequent `#1520` decompositions / `#1521` removals lowered `scripts/typecheck_baseline.json` further — see the baseline file for the current total). Real per-domain readiness aggregation and connector manifest digest pinning (`#1713`, `b84eb6d0`) are merged on `develop`; physical deletion of the legacy `runtime/cordis/` directory remains deferred pending `cordis_legacy` retirement.
 - **D4 NEAR attestation, governed writes, `seraph-mcp-serve`, sandboxed execution, wiki/skills, desktop drivers & standing goals ([ADR-042](./decisions/042-near-deployment-attestation.md), [ADR-044](./decisions/044-session-low-risk-write-grants.md), [ADR-043](./decisions/043-repository-restart-recovery-by-kernel-proof.md) — Partial):**
-  - **NEAR D4 attestation & plaintext SSE (`#1472` — Partial):** backend closed default-deny sensitive route classifier, operator-only `allow_outdated_tcb` on non-sensitive text slots (`tee_verified=false` + backend `amber_disclosure` contract field), `NearPinnedGatewayTransport` pre-write SPKI pinning, and `AttestedStreamController` incremental plaintext SSE streaming (`StreamVerificationState` `unverified_stream` → `receipt_verified`, retract/quarantine on terminal failure). Cockpit UI rendering of the amber banner and stream verification badges and live DCAP/NRAS activation remain pending under `#1472`.
+  - **NEAR D4 attestation & plaintext SSE (`#1472` — Partial):** backend closed default-deny sensitive route classifier, operator-only `allow_outdated_tcb` on non-sensitive text slots (`tee_verified=false` + backend `amber_disclosure` contract field), `NearPinnedGatewayTransport` pre-write SPKI pinning, `AttestedStreamController` incremental plaintext SSE streaming (`StreamVerificationState` `unverified_stream` → `receipt_verified`, retract/quarantine on terminal failure), offline Intel TDX v4 DCAP & NVIDIA NRAS JWS verifiers (`#1819`), and cockpit UI rendering of the amber TCB banner, override toggle, stream verification badges, and retraction suppression (`#1814`: `ModelConfigSection.tsx`, `SanctumView.tsx`, `FloatingHudView.tsx`) are merged on `develop`. Accepted ADR-035 amendment, `direct_chat.py` / sync completion wiring, and live NEAR DCAP/NRAS trust-anchor activation remain pending under `#1472`.
   - **Governed Write Bus & `SESSION_LOW_RISK` (`#1683`, `#1675`, `#1717`, `#1719`, partial `#1676` — Partial):** accepted `ADR-044`, `SESSION_LOW_RISK` auto-expiring grants (`LOCAL_UNSENT_DRAFT`, `BOUNDED_LOCAL_NOTE_APPEND`) wired end to end across approvals API, `ApprovalTool`, `ActionApprovalCard.tsx`, and `SanctumView.tsx` (`#1717`), exact-digest `POST /api/approvals/{id}/approve`, Slack/M365 registration, app-level 422 `input` redaction, `QuietHoursPolicy`, and scheduled `connector_triage` background polling (`#1719`, `f5071f00`) are merged on `develop`.
   - **Bidirectional `seraph-mcp-serve` (`#1685`, `#1716`, `#1718` — Partial):** Rust `seraph-mcp-serve` (`stdio` + loopback HTTP with distinct tokens and 4-tool allowlist), pure in-memory constant-time scoped bearer auth, flat local drafts API, and vault startup reload + token API + `manage.sh` launcher (`#1716`) are wired and tested; the previously standalone Slack/Discord bot adapters (`slack_bot.py`, `discord_bot.py`) were deleted in `#1718` as unwired dead code, with live Slack/Discord integrations unimplemented.
   - **Sandboxed `execute_code` & macOS Forwarder (`#1684`, `#1129`, `#1718` — Shipped):** `execute_code` UDS JSON-RPC (`0o700` owner-UID dir + `0o600` UDS + per-run stdin CSPRNG token verified with `hmac.compare_digest` and read-only tool allowlist) and macOS Seatbelt loopback socket forwarder (`LOCAL_PEERPID` + `backend/src/execution/seatbelt_supervisor.py`). The unused `seraph-mcp-host` secret-injecting egress proxy (`egress_proxy.rs`) and unused `CompanionStage` component were deleted in `#1718`.
-  - **Entity Wiki, On-Demand & Nightly Judgment Rules & `SKILL.md` Loop (`#1313`, `#1314`, `#1318`, `#1321`, `#1719` — Shipped):** enabled `memory`/`connector_item` fact sources with savepoint-safe atomic cascades, owner-scoped Markdown Entity Wiki + Graph (mounted `EntityWikiTab.tsx`), drafted Judgment Rules (`BEGIN IMMEDIATE` CAS, mandatory preview digest, secret scan, explicit accept/edit/reject/revert via `POST /api/memory/dreaming/judgment-rules/draft`), scheduled `nightly_judgment_rules` drafting (`#1719`, `f5071f00`), and trace-to-`SKILL.md` diff/activate loop (mounted `SkillDiffReviewer.tsx`).
+  - **Entity Wiki, On-Demand & Nightly Judgment Rules & `SKILL.md` Loop (`#1313`, `#1314`, `#1318`, `#1321`, `#1719` — Partial for `#1313` shared-entity 404 disclosure, Shipped for wiki/rollups/consented extraction/rules/skills):** enabled `memory`/`connector_item` fact sources with ORM-hook cascades, owner-scoped Markdown Entity Wiki + Graph (mounted `EntityWikiTab.tsx`), deterministic daily/weekly Entity Wiki summary rollups (`backend/src/memory/entity_wiki_rollups.py`, scheduled `entity_wiki_daily_rollup` and `entity_wiki_weekly_rollup` with `allow_model_inference=False`, `GET /api/memory/wiki/rollups`, `POST /api/memory/wiki/rollups/generate`), operator-consented deterministic extraction endpoint (`POST /api/memory/wiki/extract-proposals` requiring `consented: true`, proposal-only staging), drafted Judgment Rules (`BEGIN IMMEDIATE` CAS, mandatory preview digest, secret scan, explicit accept/edit/reject/revert via `POST /api/memory/dreaming/judgment-rules/draft`), scheduled `nightly_judgment_rules` drafting (`#1719`, `f5071f00`), and trace-to-`SKILL.md` diff/activate loop (mounted `SkillDiffReviewer.tsx`). Proposing a fact still reveals whether a shared `MemoryEntity.id` exists (`404 fact_entity_unavailable` / `fact_object_entity_unavailable`).
   - **Desktop Drivers, P10 Hardening & 2FA Handoff (`#1315`, `#1316`, `#1676`, `#1715` — Partial):** vault create-once HMAC approval secret, real `src/approval/` desktop mint seam + fail-closed destructive preview check, `O_NOFOLLOW`/`fchmod` WAL/SHM tightening, macOS `AXUIElement`/honest fail-closed Linux `AT-SPI2` drivers + P6 mesh `DESKTOP_RPC`, end-to-end desktop control RPC poll/result relay + `seraph-daemon` polling loop (`#1715`), and paired-phone 2FA/CAPTCHA handoff (`auto_solve_attempted=False`, honest `queued_for_phone_poll`). Phone push delivery and live macOS/Linux GUI execution remain unverified.
-  - **Standing `/goal` Contracts, ADR-043 Recovery & Live Specialist Teams (`#1063`, `#1108`, `#1322`, `#1720` — Partial):** standing `/goal` contracts with `dir_fd` `O_NOFOLLOW` file gates, `PolicyGatedSubprocessRunner` (Linux `--unshare-net` / macOS Seatbelt), scheduled `standing_goal_driver` loop and `QuestLogView.tsx` Standing Goals card (`#1720`, `c17f7f3a`), `RepoRestartReconciler` under ADR-043 (`POST /api/work-board/tasks/{task_id}/source-recovery`, startup recovery inside `current_task_service()` before `init_scheduler()`, canonical `WorkBoardTaskInspector.tsx` delegation, clock-free `CLOCK_SEAM_MODULES` compliant, post-CAS `dir_fd` stage cleanup), and live governed `SpecialistTeamRunner` (`DelegationBackedRoleExecutor` via `agent/specialists.py`, `CAPABILITY_EXECUTE` + mutating-role approval gate, mounted `SpecialistTeamPanel.tsx`). Live Linux `bwrap`/`pidfd_open`/subreaper crash-restart verification remains host-dependent.
+  - **Standing `/goal` Contracts, ADR-043 Recovery & Live Specialist Teams (`#1063`, `#1108`, `#1322`, `#1720` — Partial):** standing `/goal` contracts with `dir_fd` `O_NOFOLLOW` file gates, `PolicyGatedSubprocessRunner` (Linux `--unshare-net` / macOS Seatbelt), scheduled `standing_goal_driver` loop and `QuestLogView.tsx` Standing Goals card (`#1720`, `c17f7f3a`), `RepoRestartReconciler` under proposed ADR-043 (`POST /api/work-board/tasks/{task_id}/source-recovery`, boot-orphan delegation on `/api/workflows/repo-repair/{job_id}/source-recovery`, startup recovery inside the `with current_task_service():` block before `init_scheduler()`, canonical `WorkBoardTaskInspector.tsx` delegation, clock-free `CLOCK_SEAM_MODULES` compliant, in-transaction pre-commit `dir_fd` stage cleanup; Linux kernel-proof module/process test receipt on `jupyter` `Linux 7.0.0-48-generic x86_64`, `68 passed, 0 failed, 0 skipped` at `d5a378c8`), and live governed `SpecialistTeamRunner` (`DelegationBackedRoleExecutor` via `agent/specialists.py`, `CAPABILITY_EXECUTE` + mutating-role approval gate, mounted `SpecialistTeamPanel.tsx`). Slice 7 (publication restart), slice 8 (live full-service `seraph-host` crash/restart receipt), direct `bwrap` + `WorkBoard` endpoint E2E test, and ADR-043 closing/stage-removal spec reconciliation remain open under `#1063`.
   - **Cancelled evaluation harness retirement (`#1521` — shipped in `v2026.12.4`):** `backend/src/evals/` (6 modules) and cancelled consumer tests (`-55,665` net LOC) are removed with fail-closed `EvalHarnessRetiredError` (`HTTP 410`, `Cache-Control: no-store`) in accordance with the standing [No Evals](./00-project-constitution.md#no-evals-and-provider-free-implementation) boundary.
 
-**Bounded iterative repository work: Partial; original-producer crash recovery: Partial (ADR-043 reconciler Shipped on WorkBoard task recovery, live Linux host crash verification pending).**
+**Bounded iterative repository work: Partial; original-producer crash recovery: Partial (ADR-043 remains Proposed pending slices 7–8, live full-service crash/restart receipt, and spec reconciliation).**
 [ADR-030](./decisions/030-bounded-iterative-repository-work.md) (#1009) ships one
 `repository_work` Task per bug or change request, whether the operator supplies the
 plan or accepts a reviewed planner proposal. After selected-source consent, up to
@@ -110,13 +110,21 @@ no live operator session required. Only an unproven process closure stays held:
 a lost or still-running original producer, or an Unknown result.
 [ADR-043](./decisions/043-repository-restart-recovery-by-kernel-proof.md) kernel-proof
 restart reconciliation (`RepoRestartReconciler`, [#1063](https://github.com/seraph-quest/seraph/issues/1063),
-[PR #1694](https://github.com/seraph-quest/seraph/pull/1694)) is now wired on
-`POST /api/work-board/tasks/{task_id}/source-recovery` with unit/integration proof
-(zero wall-clock heuristics, `BEGIN IMMEDIATE` CAS, post-CAS `dir_fd` `O_NOFOLLOW`
-stage cleanup, fail-closed `409` on live/unproven producers); the legacy
-same-boot `/api/workflows/repo-repair/{job_id}/source-recovery` route retains
-its existing fail-closed contract, and live Linux host `pidfd_open`/subreaper
-crash verification remains pending. New admissions record the
+[PR #1694](https://github.com/seraph-quest/seraph/pull/1694)) is wired on
+`POST /api/work-board/tasks/{task_id}/source-recovery` and boot-orphan delegation
+on `/api/workflows/repo-repair/{job_id}/source-recovery` (zero wall-clock
+heuristics, `BEGIN IMMEDIATE` CAS, in-transaction pre-commit `dir_fd`
+`O_NOFOLLOW` stage cleanup). On `jupyter` (`Linux 7.0.0-48-generic x86_64`,
+`d5a378c8`), `test_process_gone.py`, `test_repo_restart_recovery.py`, and
+`test_repo_restart_reconciler.py` passed (`68 passed, 0 failed, 0 skipped`,
+`11.45s`), verifying kernel-proof `process_gone`/marker/classifier mechanics on
+real Linux child processes and mocked-`observe_producer` reconciler delegation;
+the legacy `/api/workflows/repo-repair/{job_id}/source-recovery` route retains
+HTTP 503 for non-boot-orphan and live-producer cases. ADR-043 remains
+**Proposed** pending publication restart (slice 7), live full-service
+`seraph-host` `SIGKILL`/restart (slice 8), direct `bwrap` + `WorkBoard`
+endpoint HTTP `409` E2E verification, and reconciling `repo_restart_reconciler.py`
+closing/stage-removal semantics with ADR-043. New admissions record the
 [ADR-032](./decisions/032-repository-crash-recovery-evidence.md) v4 evidence.
 
 Repository command isolation ([#1065](https://github.com/seraph-quest/seraph/issues/1065))
@@ -450,19 +458,22 @@ The **Cordis typed service bridge core** from
 [#1007](https://github.com/seraph-quest/seraph/issues/1007) is **Partial**: the
 seventeen typed services and 37-method closed inventory exist as forwarding-only
 providers, with per-domain `RuntimeCompositionState` ownership epochs fencing
-Cordis-bound jobs. Nineteen methods have native Python owners: authority, goal
+Cordis-bound jobs. Twenty methods have native Python owners: authority, goal
 read, task admission/inspection/checkpoint/cancel, the four metadata reads, the
 read-artifact-audit journey with explicit `no_learning`, the three #1018
 governed methods (including composed Gmail/Calendar bound adapters gated by
 capability seams; only `gmail.send_reviewed_reply` has a production caller, and
 `_execute_governed` targets `cordis_legacy` only), and, since
-[#1064](https://github.com/seraph-quest/seraph/issues/1064) S1 and S3,
-`memory.forget` and `memory.applyReviewed`. That forget is an
+[#1064](https://github.com/seraph-quest/seraph/issues/1064) S1, S3, and S4,
+`memory.forget`, `memory.applyReviewed`, and `memory.propose`. That forget is an
 operator-admitted, irreversible canonical tombstone sealed with its receipt and
 audit row in one transaction; applyReviewed accepts or rejects an M5 proposal
-through the session-pure M5 core under the same writer. Neither has a
-production caller yet (the cockpit routes stay native). The other eighteen,
-including `memory.propose`, research, conversation/agent-loop
+and propose creates or replays a source-verified M5 proposal through the
+session-pure M5 cores under the same writer (with S5 distinguishing
+irreversible tombstones from reversible archives in M6 control receipts,
+including native `memory_live_control_propagate_delete_export`). None has a
+production caller yet (the cockpit routes stay native). The other seventeen,
+including research, conversation/agent-loop
 and scheduler, return typed `blocked` results. Memory composition-snapshot
 accounting is not shipped. See the
 [guide section](./12-current-app-guide.md#cordis-typed-service-bridge-1007).
@@ -546,8 +557,13 @@ keeps Python-owned domains ready and migrates non-retired, non-pinned
 epoch (deferring `native_host_not_admitting`, missing production owner lease,
 `LEGACY_RETIRED_SCHEMA` workspaces — emitting a
 `runtime_composition_native_migration` audit event per existing
-`owner_kind == 'cordis'` row encountered — and `seraph.coach.v1` with
-`coach_requires_cordis`). Partial because default `native` mode keeps these
+`owner_kind == 'cordis'` row encountered). For `seraph.coach.v1`, native boot
+migrates the row to `owner_kind == 'native'` when `seraph-coach` is selected
+and `NativeCompositionHost` proves the service (deferring with
+`coach_bundle_not_selected` or `native_boot_proof_missing` otherwise); Coach
+conversation turns still require `seraph.agent-loop.v1` to be `cordis`-owned
+(`backend/src/runtime_plugins/agent_turns.py`,
+`backend/src/coach/conversation.py:109`). Partial because default `native` mode keeps these
 domains Python-owned on non-retired workspaces (R1 cutover applies only under
 explicit `cordis_legacy` opt-in), the pinned trust facades still only report
 readiness, and restore and rollback stay with the host CLI against a stopped
@@ -778,23 +794,42 @@ because the journey's native `local_authored_json` step has run only where the
 pinned tool-package profile is supplied, and no operator install has a receipt.
 See the [guide section](./12-current-app-guide.md#legacy-owner-retirement-1211).
 
-**Sourced entity facts** from
-[#1313](https://github.com/seraph-quest/seraph/issues/1313) slice 1 is **Partial**.
-The canonical store has fact proposals, accepted facts and one source row per
-piece of evidence, owned by the stable operator identity. A fact is written
-only when the operator accepts the exact proposal revision and preview they
-saw. An edit is staged as a new revision first. A single-valued predicate
-changes only through an explicit correction, which supersedes the old fact.
-The read API returns one entity's facts with their sources, paged, and answers
-404 to a reader with no fact or proposal on that entity. Proposing a fact does
-reveal whether a shared entity id exists: an unknown id answers 404. Entity
-ids are random, and the entity page slice decides whether to close this.
-Sources can be operator statements or conversation messages (slice 2a). A
-message must belong to the same operator, and its excerpt must quote the
-message. Deleting the conversation removes the copied evidence in the same
-transaction (see the guide). Memory and connector sources, extraction,
-entity pages and daily/weekly rollups are later slices. Nothing calls the
-message-source path yet: extraction (S4) will. No cockpit view yet. See the [guide section](./12-current-app-guide.md#sourced-entity-facts-1313).
+**Sourced entity facts and Entity Wiki** from
+[#1313](https://github.com/seraph-quest/seraph/issues/1313) is **Partial**
+(Entity Wiki pages, Knowledge Graph, operator-consented deterministic
+extraction endpoint, and scheduled daily/weekly summary rollup archiving are
+**Shipped**; shared-entity existence disclosure on `propose_fact` remains). The
+canonical store has fact proposals, accepted facts, and one source row per piece
+of evidence owned by the stable operator identity. All four `FactSourceKind`
+sources (operator statement, conversation message, `memory`, and
+`connector_item`) are enabled in `backend/src/memory/facts.py` with
+in-transaction ORM-hook cascades when source records are deleted (raw SQL
+mutations bypass the ORM hook). `POST /api/memory/wiki/extract-proposals` calls
+`extract_facts_from_memory_records` / `extract_facts_from_connector_evidence`
+over authoritative owned database records only when `consented: true` is passed
+(failing closed with `403 extraction_consent_required` otherwise) and stages
+`proposed` proposals only (never auto-accepting). Owner-scoped Markdown Entity
+Wiki pages and the Knowledge Graph render in
+`packages/pixel-ui/src/components/EntityWikiTab.tsx` via
+`backend/src/memory/entity_wiki.py` and `backend/src/api/memory.py`, without
+reading shared `MemoryEntity.canonical_name` in rendered output or
+`memory_facts_fts` (`#1825`). Deterministic daily (`YYYY-MM-DD`) and weekly
+(`YYYY-Www`, ISO week) Markdown summary rollups are generated and archived by
+`backend/src/memory/entity_wiki_rollups.py` under
+`artifacts/entity-wiki/rollups/{owner_hash}/{daily,weekly}/{period_key}.md`
+(`0o700` private dir checks, `dir_fd` + `O_NOFOLLOW`, `0o600` atomic temp-file
+rename, SHA-256 `content_digest`, idempotent replay, zero
+`MemoryEntity.canonical_name` reads, zero inference), scheduled by
+`entity_wiki_daily_rollup` and `entity_wiki_weekly_rollup`
+(`allow_model_inference=False`), and exposed via `GET /api/memory/wiki/rollups`
+and `POST /api/memory/wiki/rollups/generate`. Proposing a fact still reveals
+whether a shared `MemoryEntity.id` exists (`404 fact_entity_unavailable` /
+`fact_object_entity_unavailable`). Proposal-route writes (`POST
+/api/memory/fact-proposals/{id}/review` and `.../revise`) require separate
+acceptance of the exact proposal revision and preview, whereas Entity Wiki
+`PATCH` edits (`EntityWikiService.edit_entity_fact`) atomically propose and
+accept in one request gated by the active fact's `expected_revision`. See the
+[guide section](./12-current-app-guide.md#sourced-entity-facts-1313).
 
 **Optional Coach bundle** from
 [#1471](https://github.com/seraph-quest/seraph/issues/1471) is **Partial**.

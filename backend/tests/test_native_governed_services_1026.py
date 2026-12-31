@@ -527,7 +527,10 @@ async def test_native_host_enforces_callback_budget_inflight_and_deadline(native
     assert deadline_exc.value.args[0] == "deadline_expired"
 
 
-async def test_native_migration_defers_coach_even_with_native_boot_proof(native_db):
+async def test_native_migration_defers_coach_when_unselected_or_unproved(native_db, monkeypatch):
+    from src.runtime_plugins import profiles
+    from src.runtime_plugins.trust import COACH_BUNDLE
+
     async with get_session() as session:
         await session.execute(
             update(RuntimeCompositionState)
@@ -548,7 +551,7 @@ async def test_native_migration_defers_coach_even_with_native_boot_proof(native_
     assert by_domain[COACH_DOMAIN] == {
         "runtime_domain": COACH_DOMAIN,
         "action": "deferred",
-        "reason": "coach_requires_cordis",
+        "reason": "coach_bundle_not_selected",
     }
 
     async with get_session() as session:
@@ -565,6 +568,79 @@ async def test_native_migration_defers_coach_even_with_native_boot_proof(native_
             )
         ).scalars().all()
         assert not any(json.loads(raw).get("runtime_domain") == COACH_DOMAIN for raw in events)
+
+    # Selecting COACH_BUNDLE without a native boot proof for COACH_DOMAIN still fails closed.
+    composed = profiles.compose_profile(
+        "local",
+        deployment_environment="development",
+        local_no_login=False,
+        operator_patch=[{"id": profiles.OPT_IN_BUNDLES[COACH_BUNDLE], "value": True}],
+        connector_pins={},
+    )
+    monkeypatch.setattr(profiles, "_booted", composed)
+    specs_without_coach = tuple(
+        spec for spec in default_native_service_specs() if spec.domain != COACH_DOMAIN
+    )
+    host_no_coach = NativeCompositionHost(services=specs_without_coach)
+    await host_no_coach.start()
+    try:
+        assert host_no_coach.boot_proof(COACH_DOMAIN) is None
+        receipts_unproved = await migrate_cordis_rows_for_native_host(host_no_coach)
+    finally:
+        await host_no_coach.stop()
+
+    by_domain_unproved = {item["runtime_domain"]: item for item in receipts_unproved}
+    assert by_domain_unproved[COACH_DOMAIN] == {
+        "runtime_domain": COACH_DOMAIN,
+        "action": "deferred",
+        "reason": "native_boot_proof_missing",
+    }
+    async with get_session() as session:
+        row = await session.get(RuntimeCompositionState, COACH_DOMAIN)
+        assert row is not None
+        assert (row.owner_kind, row.epoch, row.state) == ("cordis", 2, "ready")
+
+    # Selecting COACH_BUNDLE with a valid native boot proof migrates to owner_kind == "native".
+    coach_host_proved = NativeCompositionHost(services=specs_with_coach)
+    await coach_host_proved.start()
+    try:
+        expected_digest = coach_host_proved.reviewed.plugin_digests[COACH_DOMAIN]
+        receipts_migrated = await migrate_cordis_rows_for_native_host(coach_host_proved)
+    finally:
+        await coach_host_proved.stop()
+
+    by_domain_migrated = {item["runtime_domain"]: item for item in receipts_migrated}
+    assert by_domain_migrated[COACH_DOMAIN]["action"] == "migrated_to_native"
+    assert by_domain_migrated[COACH_DOMAIN]["owner_kind"] == "native"
+    assert by_domain_migrated[COACH_DOMAIN]["epoch"] == 3
+    assert by_domain_migrated[COACH_DOMAIN]["state"] == "ready"
+    assert by_domain_migrated[COACH_DOMAIN]["target"] == "native"
+    assert by_domain_migrated[COACH_DOMAIN]["prior"]["owner_kind"] == "cordis"
+    assert by_domain_migrated[COACH_DOMAIN]["prior"]["epoch"] == 2
+
+    async with get_session() as session:
+        row = await session.get(RuntimeCompositionState, COACH_DOMAIN)
+        assert row is not None
+        assert (row.owner_kind, row.epoch, row.composition_digest, row.state) == (
+            "native",
+            3,
+            expected_digest,
+            "ready",
+        )
+        events = (
+            await session.execute(
+                select(AuditEvent.details_json).where(
+                    AuditEvent.event_type == NATIVE_MIGRATION_EVENT
+                )
+            )
+        ).scalars().all()
+        assert any(
+            (payload := json.loads(raw)).get("runtime_domain") == COACH_DOMAIN
+            and payload.get("target") == "native"
+            and payload.get("owner_kind") == "native"
+            and payload.get("epoch") == 3
+            for raw in events
+        )
 
 
 async def test_native_host_callback_budget_not_reset_by_blocked_or_capacity(native_db, fake_clock):

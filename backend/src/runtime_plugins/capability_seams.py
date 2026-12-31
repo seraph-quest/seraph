@@ -78,7 +78,7 @@ def seam_recovery(capability: str, reason: str) -> tuple[str, str]:
     if reason == "coach_bundle_not_selected":
         return ("enable_coach", "Enable the Coach bundle in the workspace composition patch and restart Seraph.")
     if reason in {"coach_selection_mismatch", "coach_boot_proof_missing", "coach_boot_nonce_changed"}:
-        return ("restart_coach", "Restart Seraph with the reviewed Cordis runtime and verify Coach readiness.")
+        return ("restart_coach", "Restart Seraph with the reviewed native or Cordis runtime and verify Coach readiness.")
     if reason == "coach_state_provider_unavailable":
         return ("restore_state_provider", "The canonical state provider is unavailable. Restore it before using Coach.")
     if reason == "coach_owner_changed":
@@ -87,6 +87,10 @@ def seam_recovery(capability: str, reason: str) -> tuple[str, str]:
         return ("select_capabilities_profile",
                 f"This process booted a profile without the seraph-capabilities bundle, so {capability} is off. "
                 "Restart with the local or prod profile (COMPOSITION_PROFILE).")
+    if reason in {"native_boot_proof_missing", "native_boot_nonce_changed"}:
+        return ("restart_native_host",
+                f"{capability} is native-owned and the running NativeCompositionHost does not prove its service "
+                "for this activation. Restart Seraph so boot verifies the service.")
     if reason in {"cordis_boot_proof_missing", "cordis_boot_nonce_changed"}:
         return ("start_cordis_or_roll_back",
                 f"{capability} is Cordis-owned and the running Cordis child does not prove its plugin for this "
@@ -299,9 +303,10 @@ class CapabilitySeam:
             logger.warning("Capability seam %s owner row unavailable", self.domain, exc_info=True)
             return None, self._blocked("composition_inventory_unavailable")
         nonce = None
-        if checked.owner_kind == "cordis":
-            if not _boot_proved(self.domain, "cordis", checked.composition_digest, self.host):
-                return None, self._blocked("cordis_boot_proof_missing")
+        if checked.owner_kind in {"cordis", "native"}:
+            if not _boot_proved(self.domain, checked.owner_kind, checked.composition_digest, self.host):
+                reason = "native_boot_proof_missing" if checked.owner_kind == "native" else "cordis_boot_proof_missing"
+                return None, self._blocked(reason)
             nonce = getattr(self.host, "boot_nonce", None)
         return SeamActivation(self.domain, checked.owner_kind, checked.epoch, checked.composition_digest,
                               getattr(row, "provider", DOMAIN_PROVIDERS[self.domain]), nonce), None
@@ -317,13 +322,14 @@ class CapabilitySeam:
         activation = self.activation
         if self.phase != "attached" or activation is None:
             return self._blocked("capability_not_activated")
-        if activation.owner_kind == "cordis":
+        if activation.owner_kind in {"cordis", "native"}:
             from .ownership import _boot_proved
-            if not _boot_proved(self.domain, "cordis", activation.composition_digest, self.host):
-                return self._blocked("cordis_boot_proof_missing")
+            prefix = "native" if activation.owner_kind == "native" else "cordis"
+            if not _boot_proved(self.domain, activation.owner_kind, activation.composition_digest, self.host):
+                return self._blocked(f"{prefix}_boot_proof_missing")
             if getattr(self.host, "boot_nonce", None) != activation.boot_nonce:
-                # The child restarted since this activation: its receipt no longer binds.
-                return self._blocked("cordis_boot_nonce_changed")
+                # The child or native host restarted since this activation: its receipt no longer binds.
+                return self._blocked(f"{prefix}_boot_nonce_changed")
         return None
 
     def require(self) -> None:

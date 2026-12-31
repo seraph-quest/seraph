@@ -2013,6 +2013,16 @@ async def _ensure_search_indexes(conn) -> None:
             )
         )
     if memory_facts_exists:
+        # Always drop all 4 triggers (including legacy memory_facts_fts_entity_au)
+        # before recreating the owner-safe 3-trigger set so upgraded databases
+        # cannot keep indexing shared memory_entities.canonical_name.
+        for legacy_trigger in (
+            "memory_facts_fts_ai",
+            "memory_facts_fts_au",
+            "memory_facts_fts_ad",
+            "memory_facts_fts_entity_au",
+        ):
+            await conn.exec_driver_sql(f"DROP TRIGGER IF EXISTS {legacy_trigger}")
         trigger_statements.extend(
             (
                 """
@@ -2024,7 +2034,7 @@ async def _ensure_search_indexes(conn) -> None:
                     VALUES (
                         NEW.fact_id,
                         NEW.owner_identity_id,
-                        COALESCE((SELECT canonical_name FROM memory_entities WHERE id = NEW.entity_id), ''),
+                        '',
                         COALESCE(NEW.predicate, ''),
                         COALESCE(NEW.value_text, '')
                     );
@@ -2039,7 +2049,7 @@ async def _ensure_search_indexes(conn) -> None:
                     SELECT
                         NEW.fact_id,
                         NEW.owner_identity_id,
-                        COALESCE((SELECT canonical_name FROM memory_entities WHERE id = NEW.entity_id), ''),
+                        '',
                         COALESCE(NEW.predicate, ''),
                         COALESCE(NEW.value_text, '')
                     WHERE NEW.status = 'active';
@@ -2050,24 +2060,6 @@ async def _ensure_search_indexes(conn) -> None:
                 AFTER DELETE ON memory_facts
                 BEGIN
                     DELETE FROM memory_facts_fts WHERE fact_id = OLD.fact_id;
-                END
-                """,
-                """
-                CREATE TRIGGER IF NOT EXISTS memory_facts_fts_entity_au
-                AFTER UPDATE OF canonical_name ON memory_entities
-                BEGIN
-                    DELETE FROM memory_facts_fts
-                    WHERE fact_id IN (SELECT fact_id FROM memory_facts WHERE entity_id = OLD.id);
-                    INSERT INTO memory_facts_fts (fact_id, owner_identity_id, entity_name, predicate, value_text)
-                    SELECT
-                        fact_id,
-                        owner_identity_id,
-                        COALESCE(NEW.canonical_name, ''),
-                        COALESCE(predicate, ''),
-                        COALESCE(value_text, '')
-                    FROM memory_facts
-                    WHERE entity_id = NEW.id
-                      AND status = 'active';
                 END
                 """,
             )
@@ -2257,14 +2249,13 @@ async def _ensure_search_indexes(conn) -> None:
             """
             INSERT INTO memory_facts_fts (fact_id, owner_identity_id, entity_name, predicate, value_text)
             SELECT
-                f.fact_id,
-                f.owner_identity_id,
-                COALESCE(e.canonical_name, ''),
-                COALESCE(f.predicate, ''),
-                COALESCE(f.value_text, '')
-            FROM memory_facts AS f
-            LEFT JOIN memory_entities AS e ON e.id = f.entity_id
-            WHERE f.status = 'active'
+                fact_id,
+                owner_identity_id,
+                '',
+                COALESCE(predicate, ''),
+                COALESCE(value_text, '')
+            FROM memory_facts
+            WHERE status = 'active'
             """
         )
     if memory_episodes_exists:

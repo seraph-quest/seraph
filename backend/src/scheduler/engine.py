@@ -201,6 +201,12 @@ def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
         run_standing_goal_driver,
     )
     from src.scheduler.jobs.research_dossier_daily import run_research_dossier_daily
+    from src.memory.entity_wiki_rollups import (
+        ENTITY_WIKI_DAILY_ROLLUP_JOB_ID,
+        ENTITY_WIKI_WEEKLY_ROLLUP_JOB_ID,
+        run_entity_wiki_daily_rollup,
+        run_entity_wiki_weekly_rollup,
+    )
 
     jobs = [
         {
@@ -414,6 +420,32 @@ def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
             ),
             "id": "research_dossier_daily",
             "name": "Daily proactive research dossier",
+            "misfire_grace_time": 300,
+        },
+        {
+            # #1313: deterministic daily Entity Wiki summary rollup archive (zero inference).
+            "func": _async_job_wrapper(
+                run_entity_wiki_daily_rollup,
+                loop,
+                job_id=ENTITY_WIKI_DAILY_ROLLUP_JOB_ID,
+                allow_model_inference=False,
+            ),
+            "trigger": CronTrigger(hour=3, minute=30, timezone=validated_tz),
+            "id": "entity_wiki_daily_rollup",
+            "name": "Daily Entity Wiki summary rollup",
+            "misfire_grace_time": 300,
+        },
+        {
+            # #1313: deterministic weekly Entity Wiki summary rollup archive (zero inference).
+            "func": _async_job_wrapper(
+                run_entity_wiki_weekly_rollup,
+                loop,
+                job_id=ENTITY_WIKI_WEEKLY_ROLLUP_JOB_ID,
+                allow_model_inference=False,
+            ),
+            "trigger": CronTrigger(day_of_week="sun", hour=4, minute=0, timezone=validated_tz),
+            "id": "entity_wiki_weekly_rollup",
+            "name": "Weekly Entity Wiki summary rollup",
             "misfire_grace_time": 300,
         },
     ]

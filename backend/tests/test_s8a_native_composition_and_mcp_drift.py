@@ -725,7 +725,7 @@ async def test_native_migration_defers_coach_and_prerequisites_when_dependent_fa
     assert by_domain[COACH_DOMAIN] == {
         "runtime_domain": COACH_DOMAIN,
         "action": "deferred",
-        "reason": "coach_requires_cordis",
+        "reason": "coach_bundle_not_selected",
     }
     assert by_domain["seraph.agent-loop.v1"] == {
         "runtime_domain": "seraph.agent-loop.v1",

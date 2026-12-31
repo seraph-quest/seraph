@@ -149,6 +149,8 @@ class TestSchedulerEngine:
                     "connector_triage_ingest",
                     "standing_goal_driver",
                     "research_dossier_daily",
+                    "entity_wiki_daily_rollup",
+                    "entity_wiki_weekly_rollup",
                     "work_board_dispatch",
                     "guardian_opportunity_assessment",
                     "goal_public_discovery",
@@ -171,6 +173,14 @@ class TestSchedulerEngine:
                 assert research_dossier_daily is not None
                 assert research_dossier_daily.coalesce is True and research_dossier_daily.max_instances == 1
                 assert research_dossier_daily.misfire_grace_time == 300
+                entity_wiki_daily = scheduler.get_job("entity_wiki_daily_rollup")
+                assert entity_wiki_daily is not None
+                assert entity_wiki_daily.coalesce is True and entity_wiki_daily.max_instances == 1
+                assert entity_wiki_daily.misfire_grace_time == 300
+                entity_wiki_weekly = scheduler.get_job("entity_wiki_weekly_rollup")
+                assert entity_wiki_weekly is not None
+                assert entity_wiki_weekly.coalesce is True and entity_wiki_weekly.max_instances == 1
+                assert entity_wiki_weekly.misfire_grace_time == 300
                 digest = scheduler.get_job("programme_daily_digest")
                 assert digest.trigger.interval.total_seconds() == 60
                 assert digest.coalesce is True and digest.max_instances == 1

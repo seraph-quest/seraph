@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { apiFetch } from "../../lib/api";
 import { normalizeBoardWorkerRuntime, normalizeChatRuntime, normalizeCordisRuntime, normalizeGuardianRuntime, normalizeRuntimeDomains } from "../../lib/cordisRuntime";
 import { CordisRuntimePanel } from "./CordisRuntimePanel";
@@ -7,6 +7,7 @@ vi.mock("../../lib/api", () => ({ apiFetch: vi.fn() }));
 const snapshot = { state: "blocked", reason: "node_unsupported", profile_id: "core.cpu", cordis_version: "4.0.0-rc.10", node_version: "22.11.0", composition_digest: null, package_digest: null, plugins: [{ id: "authority", state: "blocked", reason: "host_unavailable" }], cleanup: { state: "not_started", process_reaped: false, resources_remaining: null, cordis_disposal: "not_started" } };
 const response = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
 beforeEach(() => { vi.mocked(apiFetch).mockReset(); });
+afterEach(() => { vi.restoreAllMocks(); });
 it.each(["node_unsupported", "node_missing", "runtime_build_stale", "runtime_package_invalid_or_missing"])("shows actionable host block %s without inferring agent migration", async reason => {
   vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: { ...snapshot, reason } }));
   render(<CordisRuntimePanel />);

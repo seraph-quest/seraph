@@ -132,7 +132,7 @@ describe("buildRuntimeTelemetryProjection", () => {
         allowed_origins: ["https://example.org"],
       },
       desktopLane: {
-        enabled: false,
+        enabled: true,
         lane_state: InputLaneState.Idle,
         adapter_available: true,
         grants: [],
@@ -163,7 +163,6 @@ describe("buildRuntimeTelemetryProjection", () => {
         SystemNodeStatus.Ready,
         SystemNodeStatus.Attention,
         SystemNodeStatus.Offline,
-        SystemNodeStatus.Disabled,
       ]),
     );
 
@@ -370,7 +369,7 @@ describe("buildRuntimeTelemetryProjection", () => {
     );
   });
 
-  it("never reports green Ready for unconnected connectors, hides disabled ones, and shows connected account labels", () => {
+  it("omits unconfigured/disabled optional connectors, MCP servers, browser and desktop lanes while keeping active/attention/offline nodes", () => {
     const projection = buildRuntimeTelemetryProjection({
       connectors: [
         {
@@ -395,17 +394,24 @@ describe("buildRuntimeTelemetryProjection", () => {
           connections: [{ state: "active", account_label: "octocat" }],
         },
       ],
+      mcpServers: {
+        off_srv: { enabled: false, connected: false },
+        down_srv: { enabled: true, connected: false },
+      },
+      browserLane: { configured: false, state: DedicatedBrowserProfileState.Disabled },
+      desktopLane: { enabled: false, lane_state: InputLaneState.Idle, adapter_available: true },
     });
 
-    const gmail = projection.nodes.find((n) => n.id === "connector:gmail");
-    expect(gmail?.status).toBe(SystemNodeStatus.Disabled);
-    expect(gmail?.summary).toBe("Not connected");
-
+    expect(projection.nodes.find((n) => n.id === "connector:gmail")).toBeUndefined();
     expect(projection.nodes.find((n) => n.id === "connector:slack")).toBeUndefined();
+    expect(projection.nodes.find((n) => n.id === "mcp:off_srv")).toBeUndefined();
+    expect(projection.nodes.find((n) => n.id === "browser-lane")).toBeUndefined();
+    expect(projection.nodes.find((n) => n.id === "desktop-lane")).toBeUndefined();
 
     const github = projection.nodes.find((n) => n.id === "connector:github");
     expect(github?.status).toBe(SystemNodeStatus.Active);
     expect(github?.summary).toBe("octocat");
+    expect(projection.nodes.find((n) => n.id === "mcp:down_srv")?.status).toBe(SystemNodeStatus.Offline);
   });
 
   it("ignores chat prose and only uses structured ToolStreamCard running status", () => {

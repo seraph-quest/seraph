@@ -6,6 +6,7 @@ import {
   SettingsDrawer,
   SettingsSection,
   normalizeSettingsDrawerTab,
+  resolveKnownSettingsDrawerTab,
 } from "@seraph/pixel-ui";
 import "@seraph/pixel-ui/styles";
 import { createTauriHostBridge } from "./tauriBridge";
@@ -57,6 +58,18 @@ function DesktopRoot() {
       document.body.classList.remove("px-hud-document");
     };
   }, [mode]);
+
+  useEffect(() => {
+    if (mode !== "console") return;
+    const params = new URLSearchParams(window.location.search);
+    const requestedSettings = params.get("settings");
+    if (!requestedSettings) return;
+    const knownTab = resolveKnownSettingsDrawerTab(requestedSettings);
+    if (!knownTab) return;
+    const rawFocus = params.get("focus")?.trim().toLowerCase() ?? "";
+    const requestedFocus = /^[a-z0-9_-]{1,64}$/.test(rawFocus) ? rawFocus : undefined;
+    handleOpenSettings(knownTab, requestedFocus);
+  }, [mode, handleOpenSettings]);
 
   useEffect(() => () => dispose(), [dispose]);
 

@@ -238,7 +238,8 @@ describe("ResearchRoutinesPanel", () => {
 
     // Governance badges & honest action card controls
     const localCard = screen.getByTestId("dossier-action-card-card_local_draft");
-    expect(within(localCard).getByText("SESSION_LOW_RISK")).toBeTruthy();
+    expect(within(localCard).getByText("Local draft only")).toBeTruthy();
+    expect(within(localCard).getByText(/SESSION_LOW_RISK/)).toBeTruthy();
     fireEvent.click(within(localCard).getByRole("button", { name: "Save Local Unsent Draft" }));
     await waitFor(() => {
       const draftCall = calls.find((c) => c.path === "/api/drafts/local" && c.method === "POST");
@@ -250,8 +251,11 @@ describe("ResearchRoutinesPanel", () => {
 
     // Exact-digest approval card has NO fake execute button and displays governance note
     const approvalCard = screen.getByTestId("dossier-action-card-card_ext_approval");
-    expect(within(approvalCard).getByText("Exact-Digest Approval Required")).toBeTruthy();
+    expect(within(approvalCard).getByText("Needs your approval")).toBeTruthy();
     expect(within(approvalCard).queryAllByRole("button")).toHaveLength(0);
+    expect(within(approvalCard).getByTestId("card-governance-note-card_ext_approval").textContent).toMatch(
+      /Waits for your explicit approval/i,
+    );
     expect(within(approvalCard).getByTestId("card-governance-note-card_ext_approval").textContent).toMatch(
       /exact-digest operator approval required/i,
     );
@@ -350,7 +354,7 @@ describe("ResearchRoutinesPanel", () => {
     // Both mismatched-tier and unknown-kind cards must fail closed with zero buttons
     for (const cardId of ["card_mismatched_tier", "card_unknown_kind"]) {
       const cardEl = screen.getByTestId(`dossier-action-card-${cardId}`);
-      expect(within(cardEl).getByText("Exact-Digest Approval Required")).toBeTruthy();
+      expect(within(cardEl).getByText("Needs your approval")).toBeTruthy();
       expect(within(cardEl).queryAllByRole("button")).toHaveLength(0);
       expect(within(cardEl).getByTestId(`card-governance-note-${cardId}`).textContent).toMatch(
         /exact-digest operator approval required/i,

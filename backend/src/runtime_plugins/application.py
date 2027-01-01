@@ -500,6 +500,8 @@ async def _run_adr043_boot_recovery(source: object) -> None:
                 job_id=job_id,
                 task_id=task_id,
                 attempt_id=attempt_id,
+                source_service=source,
+                jobs=getattr(source, "jobs", None),
             )
             log.info(
                 "ADR-043 boot recovery reconciled job_id=%s outcome=%s reason=%s",

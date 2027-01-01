@@ -31,8 +31,8 @@ from __future__ import annotations
 import hashlib
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from sqlalchemy import select
 
 from src.connectors import connections as _connections
@@ -532,6 +532,10 @@ class McpToolsBody(_Strict):
     allowed: list[str] = Field(max_length=256)
 
 
+class McpCredentialBody(_Strict):
+    token: SecretStr = Field(min_length=1, max_length=4096, repr=False)
+
+
 class McpReadPinBody(_Strict):
     tool_name: str = Field(min_length=1, max_length=128)
     expected_schema_digest: str = Field(min_length=64, max_length=64, pattern=r"^[a-f0-9]{64}$")
@@ -655,6 +659,46 @@ async def choose_mcp_tools(name: str, body: McpToolsBody, request: Request):
             ) from exc
         await _mcp_event(name, "tools_chosen", {"allowed_tools": sorted(set(body.allowed))})
         return {"card": _mcp_card(name)}
+
+
+@router.post("/connectors/mcp/{name}/credential")
+async def set_mcp_card_credential(name: str, body: McpCredentialBody, request: Request, response: Response):
+    """Store a write-only bearer token in Vault for an operator-owned MCP server card."""
+    no_store_headers = {"Cache-Control": "no-store"}
+    response.headers["Cache-Control"] = "no-store"
+    manager = _mcp_manager()
+    try:
+        with _mcp_operator_context(request):
+            _mcp_server_for_change(name)
+            raw_value = body.token.get_secret_value()
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_value):
+                raise HTTPException(
+                    status_code=422,
+                    detail={"code": "mcp_credential_invalid"},
+                    headers=no_store_headers,
+                )
+            secret_value = raw_value.strip()
+            if not secret_value:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"code": "mcp_credential_invalid"},
+                    headers=no_store_headers,
+                )
+            if not manager.set_token(name, secret_value):
+                raise HTTPException(
+                    status_code=404,
+                    detail={"code": "mcp_server_not_found"},
+                    headers=no_store_headers,
+                )
+            await _mcp_event(
+                name,
+                "credential_updated",
+                {"credential_source": "vault", "header_name": "Authorization"},
+            )
+            return {"card": _mcp_card(name), "credential_configured": True}
+    except HTTPException as exc:
+        merged = {**(exc.headers or {}), **no_store_headers}
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=merged) from None
 
 
 @router.post("/connectors/mcp/{name}/check-again")

@@ -139,10 +139,15 @@ it("shows a blocked guardian loop and every non-ready runtime domain with its fi
   vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot, guardian_runtime, runtime_domains }));
   render(<CordisRuntimePanel />);
   expect(await screen.findByText("Scheduled guardian work blocked · cordis_host_unavailable")).toBeInTheDocument();
-  expect(screen.getByText(`Guardian fix: ${recovery}`)).toBeInTheDocument();
+  expect(screen.getByText(`Scheduled work fix: ${recovery}`)).toBeInTheDocument();
   const pending = screen.getByRole("list", { name: "Runtime domains needing action" });
   expect(pending).toHaveTextContent("seraph.agent-presets.v1: missing · composition_dependency_missing · fix: Restart Seraph to seed the runtime inventory.");
   expect(pending).not.toHaveTextContent("seraph.agent-loop.v1");
+  const details = screen.getByTestId("advanced-diagnostics") as HTMLDetailsElement;
+  expect(details.open).toBe(false);
+  const warning = screen.getByTestId("runtime-warning-summary");
+  expect(details.contains(warning)).toBe(false);
+  expect(warning).toHaveTextContent(/1 background component needs attention/i);
   expect(normalizeGuardianRuntime({ loop: "blocked", owner_epoch: 2, reason: null, recovery: null })).toBeNull();
   expect(normalizeRuntimeDomains([{ domain: "x", owner_kind: "root", epoch: 1, state: "ready", reason: null, recovery: null }])).toEqual([]);
   expect(normalizeRuntimeDomains([{ domain: "seraph.coach.v1", owner_kind: "native", epoch: 2, state: "ready", reason: null, recovery: null }]))
@@ -337,7 +342,7 @@ it("lists optional adapters that are not running with their fix, without blockin
   expect(list).toHaveTextContent("fix: Start the Cordis runtime or roll the domain back.");
   expect(list).toHaveTextContent("Telegram channel: inactive · adapter_consent_missing");
   expect(list).not.toHaveTextContent("Screenshot-folder");
-  expect(screen.getByText(/Optional adapters are degraded; chat, goals, tasks and settings keep working/)).toBeInTheDocument();
+  expect(screen.getByText(/Some optional connections are paused; chat, goals, tasks, and settings keep working/)).toBeInTheDocument();
   expect(screen.getByText("blocked · node_unsupported")).toBeInTheDocument();
 });
 it("shows no adapter list when every optional adapter is active or the status is malformed", async () => {

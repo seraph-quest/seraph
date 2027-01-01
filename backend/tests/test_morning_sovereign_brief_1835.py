@@ -1319,3 +1319,62 @@ async def test_mid_run_grant_revocation_aborts_before_materialization(
     assert res["status"] == "skipped"
     assert res["reason"] == "dossier_schedule_grant_revoked_mid_run"
     assert materialized is False
+
+
+async def test_dossier_markdown_endpoint_and_capture_metadata_owner_isolation(auth_env: Path) -> None:
+    cookies_a, op_a, _ = await _seed_operator_session(token=OP_A_TOKEN)
+    cookies_b, op_b, _ = await _seed_operator_session(token=OP_B_TOKEN)
+
+    dos_a = build_and_persist_daily_dossier(
+        workspace_dir=auth_env,
+        dossier_date="2026-12-31",
+        owner_principal_id=op_a.principal.principal_id,
+        title="Owner A Private Dossier",
+    )
+    # Spoofed metadata["owner_principal_id"] on an untagged capture must NOT match Operator B.
+    store = InboxCaptureStore(workspace_dir=auth_env)
+    store.append(
+        InboxCaptureRequest(source=InboxCaptureSource.MANUAL, title="Spoofed", content="Untagged"),
+        owner_principal_id=None,
+        metadata={"owner_principal_id": op_b.principal.principal_id},
+    )
+    items_b, total_b = store.list_captures(owner_principal_id=op_b.principal.principal_id)
+    assert items_b == [] and total_b == 0
+
+    app = serving_app()
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers={"Origin": ORIGIN},
+        cookies=cookies_a,
+    ) as client_a:
+        ok_resp = await client_a.get(f"/api/signals/dossiers/{dos_a.dossier_id}/markdown")
+        assert ok_resp.status_code == 200
+        assert "Owner A Private Dossier" in ok_resp.json()["markdown"]
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers={"Origin": ORIGIN},
+        cookies=cookies_b,
+    ) as client_b:
+        denied_resp = await client_b.get(f"/api/signals/dossiers/{dos_a.dossier_id}/markdown")
+        assert denied_resp.status_code == 404
+
+
+async def test_browser_lane_json_string_item_cap_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    payload = json.dumps({"items": [{"id": f"i{n}", "title": "t"} for n in range(60)]})
+    res = await collect_browser_lane_snapshot(
+        BrowserLaneSnapshotRequest(url="https://example.com/json-many", enabled=True, consent_granted=True),
+        browser_snapshot_hook=lambda _url, _ctx: payload,
+    )
+    assert res.receipt.status is BrowserLaneSnapshotStatus.DEGRADED
+    assert res.receipt.detail == "browser_lane_too_many_items"

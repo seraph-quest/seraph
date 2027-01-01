@@ -747,8 +747,6 @@ class InboxCaptureStore:
             filtered: list[dict[str, Any]] = []
             for entry in raw_items:
                 entry_owner = entry.get("owner_principal_id")
-                if not entry_owner and isinstance(entry.get("metadata"), dict):
-                    entry_owner = entry["metadata"].get("owner_principal_id")
                 if isinstance(entry_owner, str) and entry_owner.strip() == clean_owner:
                     filtered.append(entry)
             raw_items = filtered
@@ -1212,7 +1210,7 @@ class DailyDossierRunResult(BaseModel):
     source_receipts: list[SourceCollectionReceipt] = Field(default_factory=list)
 
 
-_TELEGRAM_DELIVERY_STATE_KEY_RE = re.compile(r"^(?:[0-9a-f]{16}:)?\d{4}-\d{2}-\d{2}$")
+_TELEGRAM_DELIVERY_STATE_KEY_RE = re.compile(r"\A(?:[0-9a-f]{16}:)?\d{4}-\d{2}-\d{2}\Z")
 _TELEGRAM_DELIVERY_STATE_FILENAME = "telegram_delivery_state.json"
 _TELEGRAM_DELIVERY_LOCK_FILENAME = ".telegram_delivery.lock"
 _MAX_TELEGRAM_DELIVERY_STATE_BYTES = 256 * 1024
@@ -1504,8 +1502,13 @@ def read_dossier_markdown(
     *,
     dossier_id: str,
     workspace_dir: str | Path | None = None,
+    owner_principal_id: str | None = None,
 ) -> str:
-    """Safely read a persisted dossier's Markdown file without following symlinks."""
+    """Safely read a persisted dossier's Markdown file without following symlinks.
+
+    When ``owner_principal_id`` is provided, validate the sibling JSON record
+    strictly belongs to that owner (missing, untagged, or foreign returns 404).
+    """
     cleaned_id = dossier_id.strip()
     if not _DOSSIER_ID_RE.match(cleaned_id):
         raise ProactiveResearchError(
@@ -1513,6 +1516,9 @@ def read_dossier_markdown(
             "Invalid dossier identifier.",
             status_code=422,
         )
+    if owner_principal_id is not None and not owner_principal_id.strip():
+        raise ProactiveResearchError("dossier_not_found", f"Dossier '{cleaned_id}' not found.", status_code=404)
+    clean_owner = owner_principal_id.strip() if owner_principal_id is not None else None
     root = Path(workspace_dir or settings.workspace_dir)
     if _check_safe_existing_dir(root, label="workspace_root") is None:
         raise ProactiveResearchError("dossier_not_found", f"Dossier '{cleaned_id}' not found.", status_code=404)
@@ -1534,6 +1540,15 @@ def read_dossier_markdown(
             raw = _read_bounded_regular_file(md_file, max_bytes=_MAX_DOSSIER_BYTES)
         except FileNotFoundError:
             continue
+        if clean_owner is not None:
+            json_file = date_dir / f"{cleaned_id}.json"
+            try:
+                json_raw = _read_bounded_regular_file(json_file, max_bytes=_MAX_DOSSIER_BYTES)
+                parsed_json = DailyResearchDossier.model_validate(json.loads(json_raw.decode("utf-8")))
+            except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                raise ProactiveResearchError("dossier_not_found", f"Dossier '{cleaned_id}' not found.", status_code=404) from None
+            if parsed_json.owner_principal_id != clean_owner:
+                raise ProactiveResearchError("dossier_not_found", f"Dossier '{cleaned_id}' not found.", status_code=404)
         try:
             return raw.decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -1613,7 +1628,7 @@ def _load_telegram_delivery_state_unlocked(root: Path) -> dict[str, dict[str, st
         )
     result: dict[str, dict[str, str]] = {}
     for date_key, entry in parsed["sent_by_date"].items():
-        if not isinstance(date_key, str) or not _TELEGRAM_DELIVERY_STATE_KEY_RE.match(date_key) or not isinstance(entry, dict):
+        if not isinstance(date_key, str) or _TELEGRAM_DELIVERY_STATE_KEY_RE.fullmatch(date_key) is None or not isinstance(entry, dict):
             raise ProactiveResearchError(
                 "telegram_delivery_state_corrupt",
                 "Telegram delivery state contains invalid entry.",

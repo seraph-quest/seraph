@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+import hashlib
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
@@ -279,11 +280,12 @@ async def run_daily_research_dossier(
                 expected_owner_principal_id=operator.principal.principal_id,
             )
         else:
+            owner_hash = hashlib.sha256(operator.principal.principal_id.encode("utf-8")).hexdigest()[:16]
             telegram_receipt = TelegramDossierNotificationReceipt(
                 status=TelegramDossierDeliveryStatus.SKIPPED_DISABLED,
                 dossier_date=run_result.dossier.dossier_date,
                 dossier_id=run_result.dossier.dossier_id,
-                idempotency_key=f"research-dossier-daily:{run_result.dossier.dossier_date}",
+                idempotency_key=f"research-dossier-daily:{owner_hash}:{run_result.dossier.dossier_date}",
                 reason="notify_telegram_false",
             )
         return RunDailyResearchDossierResponse(
@@ -308,12 +310,13 @@ async def get_research_dossier_markdown(
     request: Request,
     response: Response,
 ) -> DossierMarkdownResponse:
-    _require_authenticated_capability_operator(request)
+    operator = _require_authenticated_capability_operator(request)
     response.headers["Cache-Control"] = "no-store"
     try:
         markdown = read_dossier_markdown(
             dossier_id=dossier_id,
             workspace_dir=settings.workspace_dir,
+            owner_principal_id=operator.principal.principal_id,
         )
         return DossierMarkdownResponse(dossier_id=dossier_id, markdown=markdown)
     except ProactiveResearchError as exc:

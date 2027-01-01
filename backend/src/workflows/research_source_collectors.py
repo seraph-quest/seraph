@@ -908,7 +908,6 @@ async def _read_native_sdk_connector_evidence(
 ) -> tuple[ResearchSourceStatus, list[dict[str, Any]], str]:
     """Read-only metadata snapshot from local ConnectorEvidence for Slack/M365 (zero external contact)."""
     from sqlalchemy import select as sa_select
-    from sqlalchemy import func
     from sqlmodel import col, select
 
     from config.settings import settings
@@ -1001,7 +1000,6 @@ async def _read_google_connector_bindings(
     limit: int,
 ) -> tuple[ResearchSourceStatus, list[dict[str, Any]], str]:
     from sqlalchemy import select as sa_select
-    from sqlalchemy import func
     from sqlmodel import col, select
 
     from src.db import engine as db_engine
@@ -1316,12 +1314,20 @@ class ResearchSourceCollector:
                 ),
             )
 
-        # Check item count cap before silent truncation.
+        # Check item count cap before silent truncation (including JSON strings).
+        count_source: Any = raw_output
+        if isinstance(raw_output, str):
+            stripped_raw = raw_output.strip()
+            if stripped_raw.startswith(("{", "[")):
+                try:
+                    count_source = json.loads(stripped_raw)
+                except json.JSONDecodeError:
+                    count_source = raw_output
         raw_count = 0
-        if isinstance(raw_output, Mapping) and isinstance(raw_output.get("items"), list):
-            raw_count = len(raw_output["items"])
-        elif isinstance(raw_output, Sequence) and not isinstance(raw_output, (str, bytes, bytearray)):
-            raw_count = len(raw_output)
+        if isinstance(count_source, Mapping) and isinstance(count_source.get("items"), list):
+            raw_count = len(count_source["items"])
+        elif isinstance(count_source, Sequence) and not isinstance(count_source, (str, bytes, bytearray)):
+            raw_count = len(count_source)
         if raw_count > _MAX_FEED_ITEMS:
             return BrowserLaneSnapshotResult(
                 items=[],

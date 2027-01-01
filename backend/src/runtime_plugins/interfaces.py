@@ -184,6 +184,10 @@ def interface_recovery(reason: str) -> tuple[str, str]:
                 "This process booted a profile without the seraph-cockpit bundle (headless). Restart with the "
                 "local or prod profile (COMPOSITION_PROFILE) to serve the cockpit; status, sign-in and "
                 "composition repair stay reachable.")
+    if reason == "native_boot_proof_missing":
+        return ("start_native_host",
+                "This interface is native-owned and the running native composition host does not prove its plugin. "
+                "Restart Seraph in native mode (SERAPH_RUNTIME_COMPOSITION_MODE=native).")
     if reason in {"cordis_boot_proof_missing", "cordis_plugin_not_running"}:
         return ("start_cordis_or_roll_back",
                 "This interface is owned by a legacy Cordis composition row without an active boot proof. "
@@ -591,11 +595,12 @@ class InterfaceGate:
         activation = self.activations.get(domain)
         if activation is None:
             return InterfaceBlock(domain, "blocked", "interface_not_activated")
-        if activation.owner_kind == "cordis":
+        if activation.owner_kind in {"cordis", "native"}:
             from .ownership import _boot_proved
-            # The decision is Cordis's: the running child must prove this plugin on every request.
-            if not _boot_proved(domain, "cordis", activation.composition_digest, self.host):
-                return InterfaceBlock(domain, "blocked", "cordis_boot_proof_missing")
+            # The decision is the host's: the running host must prove this plugin on every request.
+            if not _boot_proved(domain, activation.owner_kind, activation.composition_digest, self.host):
+                reason = "native_boot_proof_missing" if activation.owner_kind == "native" else "cordis_boot_proof_missing"
+                return InterfaceBlock(domain, "blocked", reason)
         return None
 
     def status(self) -> list[dict[str, Any]]:

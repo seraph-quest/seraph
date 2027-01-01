@@ -520,14 +520,14 @@ class ProviderWorker:
         return (receipt is not None and row is not None and host is not None
                 and receipt["boot_nonce"] == getattr(host, "boot_nonce", None)
                 and getattr(host, "state", None) in {"starting", "ready"}
-                and (receipt["epoch"], receipt["digest"]) == (row[1], row[2]) and row[0] == "cordis"
+                and (receipt["epoch"], receipt["digest"]) == (row[1], row[2]) and row[0] in {"cordis", "native"}
                 and row[3] == "ready")
 
     def _facade_passed(self, name: str) -> None:
         """A facade provider's predicate passed: who activates depends on its owner row."""
         row = self._facade_rows.get(name)
         status = self.status[name]
-        if row is not None and row[0] == "cordis" and not self._receipt_current(name):
+        if row is not None and row[0] in {"cordis", "native"} and not self._receipt_current(name):
             status.state = "awaiting_facade"
             if status.reason_code is None or not status.reason_code.startswith("provider_facade_"):
                 status.reason_code = "provider_facade_not_activated"
@@ -545,12 +545,14 @@ class ProviderWorker:
         again after ``run_boot_cutover`` when a facade domain receipt carries an
         ``epoch``. Under the default ADR-026 D3 native host, ``run_boot_cutover``
         dispatches to ``migrate_cordis_rows_for_native_host``, which migrates
-        non-retired ``cordis`` rows back to Python while deferring non-admitting
-        host, missing production owner lease, and ``LEGACY_RETIRED_SCHEMA``
-        workspaces (plus ``COACH_DOMAIN``). The facade's answer is the decision: the provider activates
-        only on ``activated`` with the plugin digest the Cordis owner row and
-        the reviewed build both name. A legacy-owned facade domain is never
-        asked (Python decides). Never touches a mandatory provider.
+        transferable ``cordis`` rows forward to ``owner_kind='native'`` at
+        ``epoch + 1`` (including ``LEGACY_RETIRED_SCHEMA`` workspaces), while
+        deferring non-admitting host, missing production owner lease, unselected
+        Coach bundle, or missing native boot proof. The facade's answer is the
+        decision: the provider activates only on ``activated`` with the plugin
+        digest the owner row and the reviewed build both name. A legacy-owned
+        facade domain is never asked (Python decides). Never touches a mandatory
+        provider.
         """
         async with self._status_lock:
             if not self._activated or self._closed:
@@ -569,7 +571,7 @@ class ProviderWorker:
                 domain = f"seraph.{name}.v1"
                 row, status = self._facade_rows.get(name), self.status[name]
                 self._facades.pop(name, None)
-                if row is None or row[0] != "cordis":
+                if row is None or row[0] not in {"cordis", "native"}:
                     if status.state == "awaiting_facade":
                         status.state, status.reason_code = "active", None
                     continue
@@ -579,7 +581,7 @@ class ProviderWorker:
                     status.state, status.reason_code = "awaiting_facade", "provider_facade_owner_not_ready"
                     continue
                 result = await host.activate_facade(
-                    {"domain": domain, "owner_kind": "cordis", "epoch": row[1], "composition_digest": row[2]})
+                    {"domain": domain, "owner_kind": row[0], "epoch": row[1], "composition_digest": row[2]})
                 reviewed = (getattr(getattr(host, "reviewed", None), "plugin_digests", None) or {}).get(domain)
                 if result["state"] == "activated" and result["plugin_digest"] == row[2] == reviewed:
                     self._facades[name] = {"boot_nonce": host.boot_nonce, "epoch": row[1], "digest": row[2]}
@@ -601,10 +603,10 @@ class ProviderWorker:
         if name not in FACADE_PROVIDERS:
             return None
         if dependency is None:
-            # Unbound in the vector: fail closed while the current row is Cordis-owned.
+            # Unbound in the vector: fail closed while the current row is Cordis- or native-owned.
             row = self._facade_rows.get(name)
-            return f"native_provider_{name}_facade_inactive" if row is not None and row[0] == "cordis" else None
-        if dependency.owner_kind != "cordis":
+            return f"native_provider_{name}_facade_inactive" if row is not None and row[0] in {"cordis", "native"} else None
+        if dependency.owner_kind not in {"cordis", "native"}:
             return None
         receipt = self._facades.get(name)
         host = self._facade_host
@@ -756,14 +758,14 @@ class ProviderWorker:
     def _effective(self, name: str) -> dict[str, str | None]:
         payload = self.status[name].payload()
         row = self._facade_rows.get(name)
-        if (name in FACADE_PROVIDERS and payload["state"] == "active" and row is not None and row[0] == "cordis"
-                and not self._receipt_current(name)):
+        if (name in FACADE_PROVIDERS and payload["state"] == "active" and row is not None
+                and row[0] in {"cordis", "native"} and not self._receipt_current(name)):
             # The answering boot stopped or the row moved since: awaiting a fresh activation.
             payload = {**payload, "state": "awaiting_facade", "reason_code": "provider_facade_not_activated"}
         if name in FACADE_PROVIDERS:
             payload["owner_kind"] = None if row is None else row[0]
             payload["facade"] = ("activated" if self._receipt_current(name)
-                                 else "not_required" if row is None or row[0] != "cordis" else "inactive")
+                                 else "not_required" if row is None or row[0] not in {"cordis", "native"} else "inactive")
         return payload
 
     def snapshot(self) -> dict:

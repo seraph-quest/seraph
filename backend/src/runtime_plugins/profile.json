@@ -1,0 +1,273 @@
+{
+  "protocol": 1,
+  "profile_id": "seraph-cordis-bootstrap-v1",
+  "plugins": [
+    {
+      "id": "seraph.host-lifecycle@1.0.0",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.state.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.authority.v1",
+      "required": true,
+      "dependencies": [
+        "seraph.state.v1"
+      ],
+      "config": {}
+    },
+    {
+      "id": "seraph.goals.v1",
+      "required": true,
+      "dependencies": [
+        "seraph.state.v1",
+        "seraph.authority.v1"
+      ],
+      "config": {}
+    },
+    {
+      "id": "seraph.tasks.v1",
+      "required": true,
+      "dependencies": [
+        "seraph.state.v1",
+        "seraph.authority.v1"
+      ],
+      "config": {}
+    },
+    {
+      "id": "seraph.capabilities.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.inference.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.memory.v1",
+      "required": true,
+      "dependencies": [
+        "seraph.state.v1",
+        "seraph.authority.v1",
+        "seraph.audit.v1"
+      ],
+      "config": {}
+    },
+    {
+      "id": "seraph.artifacts.v1",
+      "required": true,
+      "dependencies": [
+        "seraph.state.v1",
+        "seraph.authority.v1"
+      ],
+      "config": {}
+    },
+    {
+      "id": "seraph.audit.v1",
+      "required": true,
+      "dependencies": [
+        "seraph.state.v1"
+      ],
+      "config": {}
+    },
+    {
+      "id": "seraph.research.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.conversation.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.scheduler.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.dispatch.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.connections.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.agent-presets.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.agent-loop.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.guardian.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.delegation.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.board-workers.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.source-extraction.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {
+        "formats": {
+          "text/plain": "plain-text",
+          "text/html": "html-text",
+          "application/rss+xml": "rss-atom",
+          "application/atom+xml": "rss-atom",
+          "application/xml": "rss-atom",
+          "text/xml": "rss-atom"
+        }
+      }
+    },
+    {
+      "id": "seraph.goal-plan.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.guardian-research.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.python-host.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.settings.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.http.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.websocket.v1",
+      "required": true,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.browser.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.observer.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.channels.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.documents.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.sandbox.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.repository.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.external-adapters.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.mail.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.calendar.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.github.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {}
+    },
+    {
+      "id": "seraph.connectors.v1",
+      "required": false,
+      "dependencies": [],
+      "config": {
+        "providers": {
+          "gmail": "8625435e2e0df504d1e2d7708ebdb22824a638a5bc3438f2216e49a6fcd18103",
+          "google_calendar": "4e1c128b1c7f1fbdb95ac9e28fe3bee8794f37a6f9b05d8661d1feecb003c8ce",
+          "github": "b150c4536175f88700fd9d727701903b1dc6b6792bdb7bb7b1ff8eb5fe3c71d1",
+          "forgejo": "61b1f8eb413f4789a3a2089b17627ea31f7f94676301389c91dfbe12dc7deb9b"
+        }
+      }
+    },
+    {
+      "id": "seraph.coach.v1",
+      "required": false,
+      "dependencies": ["seraph.state.v1", "seraph.authority.v1", "seraph.audit.v1", "seraph.goals.v1"],
+      "config": {}
+    }
+  ]
+}

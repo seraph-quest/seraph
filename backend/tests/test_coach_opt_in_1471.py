@@ -173,9 +173,9 @@ async def test_native_coach_activation_epoch_fencing_and_fail_closed_guards(db, 
             await transition_domain(COACH_DOMAIN, "native", host=native_host, actor="operator:test")
 
         bundles = _select_coach(monkeypatch)
-        # Non-Coach domain refuses target="native".
-        with pytest.raises(CompositionBindingError, match="composition_cutover_domain_invalid"):
-            await transition_domain("seraph.browser.v1", "native", host=native_host, actor="operator:test")
+        # Pinned trust domain still refuses target="native" (ADR-036 §3).
+        with pytest.raises(CompositionBindingError, match="composition_owner_not_transferable"):
+            await transition_domain("seraph.authority.v1", "native", host=native_host, actor="operator:test")
         # Coach refuses legacy target.
         with pytest.raises(CompositionBindingError, match="coach_requires_native_or_cordis"):
             await transition_domain(COACH_DOMAIN, "legacy", host=native_host, actor="operator:test")
@@ -273,26 +273,29 @@ async def test_native_owner_kind_restricted_to_coach_and_rejects_cross_host_proo
         await conn.run_sync(seed_legacy_inventory_sync)
     _select_coach(monkeypatch)
 
-    for domain in ("seraph.browser.v1", "seraph.authority.v1"):
-        with pytest.raises(CompositionBindingError, match="composition_binding_invalid"):
-            CompositionDependency(domain, "native", 2, "a" * 64)
+    # Transferable non-pinned domains accept native ownership (#1026).
+    assert CompositionDependency("seraph.browser.v1", "native", 2, "a" * 64).owner_kind == "native"
+    # Pinned trust domains refuse native ownership (ADR-036 §3).
+    with pytest.raises(CompositionBindingError, match="composition_binding_invalid"):
+        CompositionDependency("seraph.authority.v1", "native", 2, "a" * 64)
 
     with lifecycle_fence_marker():
         async with get_session() as session:
             async with composition_writer(session):
-                for domain in ("seraph.browser.v1", "seraph.authority.v1"):
-                    expected = CompositionDependency(domain, "legacy", 1, legacy_composition_digest(domain))
-                    with pytest.raises(CompositionBindingError, match="composition_binding_invalid"):
-                        await transition_owner(
-                            session,
-                            runtime_domain=domain,
-                            expected=expected,
-                            expected_state="ready",
-                            owner_kind="native",
-                            epoch=2,
-                            composition_digest="a" * 64,
-                            state="blocked",
-                        )
+                expected = CompositionDependency(
+                    "seraph.authority.v1", "legacy", 1, legacy_composition_digest("seraph.authority.v1")
+                )
+                with pytest.raises(CompositionBindingError, match="composition_binding_invalid"):
+                    await transition_owner(
+                        session,
+                        runtime_domain="seraph.authority.v1",
+                        expected=expected,
+                        expected_state="ready",
+                        owner_kind="native",
+                        epoch=2,
+                        composition_digest="a" * 64,
+                        state="blocked",
+                    )
 
     native_host = NativeCompositionHost(services=default_native_service_specs())
     await native_host.start()

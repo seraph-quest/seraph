@@ -106,7 +106,7 @@ async def conversation_status() -> CoachConversationStatus:
     reason = _provider_reason()
     if reason is None:
         status = await chat_runtime_status()
-        if status["loop"] != LOOP_NAMES["cordis"]:
+        if status["loop"] not in {LOOP_NAMES["native"], LOOP_NAMES["cordis"]}:
             reason = status["reason"] or "coach_agent_loop_unavailable"
     return CoachConversationStatus(reason is None, reason, "own_server" if reason is None else "unverified")
 

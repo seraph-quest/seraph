@@ -383,14 +383,13 @@ def default_native_service_specs(bundles: Sequence[str] | None = None) -> tuple[
 
 
 def _discover_reviewed_connectors_profile() -> tuple[dict[str, Any] | None, Path | None]:
-    """Read connector manifest pins if checked-in ``runtime/cordis/profile.json`` exists.
+    """Read connector manifest pins from the relocated ``backend/src/runtime_plugins/profile.json``.
 
-    Never requires Node.js or ``runtime/cordis/dist``. Absence is non-fatal in
-    native mode so ``runtime/cordis`` can be retired cleanly.
+    Never imports ``composition.PACKAGE_ROOT`` or requires Node.js / ``runtime/cordis/dist``.
+    Absence is non-fatal in native mode so ``runtime/cordis`` can be retired cleanly.
     """
-    from .composition import PACKAGE_ROOT
-
-    profile_path = PACKAGE_ROOT / "profile.json"
+    profile_root = Path(__file__).resolve().parent
+    profile_path = profile_root / "profile.json"
     if not profile_path.is_file():
         return None, None
     try:
@@ -399,7 +398,9 @@ def _discover_reviewed_connectors_profile() -> tuple[dict[str, Any] | None, Path
         return None, None
     if not isinstance(raw, dict):
         return None, None
-    return raw, PACKAGE_ROOT
+    # Return backend/src (not backend/src/runtime_plugins) so connector_facts()
+    # resolves relocated manifests at ``connectors/<id>.json`` under backend/src.
+    return raw, profile_root.parent
 
 
 def build_native_composition(

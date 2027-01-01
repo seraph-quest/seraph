@@ -72,7 +72,7 @@ _MAX_RESUME_OBS_CHARS = 300
 _MAX_RESUME_BLOCK_CHARS = 2000
 _MAX_RESUME_TOOL_NAME_CHARS = 80
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
-LOOP_NAMES = {"cordis": "cordis.agent-loop.v1", "legacy": "legacy.smolagents", "blocked": "blocked"}
+LOOP_NAMES = {"native": "native.agent-loop.v1", "cordis": "cordis.agent-loop.v1", "legacy": "legacy.smolagents", "blocked": "blocked"}
 RESTART_COMMANDS = "./manage.sh -e dev local up locally, or ./manage.sh -e prod up -d --build under Docker"
 
 
@@ -208,12 +208,13 @@ async def chat_runtime_status(host=None) -> dict:
                 "reason": "agent_loop_owner_missing",
                 "recovery": "Restore the seraph.agent-loop.v1 owner row with a fenced owner transition."}
     if row.state != "ready":
-        if row.owner_kind == "cordis" and (not host.admitting or host.reviewed is None):
-            # Cut over to Cordis but the runtime is not built or not running: the host's exact fix.
+        if row.owner_kind in {"cordis", "native"} and (not host.admitting or host.reviewed is None):
+            # Cut over to Cordis/native but the runtime is not built or not running: the host's exact fix.
             snapshot = host.snapshot()
+            prefix = "native_" if row.owner_kind == "native" else "cordis_"
             return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch,
                     "owner_kind": row.owner_kind,
-                    "reason": "cordis_" + str(snapshot.get("reason") or "host_unavailable"),
+                    "reason": prefix + str(snapshot.get("reason") or "host_unavailable"),
                     "recovery": snapshot.get("recovery") or cordis_recovery("blocked", snapshot.get("reason"))}
         return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch,
                 "owner_kind": row.owner_kind, "reason": f"agent_loop_owner_{row.state}",
@@ -228,41 +229,60 @@ async def chat_runtime_status(host=None) -> dict:
             return legacy_loop_retired_status(row.epoch, route="chat_agent", owner_kind="legacy")
         return {"loop": LOOP_NAMES["legacy"], "route": "chat_agent", "owner_epoch": row.epoch, "reason": None,
                 "recovery": None, "owner_kind": "legacy"}
+    owner_kind = row.owner_kind
     presets = rows.get(PRESETS_DOMAIN)
     if presets is None or presets.state != "ready":
-        # Every Cordis turn binds the reviewed presets (#1020); boot seeds the row.
-        return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch, "owner_kind": "cordis",
+        # Every Cordis/native turn binds the reviewed presets (#1020); boot seeds the row.
+        return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch, "owner_kind": owner_kind,
                 "reason": "composition_dependency_missing" if presets is None else f"agent_presets_owner_{presets.state}",
                 "recovery": "Restart Seraph to seed the runtime inventory." if presets is None
                 else "Finish the agent-presets owner transition at a higher epoch."}
     if not host.admitting or host.reviewed is None:
         snapshot = host.snapshot()
-        return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch, "owner_kind": "cordis",
-                "reason": "cordis_" + str(snapshot.get("reason") or "host_unavailable"),
+        prefix = "native_" if owner_kind == "native" else "cordis_"
+        return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch, "owner_kind": owner_kind,
+                "reason": prefix + str(snapshot.get("reason") or "host_unavailable"),
                 "recovery": snapshot.get("recovery") or cordis_recovery("blocked", snapshot.get("reason"))}
-    if composition_drifted(host.reviewed, AGENT_LOOP_DOMAIN, row.composition_digest):
+    from .native_host import CompositionHostKind
+    from .ownership import _boot_proved
+    is_native_host = getattr(host, "host_mode", None) == CompositionHostKind.NATIVE_PYTHON_RUST.value
+    if owner_kind == "native":
+        if not _boot_proved(AGENT_LOOP_DOMAIN, "native", row.composition_digest, host):
+            return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch,
+                    "owner_kind": "native", "reason": "native_boot_proof_missing",
+                    "recovery": "Restart Seraph in native mode (SERAPH_RUNTIME_COMPOSITION_MODE=native)."}
+    elif is_native_host:
+        return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch,
+                "owner_kind": "cordis", "reason": "cordis_boot_proof_missing",
+                "recovery": drift_recovery()}
+    elif composition_drifted(host.reviewed, AGENT_LOOP_DOMAIN, row.composition_digest):
         # The running build is not the one the owner row names (boot refreshes it; a failed refresh stays visible).
-        return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch, "owner_kind": "cordis",
+        return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch, "owner_kind": owner_kind,
                 "reason": "agent_loop_composition_drift",
                 "recovery": drift_recovery()}
     from .profiles import delegation_enabled
     if delegation_enabled() and _delegation_denial(rows, host) is not None:
         # Specialists run as durable child turns under their own owner row (#1020 PR2).
         reason = _delegation_denial(rows, host)
-        return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch, "owner_kind": "cordis",
+        return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch, "owner_kind": owner_kind,
                 "reason": reason, "recovery": turn_blocked_message(reason)}
-    return {"loop": LOOP_NAMES["cordis"], "route": "chat_agent", "owner_epoch": row.epoch, "reason": None,
-            "recovery": None, "owner_kind": "cordis"}
+    return {"loop": LOOP_NAMES[owner_kind], "route": "chat_agent", "owner_epoch": row.epoch, "reason": None,
+            "recovery": None, "owner_kind": owner_kind}
 
 
 def _delegation_denial(rows, host) -> str | None:
-    """Why a delegating (orchestrator) turn cannot run on Cordis now, if it cannot."""
+    """Why a delegating (orchestrator) turn cannot run on the active host now, if it cannot."""
     from .delegation_turns import DELEGATION_DOMAIN
+    from .ownership import _boot_proved
     row = rows.get(DELEGATION_DOMAIN)
     if row is None:
         return "composition_dependency_missing"
-    if row.owner_kind != "cordis" or row.state != "ready":
+    if row.owner_kind not in {"cordis", "native"} or row.state != "ready":
         return "delegation_owner_not_ready"
+    if row.owner_kind == "native":
+        if not _boot_proved(DELEGATION_DOMAIN, "native", row.composition_digest, host):
+            return "delegation_composition_drift"
+        return None
     if composition_drifted(getattr(host, "reviewed", None), DELEGATION_DOMAIN, row.composition_digest):
         # As for agent-loop: a failed boot refresh stays visible instead of running a drifted build.
         return "delegation_composition_drift"
@@ -314,7 +334,7 @@ async def replayed_ingress_is_duplicate(*, operator, conversation_session_id: st
 
 
 def chat_route(status: dict) -> str:
-    if status["loop"] == LOOP_NAMES["cordis"]:
+    if status["loop"] in {LOOP_NAMES["native"], LOOP_NAMES["cordis"]}:
         return "cordis"
     if status["loop"] == LOOP_NAMES["legacy"]:
         return "legacy"
@@ -699,7 +719,7 @@ class CordisTurn:
                     db, method="agent-loop.startTurn", native_branch="coach_turn" if coach else "agent_loop",
                     reviewed_composition=host.reviewed,
                 )
-                if not any(item.runtime_domain == AGENT_LOOP_DOMAIN and item.owner_kind == "cordis"
+                if not any(item.runtime_domain == AGENT_LOOP_DOMAIN and item.owner_kind in {"cordis", "native"}
                            for item in binding.dependency_vector):
                     raise TurnBlocked("agent_loop_owner_not_cordis")
                 if delegating:
@@ -905,6 +925,8 @@ class CordisTurn:
             # cannot tell it apart; a turn never originates a memory mutation (#1064).
             raise TurnBlocked("native_memory_mutation_turn_forbidden")
         from .bridge import HostBlocked
+        from .dispatch import NativeTurnSequencer
+        from .native_host import CompositionHostKind
         from .service_jobs import _block, admit_service_job, claim_service_job, open_invocation
         try:
             try:
@@ -922,6 +944,20 @@ class CordisTurn:
         except NativeServiceBlocked as exc:
             raise TurnBlocked(exc.reason_code) from exc
         try:
+            if getattr(self.host, "host_mode", None) == CompositionHostKind.NATIVE_PYTHON_RUST.value:
+                step_result = await NativeTurnSequencer().sequence_step(
+                    host=self.host,
+                    jobs=self.jobs,
+                    scope=scope,
+                    origin_method=origin_method,
+                    candidate=candidate,
+                    expected=expected,
+                    effect_type=effect_type,
+                    owner=owner,
+                    fence=fence,
+                    result_summary="Native sequencer step decided; no_learning",
+                )
+                return list(step_result.decisions), step_result.job_id
             result = await self.host.request_service(origin_method, {"turn_ref": job["job_id"]}, original_scope=scope)
             if result["status"] != "succeeded":
                 raise NativeServiceBlocked(result["reason_code"])
@@ -1251,7 +1287,7 @@ class CordisTurn:
         except CompositionBindingError as exc:
             raise TurnBlocked(exc.reason_code) from exc
         from .delegation_turns import DELEGATION_DOMAIN
-        if not any(item.runtime_domain == DELEGATION_DOMAIN and item.owner_kind == "cordis"
+        if not any(item.runtime_domain == DELEGATION_DOMAIN and item.owner_kind in {"cordis", "native"}
                    for item in binding.dependency_vector):
             raise TurnBlocked("delegation_owner_not_ready")
         job_id = "cordis-turn:" + _digest({"parent": self.job_id, "step": step_index, "call": call_index})

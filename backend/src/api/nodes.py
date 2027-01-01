@@ -1476,6 +1476,46 @@ async def get_device_mesh(request: Request, response: Response):
     return build_device_mesh(operator).to_dict()
 
 
+@router.get("/nodes/mesh/route")
+async def route_mesh_capability(
+    request: Request,
+    response: Response,
+    capability_id: str | None = Query(default=None, max_length=64),
+    kind: str | None = Query(default=None, max_length=32),
+    server_name: str | None = Query(default=None, max_length=64),
+    tool_name: str | None = Query(default=None, max_length=128),
+    preferred_node_id: str | None = Query(default=None, max_length=128),
+    require_dispatchable: bool = Query(default=True),
+    require_approval_check: bool = Query(default=False),
+):
+    """Read-only, owner-scoped cross-node capability routing resolution."""
+    from src.nodes.capability_router import CapabilityRouteRequest, resolve_capability_route
+
+    operator, _ = _require_desktop_pairing_operator(request, response)
+    parsed_kind: NodeCapabilityKind | None = None
+    if kind is not None and kind.strip():
+        try:
+            parsed_kind = NodeCapabilityKind(kind.strip().lower())
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "capability_kind_invalid"},
+            ) from None
+    result = resolve_capability_route(
+        operator,
+        CapabilityRouteRequest(
+            capability_id=capability_id,
+            kind=parsed_kind,
+            server_name=server_name,
+            tool_name=tool_name,
+            preferred_node_id=preferred_node_id,
+            require_dispatchable=require_dispatchable,
+            require_approval_check=require_approval_check,
+        ),
+    )
+    return result.to_dict()
+
+
 @router.post("/nodes/mesh/{node_id}/probe")
 async def probe_mesh_node_endpoint(
     node_id: str,

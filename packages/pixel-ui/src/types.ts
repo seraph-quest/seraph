@@ -1131,6 +1131,8 @@ export interface McpConnectorCard {
   server: string;
   connector_id: string;
   display_name: string;
+  url?: string;
+  credential_configured?: boolean;
   state: McpCardState;
   enabled: boolean;
   connected: boolean;
@@ -1138,6 +1140,8 @@ export interface McpConnectorCard {
   sends_always_ask: boolean;
   packaged: boolean;
   package?: string | null;
+  store_source?: string;
+  editable?: boolean;
   allowed_count: number;
   left_off?: {
     name_collisions?: number;

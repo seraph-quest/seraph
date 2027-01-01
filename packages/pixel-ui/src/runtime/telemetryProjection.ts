@@ -410,10 +410,10 @@ function buildMcpServerNodes(
   const result: SystemTelemetryNode[] = [];
   for (const [name, server] of Object.entries(mcpServers)) {
     if (!server || typeof server !== "object") continue;
+    // Omit disabled optional MCP servers unless they carry an error needing attention.
+    if (server.enabled === false && !server.error) continue;
     let status: SystemNodeStatus;
-    if (server.enabled === false) {
-      status = SystemNodeStatus.Disabled;
-    } else if (server.error) {
+    if (server.error) {
       status = SystemNodeStatus.Attention;
     } else if (server.connected === true) {
       status = SystemNodeStatus.Ready;
@@ -429,17 +429,15 @@ function buildMcpServerNodes(
     }
     if (server.error) meta.Error = server.error;
 
-    const summary = server.enabled === false
-      ? "Disabled"
-      : server.error
-        ? "Needs attention"
-        : server.connected !== true
-          ? server.connected === false
-            ? "Disconnected"
-            : "Status unknown"
-          : typeof server.tool_count === "number"
-            ? `${server.tool_count} tool${server.tool_count === 1 ? "" : "s"} ready`
-            : "Connected";
+    const summary = server.error
+      ? "Needs attention"
+      : server.connected !== true
+        ? server.connected === false
+          ? "Disconnected"
+          : "Status unknown"
+        : typeof server.tool_count === "number"
+          ? `${server.tool_count} tool${server.tool_count === 1 ? "" : "s"} ready`
+          : "Connected";
 
     result.push({
       id: `mcp:${name}`,
@@ -473,6 +471,8 @@ function buildConnectorNodes(
     const connections: ReadonlyArray<ConnectorConnectionLike> = Array.isArray(connector.connections)
       ? connector.connections
       : [];
+    // Omit unconfigured optional connectors (no links yet and available) from the radial map.
+    if (connections.length === 0 && connector.available === true) continue;
     const hasNeedsReconnect = connections.some(
       (c) => c?.state === ReviewedConnectionState.NeedsReconnect || c?.state === ReviewedConnectionState.Revoking,
     );
@@ -549,15 +549,21 @@ function buildConnectorNodes(
 function buildBrowserLaneNode(lane: BrowserLaneStatusLike | null | undefined): SystemTelemetryNode | null {
   if (!lane || typeof lane !== "object") return null;
   const state = (lane.state ?? "").trim().toLowerCase();
-  let status: SystemNodeStatus;
-  if (lane.kill_switch_active === true || Boolean(lane.unclosed_session_id)) {
-    status = SystemNodeStatus.Attention;
-  } else if (
-    state === DedicatedBrowserProfileState.Revoked
-    || state === DedicatedBrowserProfileState.Disabled
-    || lane.configured === false
+  const hasAttention = lane.kill_switch_active === true || Boolean(lane.unclosed_session_id);
+  // Omit unconfigured or disabled browser lane unless attention is needed.
+  if (
+    !hasAttention
+    && (
+      lane.configured === false
+      || state === DedicatedBrowserProfileState.Disabled
+      || state === DedicatedBrowserProfileState.Revoked
+    )
   ) {
-    status = SystemNodeStatus.Disabled;
+    return null;
+  }
+  let status: SystemNodeStatus;
+  if (hasAttention) {
+    status = SystemNodeStatus.Attention;
   } else if (state === DedicatedBrowserProfileState.Active || Boolean(lane.active_session_id)) {
     status = SystemNodeStatus.Active;
   } else if (state === DedicatedBrowserProfileState.Ready) {
@@ -614,11 +620,13 @@ function buildDesktopLaneNode(lane: DesktopLaneStatusLike | null | undefined): S
       ? Math.max(0, Math.floor(lane.in_doubt_count))
       : 0;
 
+  const hasAttention = laneState === InputLaneState.Revoked || inDoubtCount > 0;
+  // Omit disabled optional desktop lane unless revoked or actions are in doubt.
+  if (lane.enabled === false && !hasAttention) return null;
+
   let status: SystemNodeStatus;
-  if (laneState === InputLaneState.Revoked || inDoubtCount > 0) {
+  if (hasAttention) {
     status = SystemNodeStatus.Attention;
-  } else if (lane.enabled === false) {
-    status = SystemNodeStatus.Disabled;
   } else if (lane.adapter_available === false) {
     status = SystemNodeStatus.Offline;
   } else if (laneState === InputLaneState.Held) {

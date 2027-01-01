@@ -549,6 +549,7 @@ async def test_compose_application_boots_native_migrates_cordis_rows_and_serves_
         "seraph.goals.v1",
         "seraph.memory.v1",
         "seraph.artifacts.v1",
+        "seraph.settings.v1",
         "seraph.http.v1",
         "seraph.websocket.v1",
     )
@@ -570,14 +571,14 @@ async def test_compose_application_boots_native_migrates_cordis_rows_and_serves_
         assert interface_gate.check("seraph.settings.v1") is None
         assert runtime_lifecycle.status("seraph.dispatch.v1")["state"] == "active"
 
-        # Every upgraded cordis row migrated cleanly to Python (owner_kind="legacy", epoch=3, state="ready")
+        # Every upgraded cordis row migrated cleanly forward to native (owner_kind="native", epoch=3, state="ready")
         async with get_session() as db:
             rows = {
                 row.runtime_domain: row
                 for row in (await db.execute(select(RuntimeCompositionState))).scalars()
             }
         for domain in upgraded_domains:
-            assert rows[domain].owner_kind == "legacy", domain
+            assert rows[domain].owner_kind == "native", domain
             assert rows[domain].epoch == 3, domain
             assert rows[domain].state == "ready", domain
         # Pinned seraph-trust domains stayed untouched at epoch 1
@@ -642,7 +643,7 @@ async def test_compose_application_boots_native_migrates_cordis_rows_and_serves_
 
 
 @pytest.mark.asyncio
-async def test_native_migration_defers_on_legacy_retired_schema_without_mutating_rows(
+async def test_native_migration_migrates_legacy_retired_schema_forward_to_native(
     async_db,
 ):
     domains = ("seraph.agent-presets.v1", "seraph.agent-loop.v1")
@@ -664,18 +665,20 @@ async def test_native_migration_defers_on_legacy_retired_schema_without_mutating
 
     by_domain = {r["runtime_domain"]: r for r in receipts}
     for domain in domains:
-        assert by_domain[domain] == {
-            "runtime_domain": domain,
-            "action": "deferred",
-            "reason": "legacy_owner_retired_requires_cordis_legacy",
-        }
-        assert "epoch" not in by_domain[domain]
+        assert by_domain[domain]["action"] == "migrated_to_native"
+        assert by_domain[domain]["target"] == "native"
+        assert by_domain[domain]["owner_kind"] == "native"
+        assert by_domain[domain]["epoch"] == 3
+        assert by_domain[domain]["state"] == "ready"
+        assert by_domain[domain]["prior"]["owner_kind"] == "cordis"
+        assert by_domain[domain]["prior"]["epoch"] == 2
 
     async with get_session() as db:
         rows = {
             row.runtime_domain: row
             for row in (await db.execute(select(RuntimeCompositionState))).scalars()
         }
+        user_version = (await db.execute(text("PRAGMA user_version"))).scalar_one()
         audit_details = [
             json.loads(raw)
             for raw in (
@@ -687,14 +690,16 @@ async def test_native_migration_defers_on_legacy_retired_schema_without_mutating
             ).scalars()
         ]
 
+    assert user_version == LEGACY_RETIRED_SCHEMA
     for domain in domains:
-        assert rows[domain].owner_kind == "cordis"
-        assert rows[domain].epoch == 2
+        assert rows[domain].owner_kind == "native"
+        assert rows[domain].epoch == 3
         assert rows[domain].state == "ready"
         assert any(
             d.get("runtime_domain") == domain
-            and d.get("action") == "deferred"
-            and d.get("reason") == "legacy_owner_retired_requires_cordis_legacy"
+            and d.get("target") == "native"
+            and d.get("owner_kind") == "native"
+            and d.get("epoch") == 3
             for d in audit_details
         )
 

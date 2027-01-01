@@ -9,6 +9,7 @@ import math
 import os
 import re
 import tempfile
+import threading
 from collections import OrderedDict, deque
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -263,8 +264,73 @@ def _resolve_future_result(
         running = None
     if running is loop:
         _complete()
-    else:
+        return
+    try:
+        if loop.is_closed():
+            return
         loop.call_soon_threadsafe(_complete)
+    except RuntimeError:
+        return
+
+
+def _cancel_future_threadsafe(
+    loop: asyncio.AbstractEventLoop | None,
+    future: asyncio.Future[Any],
+) -> None:
+    def _cancel() -> None:
+        if not future.done():
+            future.cancel()
+
+    target_loop = loop
+    if target_loop is None:
+        try:
+            target_loop = future.get_loop()
+        except RuntimeError:
+            return
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is target_loop:
+        _cancel()
+        return
+    try:
+        if target_loop.is_closed():
+            return
+        target_loop.call_soon_threadsafe(_cancel)
+    except RuntimeError:
+        return
+
+
+def _wake_waiter_threadsafe(waiter: asyncio.Future[None]) -> bool:
+    """Wake a single poll waiter on its owning event loop; returns True if scheduled/completed."""
+    if waiter.done():
+        return False
+    try:
+        loop = waiter.get_loop()
+    except RuntimeError:
+        return False
+
+    def _complete() -> None:
+        if not waiter.done():
+            waiter.set_result(None)
+
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is loop:
+        if not waiter.done():
+            waiter.set_result(None)
+            return True
+        return False
+    try:
+        if loop.is_closed():
+            return False
+        loop.call_soon_threadsafe(_complete)
+        return True
+    except RuntimeError:
+        return False
 
 
 class DesktopRpcRelay:
@@ -286,6 +352,7 @@ class DesktopRpcRelay:
         self._max_waiters_per_node = max(1, int(max_waiters_per_node))
         self._max_completed_tracked = max(1, int(max_completed_tracked))
         self._max_result_payload_bytes = max(256, int(max_result_payload_bytes))
+        self._lock = threading.Lock()
         self._queues: dict[tuple[str, str], deque[str]] = {}
         self._in_flight: dict[str, _PendingDesktopRpc] = {}
         self._node_counts: dict[tuple[str, str], int] = {}
@@ -322,7 +389,8 @@ class DesktopRpcRelay:
         while len(self._completed) > self._max_completed_tracked:
             self._completed.popitem(last=False)
 
-    def _prune_expired(self, now_mono: float) -> None:
+    def _prune_expired_locked(self, now_mono: float) -> list[tuple[asyncio.AbstractEventLoop, asyncio.Future[dict[str, Any]]]]:
+        to_cancel: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[dict[str, Any]]]] = []
         expired_ids = [
             rid
             for rid, entry in self._in_flight.items()
@@ -337,27 +405,54 @@ class DesktopRpcRelay:
             if entry.expires_monotonic <= now_mono:
                 entry.expired = True
             if not entry.future.done():
-                entry.future.cancel()
+                to_cancel.append((entry.loop, entry.future))
 
         expired_completed = [
             rid for rid, (_owner, _node, exp) in self._completed.items() if exp <= now_mono
         ]
         for rid in expired_completed:
             self._completed.pop(rid, None)
+        return to_cancel
+
+    def _prune_expired(self, now_mono: float) -> None:
+        with self._lock:
+            to_cancel = self._prune_expired_locked(now_mono)
+        for loop, future in to_cancel:
+            _cancel_future_threadsafe(loop, future)
+
+    def _finish_call(
+        self,
+        key: tuple[str, str],
+        request_id: str,
+        entry: _PendingDesktopRpc,
+    ) -> tuple[bool, bool]:
+        """Atomically detach an in-flight call and snapshot ``(delivered, expired)``."""
+        with self._lock:
+            removed = self._in_flight.pop(request_id, None)
+            if removed is not None:
+                self._remove_from_queue(key, request_id)
+                self._decrement_node_count(key)
+            return entry.delivered, entry.expired
 
     def _notify_waiters(self, key: tuple[str, str]) -> None:
-        waiters = self._waiters.get(key)
-        if not waiters:
-            return
-        for waiter in list(waiters):
-            if not waiter.done():
-                waiter.set_result(None)
+        with self._lock:
+            waiters = self._waiters.get(key)
+            if not waiters:
+                return
+            snapshot = list(waiters)
+        for waiter in snapshot:
+            if _wake_waiter_threadsafe(waiter):
                 return
 
-    def _pop_next_undelivered(self, key: tuple[str, str], now_mono: float) -> _PendingDesktopRpc | None:
+    def _pop_next_undelivered_locked(
+        self,
+        key: tuple[str, str],
+        now_mono: float,
+    ) -> tuple[_PendingDesktopRpc | None, list[tuple[asyncio.AbstractEventLoop, asyncio.Future[dict[str, Any]]]]]:
+        to_cancel: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[dict[str, Any]]]] = []
         queue = self._queues.get(key)
         if queue is None:
-            return None
+            return None, to_cancel
         while queue:
             rid = queue.popleft()
             entry = self._in_flight.get(rid)
@@ -368,14 +463,14 @@ class DesktopRpcRelay:
                 self._decrement_node_count(key)
                 entry.expired = True
                 if not entry.future.done():
-                    entry.future.cancel()
+                    to_cancel.append((entry.loop, entry.future))
                 continue
             entry.delivered = True
             if not queue:
                 self._queues.pop(key, None)
-            return entry
+            return entry, to_cancel
         self._queues.pop(key, None)
-        return None
+        return None, to_cancel
 
     async def call(
         self,
@@ -413,8 +508,9 @@ class DesktopRpcRelay:
         self._prune_expired(now_mono)
 
         key = (owner, node_id)
-        if self._node_counts.get(key, 0) >= self._max_pending_per_node:
-            raise MeshError("node_desktop_rpc_queue_full", status_code=429)
+        with self._lock:
+            if self._node_counts.get(key, 0) >= self._max_pending_per_node:
+                raise MeshError("node_desktop_rpc_queue_full", status_code=429)
 
         timeout = (
             self._default_timeout_seconds
@@ -479,43 +575,59 @@ class DesktopRpcRelay:
             future=future,
             loop=loop,
         )
-        self._in_flight[request_id] = entry
-        self._queues.setdefault(key, deque()).append(request_id)
-        self._node_counts[key] = self._node_counts.get(key, 0) + 1
+        with self._lock:
+            to_cancel = self._prune_expired_locked(clock.monotonic())
+            queue_full = self._node_counts.get(key, 0) >= self._max_pending_per_node
+            if not queue_full:
+                self._in_flight[request_id] = entry
+                self._queues.setdefault(key, deque()).append(request_id)
+                self._node_counts[key] = self._node_counts.get(key, 0) + 1
+        for cancel_loop, cancel_future in to_cancel:
+            _cancel_future_threadsafe(cancel_loop, cancel_future)
+        if queue_full:
+            if ledger_record is not None:
+                ledger_record["status"] = NodeRpcLedgerStatus.FAILED.value
+                ledger_record["updated_at"] = (
+                    get_clock().now(timezone.utc).isoformat().replace("+00:00", "Z")
+                )
+                _write_ledger_record(request_id, ledger_record)
+            raise MeshError("node_desktop_rpc_queue_full", status_code=429)
         self._notify_waiters(key)
 
+        finished = False
         try:
             return await clock.wait_for(future, timeout=timeout)
         except TimeoutError as exc:
-            if ledger_record is not None:
+            finished = True
+            was_delivered, _was_expired = self._finish_call(key, request_id, entry)
+            if ledger_record is not None and not was_delivered:
                 # If already delivered to the daemon, keep status=in_doubt so Core
                 # never silently replays an uncertain remote mutation.
-                if not entry.delivered:
-                    ledger_record["status"] = NodeRpcLedgerStatus.TIMED_OUT.value
-                    ledger_record["updated_at"] = (
-                        get_clock().now(timezone.utc).isoformat().replace("+00:00", "Z")
-                    )
-                    _write_ledger_record(request_id, ledger_record)
+                ledger_record["status"] = NodeRpcLedgerStatus.TIMED_OUT.value
+                ledger_record["updated_at"] = (
+                    get_clock().now(timezone.utc).isoformat().replace("+00:00", "Z")
+                )
+                _write_ledger_record(request_id, ledger_record)
             raise MeshError("node_dispatch_timeout", status_code=504) from exc
         except asyncio.CancelledError as exc:
-            if ledger_record is not None and not entry.delivered:
+            finished = True
+            was_delivered, was_expired = self._finish_call(key, request_id, entry)
+            if ledger_record is not None and not was_delivered:
                 ledger_record["status"] = (
                     NodeRpcLedgerStatus.TIMED_OUT.value
-                    if entry.expired
+                    if was_expired
                     else NodeRpcLedgerStatus.FAILED.value
                 )
                 ledger_record["updated_at"] = (
                     get_clock().now(timezone.utc).isoformat().replace("+00:00", "Z")
                 )
                 _write_ledger_record(request_id, ledger_record)
-            if entry.expired:
+            if was_expired:
                 raise MeshError("node_dispatch_timeout", status_code=504) from exc
             raise
         finally:
-            removed = self._in_flight.pop(request_id, None)
-            if removed is not None:
-                self._remove_from_queue(key, request_id)
-                self._decrement_node_count(key)
+            if not finished:
+                self._finish_call(key, request_id, entry)
             if not future.done():
                 future.cancel()
 
@@ -534,10 +646,13 @@ class DesktopRpcRelay:
 
         clock = get_clock()
         now_mono = clock.monotonic()
-        self._prune_expired(now_mono)
-
         key = (owner, clean_node_id)
-        entry = self._pop_next_undelivered(key, now_mono)
+        with self._lock:
+            to_cancel = self._prune_expired_locked(now_mono)
+            entry, more_cancel = self._pop_next_undelivered_locked(key, now_mono)
+            to_cancel.extend(more_cancel)
+        for cancel_loop, cancel_future in to_cancel:
+            _cancel_future_threadsafe(cancel_loop, cancel_future)
         if entry is not None:
             return entry.to_poll_payload()
 
@@ -552,17 +667,24 @@ class DesktopRpcRelay:
         deadline = now_mono + clamped_wait
         loop = asyncio.get_running_loop()
         while True:
-            waiters = self._waiters.get(key)
-            if waiters is not None and len(waiters) >= self._max_waiters_per_node:
-                raise MeshError("node_desktop_rpc_waiters_full", status_code=429)
             waiter: asyncio.Future[None] = loop.create_future()
-            waiters = self._waiters.setdefault(key, [])
-            waiters.append(waiter)
+            with self._lock:
+                waiters = self._waiters.get(key)
+                if waiters is not None and len(waiters) >= self._max_waiters_per_node:
+                    raise MeshError("node_desktop_rpc_waiters_full", status_code=429)
+                waiters = self._waiters.setdefault(key, [])
+                waiters.append(waiter)
+            consumed = False
             try:
                 now_mono = clock.monotonic()
-                self._prune_expired(now_mono)
-                entry = self._pop_next_undelivered(key, now_mono)
+                with self._lock:
+                    to_cancel = self._prune_expired_locked(now_mono)
+                    entry, more_cancel = self._pop_next_undelivered_locked(key, now_mono)
+                    to_cancel.extend(more_cancel)
+                for cancel_loop, cancel_future in to_cancel:
+                    _cancel_future_threadsafe(cancel_loop, cancel_future)
                 if entry is not None:
+                    consumed = True
                     return entry.to_poll_payload()
                 remaining = deadline - now_mono
                 if remaining <= 0.0:
@@ -572,18 +694,28 @@ class DesktopRpcRelay:
                 except TimeoutError:
                     return None
             finally:
-                current = self._waiters.get(key)
-                if current is not None:
-                    try:
-                        current.remove(waiter)
-                    except ValueError:
-                        pass
-                    if not current:
-                        self._waiters.pop(key, None)
+                should_renotify = False
+                with self._lock:
+                    current = self._waiters.get(key)
+                    if current is not None:
+                        try:
+                            current.remove(waiter)
+                        except ValueError:
+                            pass
+                        if not current:
+                            self._waiters.pop(key, None)
+                        elif not consumed and bool(self._queues.get(key)):
+                            should_renotify = True
+                if should_renotify:
+                    self._notify_waiters(key)
 
             now_mono = clock.monotonic()
-            self._prune_expired(now_mono)
-            entry = self._pop_next_undelivered(key, now_mono)
+            with self._lock:
+                to_cancel = self._prune_expired_locked(now_mono)
+                entry, more_cancel = self._pop_next_undelivered_locked(key, now_mono)
+                to_cancel.extend(more_cancel)
+            for cancel_loop, cancel_future in to_cancel:
+                _cancel_future_threadsafe(cancel_loop, cancel_future)
             if entry is not None:
                 return entry.to_poll_payload()
             if now_mono >= deadline:
@@ -612,48 +744,61 @@ class DesktopRpcRelay:
             return DesktopRpcSubmitStatus.PAYLOAD_TOO_LARGE
 
         now_mono = get_clock().monotonic()
-        self._prune_expired(now_mono)
+        accepted_entry: _PendingDesktopRpc | None = None
+        status: DesktopRpcSubmitStatus | None = None
+        with self._lock:
+            to_cancel = self._prune_expired_locked(now_mono)
+            completed = self._completed.get(clean_request_id)
+            if completed is not None:
+                comp_owner, comp_node, _exp = completed
+                status = (
+                    DesktopRpcSubmitStatus.ALREADY_COMPLETED
+                    if (comp_owner == owner and comp_node == clean_node_id)
+                    else DesktopRpcSubmitStatus.NOT_FOUND
+                )
+            else:
+                entry = self._in_flight.get(clean_request_id)
+                if entry is None:
+                    status = DesktopRpcSubmitStatus.NOT_FOUND
+                elif entry.owner_principal_id != owner or entry.node_id != clean_node_id:
+                    # Do not reveal whether another owner or node owns this request_id.
+                    status = DesktopRpcSubmitStatus.NOT_FOUND
+                elif entry.expires_monotonic <= now_mono:
+                    self._in_flight.pop(clean_request_id, None)
+                    self._remove_from_queue(entry.node_key, clean_request_id)
+                    self._decrement_node_count(entry.node_key)
+                    entry.expired = True
+                    if not entry.future.done():
+                        to_cancel.append((entry.loop, entry.future))
+                    status = DesktopRpcSubmitStatus.EXPIRED
+                elif entry.future.done():
+                    self._record_completed(
+                        clean_request_id,
+                        entry.owner_principal_id,
+                        entry.node_id,
+                        entry.expires_monotonic,
+                    )
+                    status = DesktopRpcSubmitStatus.ALREADY_COMPLETED
+                else:
+                    self._in_flight.pop(clean_request_id, None)
+                    self._remove_from_queue(entry.node_key, clean_request_id)
+                    self._decrement_node_count(entry.node_key)
+                    self._record_completed(
+                        clean_request_id,
+                        entry.owner_principal_id,
+                        entry.node_id,
+                        entry.expires_monotonic,
+                    )
+                    accepted_entry = entry
+                    status = DesktopRpcSubmitStatus.ACCEPTED
 
-        completed = self._completed.get(clean_request_id)
-        if completed is not None:
-            comp_owner, comp_node, _exp = completed
-            if comp_owner == owner and comp_node == clean_node_id:
-                return DesktopRpcSubmitStatus.ALREADY_COMPLETED
-            return DesktopRpcSubmitStatus.NOT_FOUND
+        for cancel_loop, cancel_future in to_cancel:
+            _cancel_future_threadsafe(cancel_loop, cancel_future)
 
-        entry = self._in_flight.get(clean_request_id)
-        if entry is None:
-            return DesktopRpcSubmitStatus.NOT_FOUND
-        if entry.owner_principal_id != owner or entry.node_id != clean_node_id:
-            # Do not reveal whether another owner or node owns this request_id.
-            return DesktopRpcSubmitStatus.NOT_FOUND
-        if entry.expires_monotonic <= now_mono:
-            self._in_flight.pop(clean_request_id, None)
-            self._remove_from_queue(entry.node_key, clean_request_id)
-            self._decrement_node_count(entry.node_key)
-            entry.expired = True
-            if not entry.future.done():
-                entry.future.cancel()
-            return DesktopRpcSubmitStatus.EXPIRED
-        if entry.future.done():
-            self._record_completed(
-                clean_request_id,
-                entry.owner_principal_id,
-                entry.node_id,
-                entry.expires_monotonic,
-            )
-            return DesktopRpcSubmitStatus.ALREADY_COMPLETED
+        if accepted_entry is None:
+            return status or DesktopRpcSubmitStatus.NOT_FOUND
 
-        self._in_flight.pop(clean_request_id, None)
-        self._remove_from_queue(entry.node_key, clean_request_id)
-        self._decrement_node_count(entry.node_key)
-        self._record_completed(
-            clean_request_id,
-            entry.owner_principal_id,
-            entry.node_id,
-            entry.expires_monotonic,
-        )
-        if entry.method == NodeRpcMethod.EDGE_MCP_CALL_TOOL.value:
+        if accepted_entry.method == NodeRpcMethod.EDGE_MCP_CALL_TOOL.value:
             existing_ledger = get_node_rpc_ledger_entry(clean_request_id)
             if existing_ledger is not None:
                 existing_ledger["status"] = (
@@ -665,23 +810,23 @@ class DesktopRpcRelay:
                     get_clock().now(timezone.utc).isoformat().replace("+00:00", "Z")
                 )
                 _write_ledger_record(clean_request_id, existing_ledger)
-        _resolve_future_result(entry.loop, entry.future, dict(response))
+        _resolve_future_result(accepted_entry.loop, accepted_entry.future, dict(response))
         return DesktopRpcSubmitStatus.ACCEPTED
 
     def reset(self) -> None:
         """Cancel all pending waiters/futures and clear all in-memory queues (tests only)."""
-        for entry in self._in_flight.values():
-            if not entry.future.done():
-                entry.future.cancel()
-        for waiters in self._waiters.values():
-            for waiter in waiters:
-                if not waiter.done():
-                    waiter.cancel()
-        self._queues.clear()
-        self._in_flight.clear()
-        self._node_counts.clear()
-        self._waiters.clear()
-        self._completed.clear()
+        with self._lock:
+            entries = list(self._in_flight.values())
+            waiters = [w for ws in self._waiters.values() for w in ws]
+            self._queues.clear()
+            self._in_flight.clear()
+            self._node_counts.clear()
+            self._waiters.clear()
+            self._completed.clear()
+        for entry in entries:
+            _cancel_future_threadsafe(entry.loop, entry.future)
+        for waiter in waiters:
+            _cancel_future_threadsafe(None, waiter)
 
 
 desktop_rpc_relay = DesktopRpcRelay()

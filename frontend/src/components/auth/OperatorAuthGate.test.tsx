@@ -421,7 +421,7 @@ describe("OperatorAuthGate", () => {
       </OperatorAuthGate>,
     );
 
-    expect(await screen.findByRole("status")).toHaveTextContent("Older work remains stored but is blocked");
+    expect(await screen.findByRole("status")).toHaveTextContent("Older work is still saved, but it stays locked");
     expect(screen.getByTestId("principal")).toBeInTheDocument();
   });
 

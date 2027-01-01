@@ -20,6 +20,10 @@ from pydantic import BaseModel, Field
 
 from src.work_board.contracts import WorkBoardOwner
 from src.workflows.job_runtime import DurableJobLeaseError
+from src.workflows.repo_restart_recovery import (
+    classify_publication_restart,
+    publication_restart_facts_from_job,
+)
 
 
 _ACTIONS = frozenset({"reconcile_original_cleanup", "settle_original_host_boot_cleanup"})
@@ -36,6 +40,32 @@ class RepositorySourceRecoveryProjection(BaseModel):
     physical_hold: bool | None
     original_result: Literal["succeeded", "failed", "held_partial"] | None
     public_actions: Literal["unavailable"] = "unavailable"
+
+
+def publication_restart_projection(job, *, local_producer="not_observed", local_producer_proof=None):
+    """Read-only ADR-043 Slice 7 publication restart projection (rows 12-14).
+
+    Never replays a GitHub write and carries zero clock evidence.
+    """
+    facts = publication_restart_facts_from_job(
+        job,
+        local_producer=local_producer,
+        local_producer_proof=local_producer_proof,
+    )
+    decision = classify_publication_restart(facts)
+    return {
+        "job_id": facts.job_id,
+        "action": decision.action.value,
+        "reason": decision.reason,
+        "message": decision.message,
+        "nothing_sent_to_github": decision.nothing_sent_to_github,
+        "replay_allowed": decision.replay_allowed,
+        "readback_only": decision.readback_only,
+        "local_commit_state": facts.local_commit_state.value,
+        "remote_intent_state": facts.remote_intent_state.value,
+        "remote_readback_verified": facts.remote_readback_verified,
+        "unresolved_remote_effects": list(facts.unresolved_remote_effects),
+    }
 
 
 def _latest_original_repository_registration(run):

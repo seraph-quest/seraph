@@ -634,3 +634,203 @@ class NativeServiceDispatcher:
                                          reason="cordis_service_cancelled", cancellation_authority_check=recheck)
         return succeeded("tasks.cancel", {"job_ref": job["job_id"], "revision": int(job["revision"]),
                                           "state": job["status"]})
+
+
+_TURN_STEP_ORIGINS = frozenset({
+    "agent-loop.startTurn",
+    "guardian.startTurn",
+    "delegation.startChild",
+    "board-workers.startTurn",
+})
+
+
+@dataclass(frozen=True)
+class NativeTurnStepResult:
+    """Verified outcome of one in-process native turn sequencer step (#1026)."""
+
+    decisions: tuple[str, ...]
+    job_id: str
+    revision: int
+    readback_effect_id: str
+
+
+class NativeTurnSequencer:
+    """In-process turn sequencer for ``NATIVE_PYTHON_RUST`` hosts (#1026).
+
+    Turn step methods stay in ``BLOCKED_METHODS`` for external RPC frames so
+    remote callers can never spoof turn transitions. Under the native Python +
+    Rust composition host, ``agent_turns``, ``guardian_turns`` and
+    ``board_worker_turns`` call this typed helper directly with an already
+    captured ``OriginalServiceInvocation`` witness. It re-verifies the job,
+    lease, fence, deadline, owners, authority, provider readiness and expected
+    decision table, commits the checkpoint receipts and readback effect receipt
+    in one immediate SQLite writer transaction, and transitions the step job
+    under the same ``fencing_token``.
+    """
+
+    def __init__(self, dispatcher: NativeServiceDispatcher | None = None) -> None:
+        self.dispatcher = dispatcher or NativeServiceDispatcher()
+
+    def _validate_host_and_scope(self, host, scope: OriginalServiceInvocation, origin_method: str,
+                                 owner: str, fence: int) -> None:
+        from .native_host import NativeCompositionHost
+        from .ownership import RuntimeCompositionBinding
+
+        if origin_method not in _TURN_STEP_ORIGINS:
+            raise NativeServiceBlocked("native_method_not_in_closure")
+        if type(host) is not NativeCompositionHost:
+            raise NativeServiceBlocked("native_turn_sequencer_requires_native_host")
+        reviewed = getattr(host, "reviewed", None)
+        boot_nonce = getattr(host, "boot_nonce", None)
+        if not getattr(host, "admitting", False) or reviewed is None or boot_nonce is None:
+            raise NativeServiceBlocked("native_turn_host_unavailable")
+        if (type(scope) is not OriginalServiceInvocation
+                or not isinstance(scope.binding, RuntimeCompositionBinding)
+                or not scope.binding.allows(origin_method)
+                or scope.binding.origin_method != origin_method
+                or scope.host_boot_nonce != boot_nonce
+                or scope.witness.get("host_boot_nonce") != boot_nonce
+                or scope.witness.get("package_digest") != reviewed.package_digest
+                or scope.witness.get("host_composition_digest") != reviewed.composition_digest):
+            raise NativeServiceBlocked("native_original_scope_changed")
+        if owner != scope.witness.get("lease_owner") or fence != scope.witness.get("fence"):
+            raise NativeServiceBlocked("native_original_attempt_changed")
+        if scope.deadline_at <= _now_ms():
+            raise NativeServiceBlocked("native_original_deadline_expired")
+
+    def _validate_expected(self, origin_method: str, native_branch: str, candidate: dict,
+                           expected_list: list[str]) -> None:
+        from .agent_turns import DECISION_REFS, expected_decisions, validate_step_candidate
+
+        if not expected_list or any(type(item) is not str or item not in DECISION_REFS for item in expected_list):
+            raise NativeServiceBlocked("native_child_result_mismatch")
+        if origin_method == "agent-loop.startTurn":
+            checked = validate_step_candidate(candidate, coach=native_branch == "coach_turn")
+            if expected_decisions(checked["projection"]) != expected_list:
+                raise NativeServiceBlocked("native_child_result_mismatch")
+            return
+        if origin_method == "delegation.startChild":
+            from .delegation_turns import validate_delegation_candidate
+            checked = validate_delegation_candidate(candidate)
+            if [f"child_admit:{checked['projection']['child_index']}"] != expected_list:
+                raise NativeServiceBlocked("native_child_result_mismatch")
+            return
+        projection = candidate.get("projection")
+        if (candidate.get("schema_version") != 1 or candidate.get("method") != origin_method
+                or type(projection) is not dict or projection.get("kind") != "final_answer"
+                or expected_list != ["settlement"]):
+            raise NativeServiceBlocked("native_child_result_mismatch")
+
+    async def sequence_step(
+        self,
+        *,
+        host,
+        jobs,
+        scope: OriginalServiceInvocation,
+        origin_method: str,
+        candidate: Mapping[str, object],
+        expected: list[str] | tuple[str, ...],
+        effect_type: str,
+        owner: str,
+        fence: int,
+        result_summary: str,
+    ) -> NativeTurnStepResult:
+        from .agent_turns import MAX_TOOL_CALLS, STEP_JOB_KINDS, TurnBlocked, _require_coach_owner
+        from .ownership import RuntimeCompositionBinding, method_dependencies
+        from .worker import domain_provider_unavailable
+
+        self._validate_host_and_scope(host, scope, origin_method, owner, fence)
+        binding_obj = scope.binding
+        if not isinstance(binding_obj, RuntimeCompositionBinding):
+            raise NativeServiceBlocked("native_original_scope_changed")
+        unavailable = domain_provider_unavailable(
+            METHOD_DOMAINS[origin_method],
+            *method_dependencies(
+                origin_method,
+                goal_bound=binding_obj.goal_bound,
+                presets=binding_obj.presets_bound,
+                state=binding_obj.state_bound,
+            ),
+            vector=binding_obj.dependency_vector,
+            boot_nonce=host.boot_nonce,
+        )
+        if unavailable is not None:
+            raise NativeServiceBlocked(unavailable)
+        expected_list = list(expected)
+        candidate_dict = dict(candidate)
+        self._validate_expected(origin_method, binding_obj.native_branch, candidate_dict, expected_list)
+
+        async with jobs._session() as db:
+            await _writer(db)
+            run, binding, _mode = await self.dispatcher.current(db, scope, origin_method)
+            if run.job_kind != STEP_JOB_KINDS.get(binding.native_branch):
+                raise NativeServiceBlocked("native_turn_candidate_not_bound")
+            if binding.native_branch == "coach_turn":
+                try:
+                    await _require_coach_owner(db)
+                except TurnBlocked as exc:
+                    raise NativeServiceBlocked(exc.reason_code) from exc
+            stored_candidate = _run_candidate(run)
+            if stored_candidate != candidate_dict:
+                raise NativeServiceBlocked("native_turn_candidate_invalid")
+            context = read_context(run)
+            if len(context["operations"]) + len(expected_list) > MAX_TOOL_CALLS:
+                raise NativeServiceBlocked("native_checkpoint_reference_not_bound")
+            receipts_raw = run.checkpoint_receipts_json
+            base_revision = int(run.revision or 1)
+            for decision_ref in expected_list:
+                context["operations"].append({"op": "decision", "ref": decision_ref})
+                receipt_ref = "native-turn:" + decision_ref
+                receipt = checkpoint_receipt(
+                    f"{receipt_ref}:{len(context['operations'])}",
+                    {"checkpoint_ref": decision_ref, "revision": base_revision + 1, "no_learning": True},
+                    run.fencing_token,
+                )
+                receipts_raw = _append_receipt(receipts_raw, receipt, key="checkpoint_id")
+            decisions = [item["ref"] for item in context["operations"]]
+            if decisions != expected_list:
+                raise NativeServiceBlocked("native_child_result_mismatch")
+            digest = _digest({"projection": candidate_dict["projection"], "decisions": decisions})
+            now = datetime.now(timezone.utc).isoformat()
+            tag = effect_type.replace("_", "-")
+            readback_id = f"{tag}:" + run.run_identity
+            readback = {
+                "effect_id": readback_id,
+                "receipt_kind": "readback",
+                "effect_type": effect_type,
+                "status": "succeeded",
+                "target_path": f"{tag}:" + digest,
+                "content_sha256": digest,
+                "target_digest": digest,
+                "verified_at": now,
+                "recorded_at": now,
+                "readback_id": f"{tag}-readback:" + run.run_identity,
+                "reconciled": True,
+                "reconciliation_status": "resolved",
+                "fencing_token": run.fencing_token,
+                "details": {"verified": True, "no_learning": True},
+            }
+            revision = await cas_run(
+                db,
+                run,
+                checkpoint_context_json=_canonical(context),
+                checkpoint_receipts_json=receipts_raw,
+                effect_receipts_json=_append_receipt(run.effect_receipts_json, readback, key="effect_id"),
+            )
+            run_identity = run.run_identity
+            await db.commit()
+
+        await jobs.transition_job(
+            run_identity,
+            "succeeded",
+            owner=owner,
+            fencing_token=fence,
+            result={"no_learning": True, "decisions": decisions},
+            result_summary=result_summary,
+        )
+        return NativeTurnStepResult(
+            decisions=tuple(decisions),
+            job_id=run_identity,
+            revision=revision,
+            readback_effect_id=readback_id,
+        )

@@ -64,7 +64,18 @@ MOBILE_SERAPH_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/sessions/search"),
     ("GET", "/api/sessions/{session_id}/messages"),
 )
-PHONE_ALLOWED_ROUTES: tuple[tuple[str, str], ...] = COACH_PHONE_ROUTES + MOBILE_SERAPH_ROUTES
+# Closed set of scoped approval and 2FA/CAPTCHA handoff routes reachable by a
+# paired iPhone over Tailscale HTTPS (#1836). Never grants full operator
+# sessions, vault access, settings mutations, or SESSION_LOW_RISK activation.
+MOBILE_APPROVAL_HANDOFF_ROUTES: tuple[tuple[str, str], ...] = (
+    ("GET", "/api/approvals/pending"),
+    ("POST", "/api/approvals/{approval_id}/decide"),
+    ("GET", "/api/browser/dedicated-profile/handoffs"),
+    ("POST", "/api/browser/dedicated-profile/handoffs/{handoff_id}/resolve"),
+)
+PHONE_ALLOWED_ROUTES: tuple[tuple[str, str], ...] = (
+    COACH_PHONE_ROUTES + MOBILE_SERAPH_ROUTES + MOBILE_APPROVAL_HANDOFF_ROUTES
+)
 PHONE_WS_ROUTES: frozenset[str] = frozenset({"/ws/chat", "/ws/voice"})
 _PARAMETER = {"kind": "(?:morning|evening)"}
 
@@ -365,6 +376,25 @@ def list_coach_phone_pairings(operator: AuthenticatedOperator) -> list[dict]:
     return [_public(entry) for entry in _entries(
         load_extension_state_payload(), operator.principal.principal_id, operator.operator_identity_id,
     )]
+
+
+def list_coach_phone_pairings_for_principal(owner_principal_id: str) -> list[dict]:
+    """Read-only owner-scoped phone pairing summaries for prompt mesh context."""
+    principal_id = str(owner_principal_id or "").strip()
+    if not principal_id:
+        return []
+    payload = load_extension_state_payload()
+    state = extension_state_entry(payload, _EXTENSION, create=False) or {}
+    pairings = state.get("node_pairings")
+    if not isinstance(pairings, dict):
+        return []
+    return [
+        _public(entry)
+        for entry in pairings.values()
+        if isinstance(entry, dict)
+        and entry.get("owner_principal_id") == principal_id
+        and _PAIR_ID.fullmatch(str(entry.get("pairing_id") or ""))
+    ]
 
 
 async def pair_coach_phone(operator: AuthenticatedOperator, label: str) -> dict:

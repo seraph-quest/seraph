@@ -390,6 +390,8 @@ async def recover_repo_repair_source(
                     task_id=open_attempt.task_id if open_attempt is not None else None,
                     attempt_id=open_attempt.attempt_id if open_attempt is not None else None,
                     action=req.action,
+                    source_service=source,
+                    jobs=getattr(source, "jobs", None),
                 )
                 response.headers["Cache-Control"] = "no-store"
                 return receipt.model_dump(mode="json")

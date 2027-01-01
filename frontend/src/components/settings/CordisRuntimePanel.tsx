@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
-import { blockedRuntimeDomains, boardWorkerRuntimeLabel, chatRuntimeLabel, guardianRuntimeLabel, legacyRetirementLabel, lifecycleNeedsAction, lifecycleRuntimeLabel,
+import { blockedRuntimeDomains, boardWorkerRuntimeDiagnosticLabel, boardWorkerRuntimeLabel, chatRuntimeDiagnosticLabel, chatRuntimeLabel, guardianRuntimeDiagnosticLabel, guardianRuntimeLabel, legacyRetirementLabel, lifecycleNeedsAction, lifecycleRuntimeDiagnosticLabel, lifecycleRuntimeLabel,
   lifecycleRuntimeOrUnavailable, normalizeBoardWorkerRuntime, normalizeChatRuntime, normalizeCordisRuntime, normalizeGuardianRuntime,
   normalizeLegacyRetirement, normalizeRuntimeDomains } from "../../lib/cordisRuntime";
 import { adapterLabel, normalizeAdapterRuntime } from "../../lib/adapterRuntime";
@@ -158,28 +158,19 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
     if (result) { setSnapshot(result); setError(null); }
     else setError("Cordis runtime metadata is unavailable. Last confirmed state remains visible; refresh after restoring the host. Artifact settings remain usable.");
   }, [managed, metadata]);
-  return <section aria-label="Cordis runtime host" className="mb-3 rounded border border-retro-text/10 p-2 text-[10px]">
-    <div className="flex items-center justify-between gap-2"><h3>Cordis runtime host</h3><button type="button" disabled={busy} onClick={() => void refresh()}>{busy ? "Checking host…" : "Refresh Cordis host"}</button></div>
-    <p>This lifecycle host reports composition and cleanup. Chat runs on the agent loop its owner row names.</p>
+  return <section aria-label="Runtime health" className="mb-3 rounded border border-retro-text/10 p-2 text-[10px]">
+    <div className="flex items-center justify-between gap-2"><h3>Runtime health</h3><button type="button" disabled={busy} onClick={() => void refresh()}>{busy ? "Checking…" : "Refresh status"}</button></div>
+    <p>Summary of Seraph&apos;s background services and scheduled work.</p>
     {chat && <p role="status" aria-label="Chat agent loop">{chatRuntimeLabel(chat)}</p>}
     {chat?.loop === "blocked" && chat.recovery && <p role="status">Chat fix: {chat.recovery}</p>}
-    {retirementText && <p role="status" aria-label="Legacy owner retirement">{retirementText}</p>}
-    {chat && chat.owner_epoch !== null && (chat.owner_kind === "cordis"
-      ? legacyTarget && <button type="button" disabled={moving} onClick={() => void moveChat("legacy")}>Roll chat back to legacy</button>
-      : chat.owner_kind === "legacy" && <button type="button" disabled={moving} onClick={() => void moveChat("cordis")}>Cut chat over to Cordis</button>)}
-    {legacyTarget && cordisInterfaces.length > 0 && <button type="button" disabled={moving} onClick={() => void rollInterfacesBack()}>Roll interfaces back to legacy</button>}
-    {pendingDelegation && <button type="button" disabled={moving} onClick={() => void cutDelegationOver()}>Cut delegation over to Cordis</button>}
-    {moveError && <p role="status" className="text-yellow-400">{moveError}</p>}
     {guardian && <p role="status" aria-label="Guardian loop">{guardianRuntimeLabel(guardian)}</p>}
-    {guardian?.loop === "blocked" && guardian.recovery && <p role="status">Guardian fix: {guardian.recovery}</p>}
+    {guardian?.loop === "blocked" && guardian.recovery && <p role="status">Scheduled work fix: {guardian.recovery}</p>}
     {boardWorkers && <p role="status" aria-label="Task draft loop">{boardWorkerRuntimeLabel(boardWorkers)}</p>}
     {boardWorkers?.loop === "blocked" && boardWorkers.recovery && <p role="status">Task draft fix: {boardWorkers.recovery}</p>}
-    {lifecycle.length > 0 && <ul aria-label="Scheduler and dispatch lifecycle">
+    {lifecycle.length > 0 && <ul aria-label="Background service summary">
       {lifecycle.map(item => <li key={item.domain}>
         <span role="status">{lifecycleRuntimeLabel(item)}</span>
         {lifecycleNeedsAction(item) && item.recovery && <span> · fix: {item.recovery}</span>}
-        {item.last_transition && <span> · last transition {item.last_transition.status} → {item.last_transition.target}{item.last_transition.reason ? ` (${item.last_transition.reason})` : ""}</span>}
-        {item.blocked_jobs.length > 0 && <span> · blocked jobs: {item.blocked_jobs.map(job => `${job.job_id} (${job.reason})`).join(", ")}</span>}
       </li>)}
     </ul>}
     {adapters?.managed && adapters.adapters.some(item => item.state !== "active") && <ul aria-label="Optional adapters not running">
@@ -187,21 +178,58 @@ export function CordisRuntimePanel({ metadata, managed = false }: { metadata?: u
         <span role="status">{adapterLabel(item)}</span>{item.recovery && <span> · fix: {item.recovery}</span>}
       </li>)}
     </ul>}
-    {adapters?.degraded && <p role="status">Optional adapters are degraded; chat, goals, tasks and settings keep working.</p>}
-    {blockedRuntimeDomains(domains).length > 0 && <ul aria-label="Runtime domains needing action">
-      {blockedRuntimeDomains(domains).map(item => <li key={item.domain}>{item.domain}: {item.state}{item.reason ? ` · ${item.reason}` : ""}{item.recovery ? ` · fix: ${item.recovery}` : ""}</li>)}
-    </ul>}
+    {adapters?.degraded && <p role="status">Some optional connections are paused; chat, goals, tasks, and settings keep working.</p>}
     {error && <p role="status" className="text-yellow-400">{error}</p>}
     {!snapshot && <p role="status">{busy ? "Loading host state…" : "Host state unavailable"}</p>}
-    {snapshot && <>
-      <p role="status">{error ? "Host readiness unknown · stale metadata" : `${snapshot.state}${snapshot.reason ? ` · ${snapshot.reason}` : ""}`}</p>
-      <p>Readiness: {error ? "unknown" : snapshot.readiness.state} · last verified: {snapshot.readiness.checked_at === null ? "unavailable" : new Date(snapshot.readiness.checked_at).toISOString()}</p>
-      <p>Profile: {snapshot.profile_id ?? "none"} · Cordis {snapshot.cordis_version} · Node {snapshot.node_version ?? "unavailable"}</p>
-      <p>Composition: {snapshot.composition_digest ?? "unavailable"}</p><p>Package: {snapshot.package_digest ?? "unavailable"}</p>
-      <ul>{snapshot.plugins.map(p => <li key={p.id}>{p.id}: {error ? "unknown · stale metadata" : `${p.state}${p.reason ? ` · ${p.reason}` : ""}`}</li>)}</ul>
-      <p>Cleanup: {snapshot.cleanup.state} · process {snapshot.cleanup.process_reaped ? "reaped" : "unconfirmed"} · resources {snapshot.cleanup.resources_remaining ?? "unknown"} · Cordis disposal {snapshot.cleanup.cordis_disposal}</p>
-      {!error && snapshot.state !== "ready" && snapshot.recovery && <p role="status">Fix: {snapshot.recovery}</p>}
-      {(error || snapshot.state !== "ready") && <p>Dependent work stays blocked until mandatory services are ready. Restore the reviewed host build and supported Node profile, then refresh. Unknown cleanup requires reconciliation before restart.</p>}
-    </>}
+    {(() => {
+      const blockedCount = blockedRuntimeDomains(domains).length;
+      const cleanupNeedsAttention = snapshot !== null && (snapshot.cleanup.state === "unknown" || snapshot.cleanup.state === "pending");
+      const hostNotReady = snapshot !== null && snapshot.state !== "ready";
+      if (!error && blockedCount === 0 && !hostNotReady && !cleanupNeedsAttention) return null;
+      const parts: string[] = [];
+      if (hostNotReady) parts.push("Some background services are not ready yet.");
+      if (blockedCount > 0) parts.push(`${blockedCount} background component${blockedCount === 1 ? "" : "s"} need${blockedCount === 1 ? "s" : ""} attention.`);
+      if (cleanupNeedsAttention) parts.push("A previous shutdown is still waiting for cleanup confirmation.");
+      if (error) parts.push("Showing last confirmed status.");
+      return <p role="status" data-testid="runtime-warning-summary" className="text-yellow-400">{parts.join(" ")} Open Advanced diagnostics for details.</p>;
+    })()}
+    {snapshot && !error && snapshot.state !== "ready" && snapshot.recovery && <p role="status">Fix: {snapshot.recovery}</p>}
+    <details className="mt-2" data-testid="advanced-diagnostics">
+      <summary className="cursor-pointer">Advanced diagnostics</summary>
+      <div className="mt-2 space-y-1">
+        <div className="flex items-center justify-between gap-2"><span>Cordis runtime host</span><button type="button" disabled={busy} onClick={() => void refresh()}>{busy ? "Checking host…" : "Refresh Cordis host"}</button></div>
+        <p>This lifecycle host reports composition and cleanup. Chat runs on the agent loop its owner row names.</p>
+        {chat && <p role="status">{chatRuntimeDiagnosticLabel(chat)}</p>}
+        {retirementText && <p role="status" aria-label="Legacy owner retirement">{retirementText}</p>}
+        {chat && chat.owner_epoch !== null && (chat.owner_kind === "cordis"
+          ? legacyTarget && <button type="button" disabled={moving} onClick={() => void moveChat("legacy")}>Roll chat back to legacy</button>
+          : chat.owner_kind === "legacy" && <button type="button" disabled={moving} onClick={() => void moveChat("cordis")}>Cut chat over to Cordis</button>)}
+        {legacyTarget && cordisInterfaces.length > 0 && <button type="button" disabled={moving} onClick={() => void rollInterfacesBack()}>Roll interfaces back to legacy</button>}
+        {pendingDelegation && <button type="button" disabled={moving} onClick={() => void cutDelegationOver()}>Cut delegation over to Cordis</button>}
+        {moveError && <p role="status" className="text-yellow-400">{moveError}</p>}
+        {guardian && <p role="status">{guardianRuntimeDiagnosticLabel(guardian)}</p>}
+        {boardWorkers && <p role="status">{boardWorkerRuntimeDiagnosticLabel(boardWorkers)}</p>}
+        {lifecycle.length > 0 && <ul aria-label="Scheduler and dispatch lifecycle">
+          {lifecycle.map(item => <li key={item.domain}>
+            <span role="status">{lifecycleRuntimeDiagnosticLabel(item)}</span>
+            {lifecycleNeedsAction(item) && item.recovery && <span> · fix: {item.recovery}</span>}
+            {item.last_transition && <span> · last transition {item.last_transition.status} → {item.last_transition.target}{item.last_transition.reason ? ` (${item.last_transition.reason})` : ""}</span>}
+            {item.blocked_jobs.length > 0 && <span> · blocked jobs: {item.blocked_jobs.map(job => `${job.job_id} (${job.reason})`).join(", ")}</span>}
+          </li>)}
+        </ul>}
+        {blockedRuntimeDomains(domains).length > 0 && <ul aria-label="Runtime domains needing action">
+          {blockedRuntimeDomains(domains).map(item => <li key={item.domain}>{item.domain}: {item.state}{item.reason ? ` · ${item.reason}` : ""}{item.recovery ? ` · fix: ${item.recovery}` : ""}</li>)}
+        </ul>}
+        {snapshot && <>
+          <p role="status">{error ? "Host readiness unknown · stale metadata" : `${snapshot.state}${snapshot.reason ? ` · ${snapshot.reason}` : ""}`}</p>
+          <p>Readiness: {error ? "unknown" : snapshot.readiness.state} · last verified: {snapshot.readiness.checked_at === null ? "unavailable" : new Date(snapshot.readiness.checked_at).toISOString()}</p>
+          <p>Profile: {snapshot.profile_id ?? "none"} · Cordis {snapshot.cordis_version} · Node {snapshot.node_version ?? "unavailable"}</p>
+          <p>Composition: {snapshot.composition_digest ?? "unavailable"}</p><p>Package: {snapshot.package_digest ?? "unavailable"}</p>
+          <ul>{snapshot.plugins.map(p => <li key={p.id}>{p.id}: {error ? "unknown · stale metadata" : `${p.state}${p.reason ? ` · ${p.reason}` : ""}`}</li>)}</ul>
+          <p>Cleanup: {snapshot.cleanup.state} · process {snapshot.cleanup.process_reaped ? "reaped" : "unconfirmed"} · resources {snapshot.cleanup.resources_remaining ?? "unknown"} · Cordis disposal {snapshot.cleanup.cordis_disposal}</p>
+          {(error || snapshot.state !== "ready") && <p>Dependent work stays blocked until mandatory services are ready. Restore the reviewed host build and supported Node profile, then refresh. Unknown cleanup requires reconciliation before restart.</p>}
+        </>}
+      </div>
+    </details>
   </section>;
 }

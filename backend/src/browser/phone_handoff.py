@@ -444,6 +444,17 @@ def _prune_records(records: dict[str, BrowserPhoneHandoffRecord]) -> list[Browse
     return kept_terminal + pending
 
 
+def _caller_phone_pairing_id(owner: AuthenticatedOperator) -> str | None:
+    """Return the bound pairing_id for a ``CoachPhoneOperator`` (``""`` if malformed), else ``None``."""
+    from src.auth.coach_phone import CoachPhoneOperator
+
+    if not isinstance(owner, CoachPhoneOperator):
+        return None
+    proof = getattr(owner, "_phone_proof", None)
+    pairing_id = getattr(proof, "pairing_id", None) if proof is not None else None
+    return pairing_id.strip() if isinstance(pairing_id, str) and pairing_id.strip() else ""
+
+
 class BrowserPhoneHandoffService:
     """Owner-scoped coordinator for pausing dedicated browser sessions and handing off 2FA/CAPTCHA to paired phone."""
 
@@ -825,15 +836,22 @@ class BrowserPhoneHandoffService:
         """List owner-scoped handoffs, lazily expiring any stale pending challenges."""
         owner_principal_id = owner.principal.principal_id
         owner_session_id = owner.session_id
+        caller_pairing_id = _caller_phone_pairing_id(owner)
         key = _owner_key(owner_principal_id, owner_session_id)
         with self._sync_lock(key):
+            if caller_pairing_id == "":
+                return []
             now = get_clock().now(timezone.utc)
             records = self._load_owner_handoffs(owner_principal_id, owner_session_id)
             records = self._expire_stale_pending(owner_principal_id, owner_session_id, records, now=now)
             items = [
                 rec
                 for rec in records.values()
-                if include_resolved or rec.status is HandoffStatus.PENDING_OPERATOR
+                if (include_resolved or rec.status is HandoffStatus.PENDING_OPERATOR)
+                and (
+                    caller_pairing_id is None
+                    or hmac.compare_digest(rec.phone_pairing_id, caller_pairing_id)
+                )
             ]
             items.sort(key=lambda r: r.created_at, reverse=True)
             return [rec.to_public_dict() for rec in items]
@@ -855,17 +873,24 @@ class BrowserPhoneHandoffService:
 
         owner_principal_id = owner.principal.principal_id
         owner_session_id = owner.session_id
+        caller_pairing_id = _caller_phone_pairing_id(owner)
         key = _owner_key(owner_principal_id, owner_session_id)
 
         with self._sync_lock(key):
+            if caller_pairing_id == "":
+                raise BrowserPhoneHandoffError("browser_handoff_not_found", status_code=404)
             records = self._load_owner_handoffs(owner_principal_id, owner_session_id)
             record = records.get(handoff_id)
             if (
                 record is None
                 or record.owner_principal_id != owner_principal_id
                 or record.owner_session_id != owner_session_id
+                or (
+                    caller_pairing_id is not None
+                    and not hmac.compare_digest(record.phone_pairing_id, caller_pairing_id)
+                )
             ):
-                # Never disclose whether another operator owns this handoff ID.
+                # Never disclose whether another operator or paired phone owns this handoff ID.
                 raise BrowserPhoneHandoffError("browser_handoff_not_found", status_code=404)
 
             if record.status is HandoffStatus.EXPIRED:

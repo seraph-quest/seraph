@@ -313,8 +313,8 @@ function riskTierBadgeTone(card: DossierActionCardItem): BadgeTone {
 
 function riskTierLabel(card: DossierActionCardItem): string {
   return isCardSessionLowRiskEligible(card)
-    ? "SESSION_LOW_RISK"
-    : "Exact-Digest Approval Required";
+    ? "Local draft only"
+    : "Needs your approval";
 }
 
 export function ResearchRoutinesPanel({ bridge, onOpenSettings }: ResearchRoutinesPanelProps) {
@@ -666,7 +666,7 @@ export function ResearchRoutinesPanel({ bridge, onOpenSettings }: ResearchRoutin
         const record = (await resp.json()) as { draft_id?: string };
         const draftId = record?.draft_id || "saved";
         setSavedDraftByCardId((prev) => ({ ...prev, [card.card_id]: draftId }));
-        setNotice(`Saved local unsent draft (${draftId}) under SESSION_LOW_RISK.`);
+        setNotice(`Saved local unsent draft (${draftId}). Nothing was sent.`);
       } catch (err) {
         if (mountedRef.current) {
           setError(humanizeError(err instanceof Error ? err.message : String(err)).summary);
@@ -984,28 +984,42 @@ export function ResearchRoutinesPanel({ bridge, onOpenSettings }: ResearchRoutin
                             </div>
                             <div className="px-muted">{card.summary}</div>
                             {isLocalDraft ? (
-                              <div className="px-row-gap">
-                                <PixelButton
-                                  variant={ButtonVariant.Secondary}
-                                  disabled={busyKey !== null || Boolean(savedDraftId)}
-                                  onClick={() => void handleSaveLocalDraft(card)}
-                                >
-                                  <span>
-                                    {savedDraftId
-                                      ? `Saved Draft (${savedDraftId})`
-                                      : busyKey === `draft:${card.card_id}`
-                                        ? "Saving Draft…"
-                                        : "Save Local Unsent Draft"}
-                                  </span>
-                                </PixelButton>
+                              <div className="px-sidebar-stack">
+                                <div className="px-row-gap">
+                                  <PixelButton
+                                    variant={ButtonVariant.Secondary}
+                                    disabled={busyKey !== null || Boolean(savedDraftId)}
+                                    onClick={() => void handleSaveLocalDraft(card)}
+                                  >
+                                    <span>
+                                      {savedDraftId
+                                        ? `Saved Draft (${savedDraftId})`
+                                        : busyKey === `draft:${card.card_id}`
+                                          ? "Saving Draft…"
+                                          : "Save Local Unsent Draft"}
+                                    </span>
+                                  </PixelButton>
+                                </div>
+                                <details className="px-muted">
+                                  <summary style={{ cursor: "pointer" }}>Advanced details</summary>
+                                  <span>Policy tier: SESSION_LOW_RISK (local unsent draft only).</span>
+                                </details>
                               </div>
                             ) : isBoundedNoteAppend ? (
                               <div className="px-muted" data-testid={`card-governance-note-${card.card_id}`}>
-                                Governance: eligible for bounded local note append under SESSION_LOW_RISK.
+                                Can append to your configured local notes folder without sending anything out.
+                                <details>
+                                  <summary style={{ cursor: "pointer" }}>Advanced details</summary>
+                                  <span>Policy tier: SESSION_LOW_RISK (bounded local note append).</span>
+                                </details>
                               </div>
                             ) : (
                               <div className="px-muted" data-testid={`card-governance-note-${card.card_id}`}>
-                                Governance: exact-digest operator approval required before any external write.
+                                Waits for your explicit approval before making any external change.
+                                <details>
+                                  <summary style={{ cursor: "pointer" }}>Advanced details</summary>
+                                  <span>Policy tier: exact-digest operator approval required.</span>
+                                </details>
                               </div>
                             )}
                           </li>

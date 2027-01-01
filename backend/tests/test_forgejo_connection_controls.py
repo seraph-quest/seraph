@@ -226,3 +226,94 @@ async def test_actual_auth_vault_connection_cas_without_provider_contact(account
             assert revoked.json()["read_consent_revision"] == 1
             assert revoked.json()["reviewed_form_profile_ids"]==[]
             assert revoked.json()["form_profiles_revision"]==profile_revision+1
+
+
+@pytest.mark.asyncio
+async def test_forgejo_write_only_token_setup_never_echoes_secret(accounting_db, monkeypatch, caplog):
+    from src.api import auth, forgejo
+    from src.audit import runtime as audit_runtime
+
+    root, _db_engine, _factory = accounting_db
+    os.chmod(root, 0o700)
+    monkeypatch.setattr(settings, "operator_auth_allow_unauthenticated_tests", False)
+    monkeypatch.setattr(settings, "operator_auth_secret", "forgejo-test-root")
+    monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
+    monkeypatch.setattr(settings, "operator_auth_allowed_hosts", "test,localhost,127.0.0.1")
+    monkeypatch.setattr(settings, "operator_auth_allowed_origins", "http://localhost:3001")
+    monkeypatch.setattr(settings, "operator_auth_cookie_secure", False)
+    auth._reset_login_throttle_for_tests()
+
+    audit_events: list[dict] = []
+    real_log = audit_runtime.log_integration_event
+    async def capture_audit(*args, **kwargs):
+        audit_events.append({"args": args, "kwargs": kwargs})
+        return await real_log(*args, **kwargs)
+    monkeypatch.setattr(audit_runtime, "log_integration_event", capture_audit)
+
+    secret_token = "fj-write-only-secret-token-987654"
+    app = FastAPI()
+    app.add_middleware(OperatorAuthMiddleware)
+    app.include_router(auth.router, prefix="/api/auth")
+    app.include_router(forgejo.router, prefix="/api")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"origin": "http://localhost:3001"},
+    ) as client:
+        assert (await client.post("/api/auth/login", json={"password": "forgejo-test-root"})).status_code == 200
+
+        # Mixing vault_key and direct token fails closed.
+        mixed = await client.put(
+            "/api/capabilities/forgejo/connection",
+            json={"vault_key": "k", "user_name": "alice", "token": secret_token, "expected_revision": 0},
+        )
+        assert mixed.status_code == 422
+        assert secret_token not in mixed.text
+
+        # Missing user_name fails closed.
+        missing_user = await client.put(
+            "/api/capabilities/forgejo/connection",
+            json={"token": secret_token, "expected_revision": 0},
+        )
+        assert missing_user.status_code == 422
+        assert secret_token not in missing_user.text
+
+        # Valid write-only token stores encrypted credential without echoing secret.
+        caplog.clear()
+        saved = await client.put(
+            "/api/capabilities/forgejo/connection",
+            json={"user_name": "alice", "token": secret_token, "expected_revision": 0},
+        )
+        assert saved.status_code == 200, saved.text
+        assert saved.headers.get("cache-control") == "no-store"
+        assert saved.json()["configured"] is True
+        assert saved.json()["state"] == "configured"
+        assert secret_token not in saved.text
+
+        # Zero staging Vault rows should exist (only the canonical forgejo.credentials.<id>.<rev> row).
+        from sqlmodel import select
+        from src.db.models import Secret
+        async with _factory.accounting_sessions() as db:
+            secret_keys = [row.key for row in (await db.execute(select(Secret))).scalars().all()]
+        assert not any(key.startswith("forgejo.input.") for key in secret_keys)
+        assert len([key for key in secret_keys if key.startswith("forgejo.credentials.")]) == 1
+
+        # Stale expected_revision fails 409 without overwriting Vault or echoing the token.
+        stale = await client.put(
+            "/api/capabilities/forgejo/connection",
+            json={"user_name": "alice", "token": "another-secret-token-12345", "expected_revision": 99},
+        )
+        assert stale.status_code == 409
+        assert stale.headers.get("cache-control") == "no-store"
+        assert "another-secret-token-12345" not in stale.text
+        async with _factory.accounting_sessions() as db:
+            secret_keys_after = [row.key for row in (await db.execute(select(Secret))).scalars().all()]
+        assert secret_keys_after == secret_keys
+
+        fetched = await client.get("/api/capabilities/forgejo/connection")
+        assert fetched.status_code == 200
+        assert fetched.json()["configured"] is True
+        assert secret_token not in fetched.text
+        assert secret_token not in caplog.text
+        assert secret_token not in repr(audit_events)

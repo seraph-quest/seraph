@@ -40,36 +40,42 @@ export function normalizeCordisRuntime(value: unknown): CordisRuntimeSnapshot | 
       resources_remaining: value.cleanup.resources_remaining as number | null, cordis_disposal: value.cleanup.cordis_disposal as CordisRuntimeSnapshot["cleanup"]["cordis_disposal"] } };
 }
 
-/** Which agent loop chat runs on (#1019): never inferred, only the server's owner row. */
+/** Which agent loop chat runs on (#1019/#1026): never inferred, only the server's owner row. */
 export interface ChatRuntimeStatus {
-  loop: "cordis.agent-loop.v1" | "legacy.smolagents" | "blocked";
+  loop: "native.agent-loop.v1" | "cordis.agent-loop.v1" | "legacy.smolagents" | "blocked";
   route: string; owner_epoch: number | null; reason: string | null; recovery: string | null;
-  owner_kind: "legacy" | "cordis" | null;
+  owner_kind: "legacy" | "cordis" | "native" | null;
 }
 export function normalizeChatRuntime(value: unknown): ChatRuntimeStatus | null {
-  if (!record(value) || !["cordis.agent-loop.v1", "legacy.smolagents", "blocked"].includes(String(value.loop))
+  if (!record(value) || !["native.agent-loop.v1", "cordis.agent-loop.v1", "legacy.smolagents", "blocked"].includes(String(value.loop))
     || typeof value.route !== "string" || value.route.length > 64
     || !(value.owner_epoch === null || (Number.isSafeInteger(value.owner_epoch) && Number(value.owner_epoch) >= 1))
     || !nullableText(value.reason) || !recoveryText(value.recovery)
     || (value.loop === "blocked") !== (value.reason !== null)
-    || !(value.owner_kind === undefined || value.owner_kind === null || value.owner_kind === "legacy" || value.owner_kind === "cordis")) return null;
+    || !(value.owner_kind === undefined || value.owner_kind === null || value.owner_kind === "legacy" || value.owner_kind === "cordis" || value.owner_kind === "native")) return null;
   return { loop: value.loop as ChatRuntimeStatus["loop"], route: value.route, owner_epoch: value.owner_epoch as number | null,
     reason: value.reason as string | null, recovery: value.recovery as string | null,
     owner_kind: (value.owner_kind ?? null) as ChatRuntimeStatus["owner_kind"] };
 }
 export function chatRuntimeLabel(status: ChatRuntimeStatus): string {
+  if (status.loop === "blocked") return "Chat: Paused";
+  return "Chat: Running";
+}
+export function chatRuntimeDiagnosticLabel(status: ChatRuntimeStatus): string {
   if (status.loop === "blocked") return `Chat blocked · ${status.reason}`;
-  const loop = status.loop === "cordis.agent-loop.v1" ? "Cordis agent loop" : "legacy agent loop";
+  const loop = status.loop === "native.agent-loop.v1"
+    ? "Native agent loop"
+    : status.loop === "cordis.agent-loop.v1" ? "Cordis agent loop" : "legacy agent loop";
   return `Chat: ${loop} (${status.loop}) · route ${status.route}${status.owner_epoch === null ? "" : ` · owner epoch ${status.owner_epoch}`}`;
 }
 
-/** Which path scheduled guardian work takes (#1020): the server's guardian owner row, never inferred. */
+/** Which path scheduled guardian work takes (#1020/#1026): the server's guardian owner row, never inferred. */
 export interface GuardianRuntimeStatus {
-  loop: "cordis.guardian.v1" | "legacy.guardian" | "blocked";
+  loop: "native.guardian.v1" | "cordis.guardian.v1" | "legacy.guardian" | "blocked";
   owner_epoch: number | null; reason: string | null; recovery: string | null;
 }
 export function normalizeGuardianRuntime(value: unknown): GuardianRuntimeStatus | null {
-  if (!record(value) || !["cordis.guardian.v1", "legacy.guardian", "blocked"].includes(String(value.loop))
+  if (!record(value) || !["native.guardian.v1", "cordis.guardian.v1", "legacy.guardian", "blocked"].includes(String(value.loop))
     || !(value.owner_epoch === null || (Number.isSafeInteger(value.owner_epoch) && Number(value.owner_epoch) >= 1))
     || !nullableText(value.reason) || !recoveryText(value.recovery)
     || (value.loop === "blocked") !== (value.reason !== null)) return null;
@@ -77,18 +83,24 @@ export function normalizeGuardianRuntime(value: unknown): GuardianRuntimeStatus 
     reason: value.reason as string | null, recovery: value.recovery as string | null };
 }
 export function guardianRuntimeLabel(status: GuardianRuntimeStatus): string {
+  if (status.loop === "blocked") return "Scheduled work: Paused";
+  return "Scheduled work: Ready";
+}
+export function guardianRuntimeDiagnosticLabel(status: GuardianRuntimeStatus): string {
   if (status.loop === "blocked") return `Scheduled guardian work blocked · ${status.reason}`;
-  const loop = status.loop === "cordis.guardian.v1" ? "Cordis guardian loop" : "legacy guardian path";
+  const loop = status.loop === "native.guardian.v1"
+    ? "Native guardian loop"
+    : status.loop === "cordis.guardian.v1" ? "Cordis guardian loop" : "legacy guardian path";
   return `Scheduled guardian work: ${loop} (${status.loop})${status.owner_epoch === null ? "" : ` · owner epoch ${status.owner_epoch}`}`;
 }
 
-/** Which path WorkBoard mail and meeting drafts take (#1144): the server's board-workers owner row, never inferred. */
+/** Which path WorkBoard mail and meeting drafts take (#1144/#1026): the server's board-workers owner row, never inferred. */
 export interface BoardWorkerRuntimeStatus {
-  loop: "cordis.board-workers.v1" | "legacy.board-workers" | "blocked";
+  loop: "native.board-workers.v1" | "cordis.board-workers.v1" | "legacy.board-workers" | "blocked";
   owner_epoch: number | null; reason: string | null; recovery: string | null;
 }
 export function normalizeBoardWorkerRuntime(value: unknown): BoardWorkerRuntimeStatus | null {
-  if (!record(value) || !["cordis.board-workers.v1", "legacy.board-workers", "blocked"].includes(String(value.loop))
+  if (!record(value) || !["native.board-workers.v1", "cordis.board-workers.v1", "legacy.board-workers", "blocked"].includes(String(value.loop))
     || !(value.owner_epoch === null || (Number.isSafeInteger(value.owner_epoch) && Number(value.owner_epoch) >= 1))
     || !nullableText(value.reason) || !recoveryText(value.recovery)
     || (value.loop === "blocked") !== (value.reason !== null)) return null;
@@ -96,8 +108,14 @@ export function normalizeBoardWorkerRuntime(value: unknown): BoardWorkerRuntimeS
     reason: value.reason as string | null, recovery: value.recovery as string | null };
 }
 export function boardWorkerRuntimeLabel(status: BoardWorkerRuntimeStatus): string {
+  if (status.loop === "blocked") return "Task drafts: Paused";
+  return "Task drafts: Ready";
+}
+export function boardWorkerRuntimeDiagnosticLabel(status: BoardWorkerRuntimeStatus): string {
   if (status.loop === "blocked") return `Task drafts blocked · ${status.reason}`;
-  const loop = status.loop === "cordis.board-workers.v1" ? "Cordis board-workers loop" : "legacy draft path";
+  const loop = status.loop === "native.board-workers.v1"
+    ? "Native board-workers loop"
+    : status.loop === "cordis.board-workers.v1" ? "Cordis board-workers loop" : "legacy draft path";
   return `Task drafts: ${loop} (${status.loop})${status.owner_epoch === null ? "" : ` · owner epoch ${status.owner_epoch}`}`;
 }
 
@@ -187,6 +205,14 @@ export function normalizeLifecycleRuntime(value: unknown): LifecycleRuntimeStatu
     transition: (value.transition ?? null) as string | null, last_transition: lastTransition, blocked_jobs: blockedJobs };
 }
 export function lifecycleRuntimeLabel(status: LifecycleRuntimeStatus): string {
+  const name = status.domain === "seraph.scheduler.v1" ? "Scheduled work" : "Task dispatch";
+  if (status.state === "active") return `${name}: Ready`;
+  if (status.state === "disabled") return `${name}: Off`;
+  if (status.state === "blocked") return `${name}: Needs attention`;
+  if (status.state === "unavailable") return `${name}: Unavailable`;
+  return `${name}: ${status.state}`;
+}
+export function lifecycleRuntimeDiagnosticLabel(status: LifecycleRuntimeStatus): string {
   const name = status.domain === "seraph.scheduler.v1" ? "Scheduled work" : "Task dispatch";
   const owner = status.owner === null ? "" : ` · ${status.owner} owner${status.owner_epoch === null ? "" : ` epoch ${status.owner_epoch}`}`;
   const transition = status.transition ? ` · transition: ${status.transition}` : "";

@@ -86,24 +86,24 @@ export function OperatorOwnershipRecovery({ session, onSessionChanged }: {
   return <div className="border-b border-white/10 px-4 py-2 text-xs">
     <button type="button" onClick={() => setOpen(!open)} aria-expanded={open}>Operator ownership and recovery</button>
     {open && <section aria-label="Operator ownership and recovery" className="mt-3 max-w-3xl space-y-3">
-      <p>Private ownership proof keeps enrolled records discoverable after a new login. Recovery restores selected reads; previous approvals, source consents and queued work stay blocked.</p>
+      <p>Linking this browser keeps your saved work findable after you sign in again. Recovery restores read-only views of selected items; previous approvals, connected source permissions, and queued tasks stay paused until you approve them again.</p>
       {!session.operator_identity_id ? <>
-        <p>Earlier unproved scopes remain private. Enroll this authenticated scope before logging out to preserve its future recovery.</p>
+        <p>Earlier unlinked items stay private. Set up recovery before signing out so you can find future work on another browser or device.</p>
         <button type="button" disabled={busy} onClick={() => void act(async () => {
           const payload = await ownershipRequest("enroll", {});
           setCode(String(payload.recovery_code));
           await onSessionChanged();
-          setMessage("This scope is enrolled. Save the one-time code for recovery on another device.");
+          setMessage("Account recovery is set up. Save the one-time code to sign in from another device.");
         })}>Enroll this authenticated scope</button>
       </> : <>
         <button type="button" disabled={busy} onClick={() => void act(loadInventory)}>Review privately recoverable records</button>
         <button type="button" disabled={busy} className="ml-3" onClick={() => void act(async () => {
           const payload = await ownershipRequest("recovery-code", {});
           setCode(String(payload.recovery_code));
-          setMessage("Previous unused recovery codes were revoked. Save this replacement once.");
+          setMessage("Previous unused recovery codes were disabled. Save this new code somewhere private.");
         })}>Replace one-time recovery code</button>
         {inventory && <>
-          {inventory.records.length === 0 && <p>No proved earlier records are available. Missing legacy ownership proof remains blocked.</p>}
+          {inventory.records.length === 0 && <p>No earlier linked items were found for this account.</p>}
           {inventory.truncated && <p>Inventory is bounded. Narrow selections to at most 50 records.</p>}
           <ul>{inventory.records.map((record) => <li key={`${record.kind}:${record.record_id}`}>
             <label><input type="checkbox" checked={selected.some(item => item.kind === record.kind && item.record_id === record.record_id)} disabled={busy} onChange={(event) => {

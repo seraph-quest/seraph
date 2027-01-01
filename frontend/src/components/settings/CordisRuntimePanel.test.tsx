@@ -139,10 +139,15 @@ it("shows a blocked guardian loop and every non-ready runtime domain with its fi
   vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot, guardian_runtime, runtime_domains }));
   render(<CordisRuntimePanel />);
   expect(await screen.findByText("Scheduled guardian work blocked · cordis_host_unavailable")).toBeInTheDocument();
-  expect(screen.getByText(`Guardian fix: ${recovery}`)).toBeInTheDocument();
+  expect(screen.getByText(`Scheduled work fix: ${recovery}`)).toBeInTheDocument();
   const pending = screen.getByRole("list", { name: "Runtime domains needing action" });
   expect(pending).toHaveTextContent("seraph.agent-presets.v1: missing · composition_dependency_missing · fix: Restart Seraph to seed the runtime inventory.");
   expect(pending).not.toHaveTextContent("seraph.agent-loop.v1");
+  const details = screen.getByTestId("advanced-diagnostics") as HTMLDetailsElement;
+  expect(details.open).toBe(false);
+  const warning = screen.getByTestId("runtime-warning-summary");
+  expect(details.contains(warning)).toBe(false);
+  expect(warning).toHaveTextContent(/1 background component needs attention/i);
   expect(normalizeGuardianRuntime({ loop: "blocked", owner_epoch: 2, reason: null, recovery: null })).toBeNull();
   expect(normalizeRuntimeDomains([{ domain: "x", owner_kind: "root", epoch: 1, state: "ready", reason: null, recovery: null }])).toEqual([]);
   expect(normalizeRuntimeDomains([{ domain: "seraph.coach.v1", owner_kind: "native", epoch: 2, state: "ready", reason: null, recovery: null }]))
@@ -337,7 +342,7 @@ it("lists optional adapters that are not running with their fix, without blockin
   expect(list).toHaveTextContent("fix: Start the Cordis runtime or roll the domain back.");
   expect(list).toHaveTextContent("Telegram channel: inactive · adapter_consent_missing");
   expect(list).not.toHaveTextContent("Screenshot-folder");
-  expect(screen.getByText(/Optional adapters are degraded; chat, goals, tasks and settings keep working/)).toBeInTheDocument();
+  expect(screen.getByText(/Some optional connections are paused; chat, goals, tasks, and settings keep working/)).toBeInTheDocument();
   expect(screen.getByText("blocked · node_unsupported")).toBeInTheDocument();
 });
 it("shows no adapter list when every optional adapter is active or the status is malformed", async () => {
@@ -398,4 +403,17 @@ it("drops a malformed legacy retirement status instead of guessing (#1211)", asy
   expect(normalizeLegacyRetirement({ state: "gone", reason: null, domains: [], backup_path: null })).toBeNull();
   expect(normalizeLegacyRetirement({ state: "refused", reason: null, domains: "seraph.guardian.v1", backup_path: null })).toBeNull();
   expect(normalizeLegacyRetirement(null)).toBeNull();
+});
+it("normalizes and renders native loop statuses for chat, guardian, and board workers (#1026)", async () => {
+  const chat_runtime = { loop: "native.agent-loop.v1", route: "chat_agent", owner_epoch: 3, reason: null, recovery: null, owner_kind: "native" };
+  const guardian_runtime = { loop: "native.guardian.v1", owner_epoch: 3, reason: null, recovery: null };
+  const board_worker_runtime = { loop: "native.board-workers.v1", owner_epoch: 3, reason: null, recovery: null };
+  expect(normalizeChatRuntime(chat_runtime)).toEqual(chat_runtime);
+  expect(normalizeGuardianRuntime(guardian_runtime)).toEqual(guardian_runtime);
+  expect(normalizeBoardWorkerRuntime(board_worker_runtime)).toEqual(board_worker_runtime);
+  vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot, chat_runtime, guardian_runtime, board_worker_runtime }));
+  render(<CordisRuntimePanel />);
+  expect(await screen.findByText("Chat: Native agent loop (native.agent-loop.v1) · route chat_agent · owner epoch 3")).toBeInTheDocument();
+  expect(screen.getByText("Scheduled guardian work: Native guardian loop (native.guardian.v1) · owner epoch 3")).toBeInTheDocument();
+  expect(screen.getByText("Task drafts: Native board-workers loop (native.board-workers.v1) · owner epoch 3")).toBeInTheDocument();
 });

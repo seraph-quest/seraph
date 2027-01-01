@@ -213,6 +213,90 @@ export function humanizeError(raw: string, statusCode?: number): HumanizedError 
     };
   }
 
+  if (/ownership_proof_required|ownership_required|continuity cookie|other_identity_active/i.test(text)) {
+    return {
+      kind: HumanErrorKind.Forbidden,
+      title: "Original Browser or Recovery Code Needed",
+      summary: "Sign in from the browser you used to set up Seraph, or use your recovery code to manage this item.",
+      action: HumanErrorAction.OpenSettings,
+      actionLabel: "Open Security Settings",
+      raw: text,
+      retryable: false,
+    };
+  }
+
+  if (/owner_identity_revoked|ownership_identity_revoked/i.test(text)) {
+    return {
+      kind: HumanErrorKind.Auth,
+      title: "Account Link Was Removed",
+      summary: "The account link used for this connection was removed. Reconnect it from your current sign-in.",
+      action: HumanErrorAction.OpenSettings,
+      actionLabel: "Open Security Settings",
+      raw: text,
+      retryable: false,
+    };
+  }
+
+  if (/legacy_rebind_required|legacy_ownership_unproved/i.test(text)) {
+    return {
+      kind: HumanErrorKind.Forbidden,
+      title: "Previous Work Stays Locked",
+      summary: "Older records couldn't be matched to this sign-in automatically. Start fresh work here or use your recovery code.",
+      action: HumanErrorAction.OpenSettings,
+      actionLabel: "Open Security Settings",
+      raw: text,
+      retryable: false,
+    };
+  }
+
+  if (/recovery_preview_stale/i.test(text)) {
+    return {
+      kind: HumanErrorKind.Conflict,
+      title: "List Changed — Refresh Preview",
+      summary: "One or more selected items changed before you confirmed. Refresh the preview and try again.",
+      action: HumanErrorAction.Reload,
+      actionLabel: "Refresh",
+      raw: text,
+      retryable: true,
+    };
+  }
+
+  if (/historical_effect_reconciliation_required/i.test(text)) {
+    return {
+      kind: HumanErrorKind.Conflict,
+      title: "Needs Review Before Continuing",
+      summary: "Earlier actions couldn't be confirmed automatically, so Seraph won't replay them.",
+      action: HumanErrorAction.OpenSettings,
+      actionLabel: "Review Details",
+      raw: text,
+      retryable: false,
+    };
+  }
+
+  if (/ownership_storage_unavailable/i.test(text)) {
+    return {
+      kind: HumanErrorKind.BackendUnavailable,
+      title: "Account Recovery Temporarily Unavailable",
+      summary: "Seraph couldn't read your saved account recovery details right now. Try again shortly.",
+      action: HumanErrorAction.Retry,
+      actionLabel: "Try Again",
+      raw: text,
+      retryable: true,
+    };
+  }
+
+  if (/composition_not_quiescent/i.test(text)) {
+    return {
+      kind: HumanErrorKind.Conflict,
+      title: "Wait for Active Tasks to Finish",
+      summary: "Seraph is still finishing an active task. Wait a moment and try again.",
+      action: HumanErrorAction.Retry,
+      actionLabel: "Try Again",
+      raw: text,
+      retryable: true,
+    };
+  }
+
   if (/management_only/i.test(text)) {
     return {
       kind: HumanErrorKind.ManagementOnly,
@@ -220,6 +304,92 @@ export function humanizeError(raw: string, statusCode?: number): HumanizedError 
       summary: "Your server is running in management-only mode, so chat and tools are paused.",
       action: HumanErrorAction.OpenSettings,
       actionLabel: "Open Settings",
+      raw: text,
+      retryable: false,
+    };
+  }
+
+  if (
+    /cordis_host_unavailable|cordis_runtime_build_stale|runtime_build_stale|runtime_package_invalid_or_missing|node_unsupported|node_missing|composition_dependency_missing|composition_inventory_invalid|composition_boot_proof_missing|delegation_owner_not_ready|lifecycle_status_unreadable|readiness_not_checked|owner epoch|owner_epoch/i.test(text)
+  ) {
+    return {
+      kind: HumanErrorKind.BackendUnavailable,
+      title: "Background Service Needs Attention",
+      summary: "One of Seraph's internal background services isn't ready yet. Check Advanced diagnostics in Settings.",
+      action: HumanErrorAction.OpenSettings,
+      actionLabel: "Open Settings",
+      raw: text,
+      retryable: true,
+    };
+  }
+
+  if (/session_low_risk/i.test(text)) {
+    return {
+      kind: HumanErrorKind.ConsentRequired,
+      title: "Local Draft Permission Only",
+      summary: "This quick permission only allows unsent local drafts and small local note appends. Sending or changing outside services still asks you first.",
+      action: HumanErrorAction.OpenSettings,
+      actionLabel: "Review Permissions",
+      raw: text,
+      retryable: false,
+    };
+  }
+
+  if (/exact[_-]digest/i.test(text)) {
+    return {
+      kind: HumanErrorKind.ConsentRequired,
+      title: "Your Approval Is Required",
+      summary: "Seraph won't make this change until you review the exact details and approve it.",
+      action: HumanErrorAction.OpenSettings,
+      actionLabel: "Review Approvals",
+      raw: text,
+      retryable: false,
+    };
+  }
+
+  if (/forgejo_owner_vault_credential_required|forgejo_vault_credential_schema_invalid/i.test(text)) {
+    return {
+      kind: HumanErrorKind.Auth,
+      title: "Forgejo Login Details Needed",
+      summary: "Enter your Forgejo username and password or access token to connect.",
+      action: HumanErrorAction.OpenSettings,
+      actionLabel: "Open Connections",
+      raw: text,
+      retryable: false,
+    };
+  }
+
+  if (/forgejo_original_authenticated_root_inactive/i.test(text)) {
+    return {
+      kind: HumanErrorKind.Auth,
+      title: "Please Sign In Again",
+      summary: "Your sign-in session is no longer active. Sign in again to manage Forgejo.",
+      action: HumanErrorAction.SignIn,
+      actionLabel: "Sign In",
+      raw: text,
+      retryable: false,
+    };
+  }
+
+  if (/mcp_endpoint_refused/i.test(text)) {
+    return {
+      kind: HumanErrorKind.Forbidden,
+      title: "Server Address Not Allowed",
+      summary: "That server URL didn't pass Seraph's safety checks. Use an HTTPS URL or an approved local address.",
+      action: HumanErrorAction.None,
+      actionLabel: null,
+      raw: text,
+      retryable: false,
+    };
+  }
+
+  if (/mcp_server_packaged|mcp_server_managed_by_plugins_yaml/i.test(text)) {
+    return {
+      kind: HumanErrorKind.Forbidden,
+      title: "Managed by Installed Pack",
+      summary: "This tool server is managed by an installed pack or config file, so edit it there instead.",
+      action: HumanErrorAction.None,
+      actionLabel: null,
       raw: text,
       retryable: false,
     };

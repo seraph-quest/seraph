@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import socket
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -19,7 +20,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from config.settings import settings
 from src.audit.formatting import _is_sensitive_key
 from src.audit.runtime import log_integration_event
-from src.auth.coach_phone import list_coach_phone_pairings
+from src.auth.coach_phone import (
+    list_coach_phone_pairings,
+    list_coach_phone_pairings_for_principal,
+)
 from src.auth.service import AuthenticatedOperator
 from src.extensions.node_adapters import NodeAdapterInventoryEntry, list_node_adapter_inventory
 from src.extensions.paired_edge import (
@@ -31,7 +35,15 @@ from src.extensions.paired_edge import (
     parse_timestamp,
 )
 from src.extensions.registry import ExtensionRegistry, default_manifest_roots_for_workspace
-from src.extensions.state import connector_enabled_overrides, load_extension_state_payload
+from src.extensions.state import (
+    ExtensionStateBusy,
+    ExtensionStateRevisionConflict,
+    connector_enabled_overrides,
+    load_extension_state_payload,
+    save_extension_state_payload,
+    set_node_adapter_device_pairing_entry,
+    set_node_adapter_pairing_entry,
+)
 from src.runtime_plugins.external_adapters import agent_tools_available
 from src.tools.mcp_manager import mcp_manager
 from src.tools.policy import get_current_mcp_policy_mode
@@ -522,6 +534,106 @@ def _build_core_typed_capabilities(
         )
 
     caps.append(_core_github_cli_capability(core_label, checked_at))
+
+    # Static/local readiness checks only — zero subprocess execution, zero network probing.
+    if not sys.platform.startswith("linux"):
+        sandbox_state = NodeCapabilityState.DISABLED
+        sandbox_hint: str | None = f"bwrap repo sandbox requires Linux (running on {sys.platform})"
+        sandbox_action: NodeCapabilitySetupAction | None = NodeCapabilitySetupAction.CHECK_ON_NODE
+    elif shutil.which("bwrap") and shutil.which("prlimit"):
+        sandbox_state = NodeCapabilityState.READY
+        sandbox_hint = None
+        sandbox_action = None
+    else:
+        sandbox_state = NodeCapabilityState.NEEDS_SETUP
+        sandbox_hint = f"Install bubblewrap ('bwrap') and 'prlimit' on {core_label} for isolated repo execution"
+        sandbox_action = NodeCapabilitySetupAction.CHECK_ON_NODE
+    caps.append(
+        NodeCapability(
+            id="sandbox:repo",
+            kind=NodeCapabilityKind.CLI,
+            target_node_id=CORE_HOST_NODE_ID,
+            display_name="Repo Sandbox (bwrap)",
+            state=sandbox_state,
+            risk_tier=NodeCapabilityRiskTier.APPROVAL_REQUIRED,
+            auth_hint=sandbox_hint,
+            setup_action=sandbox_action,
+            tools=(),
+            checked_at=checked_at,
+        )
+    )
+
+    caps.append(
+        NodeCapability(
+            id="work_board:core",
+            kind=NodeCapabilityKind.CONNECTOR,
+            target_node_id=CORE_HOST_NODE_ID,
+            display_name="WorkBoard",
+            state=NodeCapabilityState.READY,
+            risk_tier=NodeCapabilityRiskTier.LOW_RISK_LOCAL,
+            auth_hint=None,
+            setup_action=None,
+            tools=(),
+            checked_at=checked_at,
+        )
+    )
+
+    caps.append(
+        NodeCapability(
+            id="memory:entity_wiki",
+            kind=NodeCapabilityKind.CONNECTOR,
+            target_node_id=CORE_HOST_NODE_ID,
+            display_name="Entity Wiki",
+            state=NodeCapabilityState.READY,
+            risk_tier=NodeCapabilityRiskTier.READ_ONLY,
+            auth_hint=None,
+            setup_action=None,
+            tools=(),
+            checked_at=checked_at,
+        )
+    )
+
+    try:
+        from src.model_fabric.configuration import (
+            own_server_route_block_reason,
+            read_model_fabric_configuration,
+        )
+
+        mf_config = read_model_fabric_configuration()
+        own_setup = getattr(mf_config, "own_server", None)
+        own_base_url = str(getattr(own_setup, "base_url", "") or "").strip()
+        if not own_base_url:
+            own_state = NodeCapabilityState.DISABLED
+            own_hint: str | None = f"Configure an own-server endpoint in Settings on {core_label}"
+            own_action: NodeCapabilitySetupAction | None = NodeCapabilitySetupAction.OPEN_NODE_CONFIG
+        else:
+            block_reason = own_server_route_block_reason(mf_config, "chat")
+            if block_reason is None:
+                own_state = NodeCapabilityState.READY
+                own_hint = None
+                own_action = None
+            else:
+                own_state = NodeCapabilityState.NEEDS_SETUP
+                own_hint = f"Own-server chat route blocked ({block_reason}) on {core_label}"
+                own_action = NodeCapabilitySetupAction.OPEN_NODE_CONFIG
+    except Exception:
+        own_state = NodeCapabilityState.NEEDS_SETUP
+        own_hint = f"Unable to read own-server configuration on {core_label}"
+        own_action = NodeCapabilitySetupAction.OPEN_NODE_CONFIG
+    caps.append(
+        NodeCapability(
+            id="inference:own_server",
+            kind=NodeCapabilityKind.CONNECTOR,
+            target_node_id=CORE_HOST_NODE_ID,
+            display_name="GPU / Own Model Server",
+            state=own_state,
+            risk_tier=NodeCapabilityRiskTier.READ_ONLY,
+            auth_hint=own_hint,
+            setup_action=own_action,
+            tools=(),
+            checked_at=checked_at,
+        )
+    )
 
     connector_specs = (
         (
@@ -1095,53 +1207,83 @@ def _build_device_mesh_for_principal(
                     )
                 )
 
+    phone_pairings: list[dict] = []
     if owner is not None:
-        for phone in list_coach_phone_pairings(owner):
-            if not isinstance(phone, dict):
-                continue
-            pairing_id = str(phone.get("pairing_id") or "").strip()
-            if not pairing_id:
-                continue
-            revoked = bool(phone.get("revoked"))
-            last_seen_raw = str(phone.get("last_seen_at") or "").strip() or None
-            status = _status_from_last_seen(
+        phone_pairings = list_coach_phone_pairings(owner)
+    elif owner_principal_id:
+        phone_pairings = list_coach_phone_pairings_for_principal(owner_principal_id)
+
+    for phone in phone_pairings:
+        if not isinstance(phone, dict):
+            continue
+        pairing_id = str(phone.get("pairing_id") or "").strip()
+        if not pairing_id:
+            continue
+        revoked = bool(phone.get("revoked"))
+        last_seen_raw = str(phone.get("last_seen_at") or "").strip() or None
+        status = _status_from_last_seen(
+            paired=not revoked,
+            revoked=revoked,
+            last_seen_raw=last_seen_raw,
+            now=current_now,
+        )
+        node_id = _safe_node_id(f"phone:{pairing_id}", f"phone:{pairing_id[:16]}")
+        last_seen_iso = _iso_utc(parse_timestamp(last_seen_raw))
+        phone_cap_state = (
+            NodeCapabilityState.READY
+            if (not revoked and status is MeshNodeStatus.ONLINE)
+            else NodeCapabilityState.OFFLINE
+        )
+        phone_caps = (
+            NodeCapability(
+                id="voice:coach",
+                kind=NodeCapabilityKind.VOICE,
+                target_node_id=node_id,
+                display_name="Voice Chat",
+                state=phone_cap_state,
+                risk_tier=NodeCapabilityRiskTier.LOW_RISK_LOCAL,
+                tools=(),
+                checked_at=last_seen_iso,
+            ),
+            NodeCapability(
+                id="approval:one_tap",
+                kind=NodeCapabilityKind.CONNECTOR,
+                target_node_id=node_id,
+                display_name="1-Tap Approvals",
+                state=phone_cap_state,
+                risk_tier=NodeCapabilityRiskTier.APPROVAL_REQUIRED,
+                tools=(),
+                checked_at=last_seen_iso,
+            ),
+            NodeCapability(
+                id="handoff:2fa",
+                kind=NodeCapabilityKind.CONNECTOR,
+                target_node_id=node_id,
+                display_name="2FA / CAPTCHA Handoff",
+                state=phone_cap_state,
+                risk_tier=NodeCapabilityRiskTier.APPROVAL_REQUIRED,
+                tools=(),
+                checked_at=last_seen_iso,
+            ),
+        )
+        nodes.append(
+            MeshNodeSummary(
+                node_id=node_id,
+                label=_sanitize_display_name(phone.get("label"), "iPhone"),
+                kind=MeshNodeKind.COACH_PHONE,
+                platform=MeshPlatform.IOS,
+                status=status,
                 paired=not revoked,
                 revoked=revoked,
-                last_seen_raw=last_seen_raw,
-                now=current_now,
+                can_dispatch=False,
+                can_revoke=not revoked,
+                action_authority=False,
+                capabilities=("coach.use", "voice.chat", "approval.one_tap", "handoff.2fa"),
+                typed_capabilities=phone_caps,
+                last_seen_at=last_seen_iso,
+                pairing_id=pairing_id,
             )
-            node_id = _safe_node_id(f"phone:{pairing_id}", f"phone:{pairing_id[:16]}")
-            last_seen_iso = _iso_utc(parse_timestamp(last_seen_raw))
-            phone_caps = (
-                NodeCapability(
-                    id="voice:coach",
-                    kind=NodeCapabilityKind.VOICE,
-                    target_node_id=node_id,
-                    display_name="Voice Chat",
-                    state=NodeCapabilityState.READY if (not revoked and status is MeshNodeStatus.ONLINE) else NodeCapabilityState.OFFLINE,
-                    risk_tier=NodeCapabilityRiskTier.LOW_RISK_LOCAL,
-                    tools=(),
-                    checked_at=last_seen_iso,
-                ),
-            )
-            nodes.append(
-                MeshNodeSummary(
-                    node_id=node_id,
-                    label=_sanitize_display_name(phone.get("label"), "iPhone"),
-                    kind=MeshNodeKind.COACH_PHONE,
-                    platform=MeshPlatform.IOS,
-                    status=status,
-                    paired=not revoked,
-                    revoked=revoked,
-                    can_dispatch=False,
-                    can_revoke=not revoked,
-                    action_authority=False,
-                    capabilities=("coach.use", "voice.chat"),
-                    typed_capabilities=phone_caps,
-                    last_seen_at=last_seen_iso,
-                    pairing_id=pairing_id,
-                )
-            )
+        )
 
     online_count = sum(1 for node in nodes if node.status is MeshNodeStatus.ONLINE)
     return DeviceMeshSnapshot(
@@ -1190,12 +1332,21 @@ def format_node_mesh_prompt_summary(snapshot: DeviceMeshSnapshot) -> str:
 def build_prompt_node_mesh_context(
     owner_principal_id: str | None = None,
     *,
+    owner: AuthenticatedOperator | None = None,
     now: datetime | None = None,
 ) -> str:
     """Build a bounded, owner-scoped node mesh summary for system prompt injection."""
+    clean_principal = owner_principal_id.strip() if isinstance(owner_principal_id, str) and owner_principal_id.strip() else None
+    if clean_principal is not None and owner is not None:
+        owner_pid = str(owner.principal.principal_id or "").strip()
+        if owner_pid != clean_principal:
+            raise ValueError("prompt_mesh_owner_mismatch")
+    resolved_principal = clean_principal
+    if not resolved_principal and owner is not None:
+        resolved_principal = owner.principal.principal_id
     snapshot = _build_device_mesh_for_principal(
-        owner_principal_id=owner_principal_id,
-        owner=None,
+        owner_principal_id=resolved_principal,
+        owner=owner,
         now=now,
     )
     return format_node_mesh_prompt_summary(snapshot)
@@ -1627,6 +1778,81 @@ async def dispatch_to_mesh_node(
     )
 
 
+def _persist_sanitized_probe_state(
+    *,
+    owner_principal_id: str,
+    target: MeshNodeSummary,
+    probed_servers: list[str],
+    probed_caps: list[dict[str, Any]],
+    probed_at: str,
+) -> tuple[bool, str | None]:
+    """Persist sanitized probe telemetry back to pairing state using optimistic CAS.
+
+    Never grants or modifies ``desktop_control_enabled``, ``action_authority``,
+    or unconfigured MCP server authority.
+    """
+    if not target.extension_id or not target.reference:
+        return False, "pairing_locator_missing"
+    state_payload = load_extension_state_payload()
+    expected_revision = int(state_payload.get("revision") or 0)
+    adapter_name = "openclaw-device"
+    for item in _load_node_inventory(state_payload):
+        if item.extension_id == target.extension_id and item.reference == target.reference:
+            adapter_name = item.name
+            break
+    entry, pairing_state = current_pairing(
+        state_payload,
+        extension_id=target.extension_id,
+        reference=target.reference,
+        name=adapter_name,
+        device_id=target.node_id,
+        pairing_id=target.pairing_id,
+    )
+    if not entry:
+        return False, "pairing_not_found"
+    if str(entry.get("owner_principal_id") or "").strip() != owner_principal_id:
+        return False, "pairing_owner_mismatch"
+    if bool(entry.get("revoked")) or pairing_state.lifecycle is PairingLifecycleState.REVOKED:
+        return False, "pairing_revoked"
+    if pairing_state.lifecycle is not PairingLifecycleState.PAIRED:
+        return False, "pairing_not_active"
+
+    # Copy existing entry strictly; update only sanitized probe telemetry fields.
+    updated_entry = dict(entry)
+    updated_entry["advertised_mcp_servers"] = list(probed_servers)
+    updated_entry["advertised_capabilities"] = list(probed_caps)
+    updated_entry["last_probed_at"] = probed_at
+    updated_entry["action_authority"] = False
+    # Never copy desktop_control_enabled from probe telemetry.
+    if (
+        target.extension_id == DEFAULT_NODE_EXTENSION_ID
+        and target.reference == DEFAULT_NODE_REFERENCE
+    ):
+        set_node_adapter_device_pairing_entry(
+            state_payload,
+            extension_id=target.extension_id,
+            reference=target.reference,
+            name=adapter_name,
+            device_id=target.node_id,
+            pairing=updated_entry,
+        )
+    else:
+        set_node_adapter_pairing_entry(
+            state_payload,
+            extension_id=target.extension_id,
+            reference=target.reference,
+            name=adapter_name,
+            pairing=updated_entry,
+        )
+    try:
+        save_extension_state_payload(state_payload, expected_revision=expected_revision)
+    except ExtensionStateRevisionConflict:
+        return False, "revision_conflict"
+    except ExtensionStateBusy:
+        return False, "extension_state_busy"
+    return True, None
+
+
 async def probe_mesh_node(
     owner: AuthenticatedOperator,
     node_id: str,
@@ -1714,6 +1940,19 @@ async def probe_mesh_node(
         owner_principal_id=owner.principal.principal_id,
         node_id=target.node_id,
     )
+    probe_persisted, probe_persist_reason = await asyncio.to_thread(
+        _persist_sanitized_probe_state,
+        owner_principal_id=owner.principal.principal_id,
+        target=target,
+        probed_servers=probed_servers,
+        probed_caps=probed_caps,
+        probed_at=probed_at,
+    )
+    if probe_persisted:
+        refreshed_snapshot = build_device_mesh(owner, now=current_now)
+        refreshed_target = next((n for n in refreshed_snapshot.nodes if n.node_id == target.node_id), None)
+        if refreshed_target is not None:
+            target = refreshed_target
     await log_integration_event(
         integration_type="node_mesh",
         name=f"{target.node_id}/probe",
@@ -1723,12 +1962,13 @@ async def probe_mesh_node(
             "bridge_reachable": bridge_reachable,
             "edge_mcp_server_count": len(probed_servers),
             "in_doubt_count": len(in_doubt_calls),
+            "probe_persisted": probe_persisted,
         },
         session_id=owner.session_id,
         actor=owner.principal.principal_id,
         policy_mode=get_current_mcp_policy_mode(),
     )
-    return {
+    result_payload: dict[str, Any] = {
         "node_id": target.node_id,
         "label": target.label,
         "kind": target.kind.value,
@@ -1741,7 +1981,11 @@ async def probe_mesh_node(
         "capabilities": list(target.capabilities),
         "typed_capabilities": [cap.to_dict() for cap in target.typed_capabilities],
         "in_doubt_calls": in_doubt_calls,
+        "probe_persisted": probe_persisted,
     }
+    if probe_persist_reason is not None:
+        result_payload["probe_persist_reason"] = probe_persist_reason
+    return result_payload
 
 
 async def dispatch_desktop_rpc_to_node(

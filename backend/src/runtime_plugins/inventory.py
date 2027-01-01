@@ -847,6 +847,8 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         f"{_LS}run_boot_cutover]": ("lifespan_step", _BOOTSTRAP + "the #1019 boot cutover manifest step"),
         f"{_LS}app.state.provider_worker.activate_facades]": (
             "lifespan_step", _BOOTSTRAP + "asks the facades again after the boot cutover moved a facade domain (#1211)"),
+        f"{_LS}active_host.refresh_status]": (
+            "lifespan_step", _BOOTSTRAP + "refreshes plugin readiness after post-cutover native facade activation (#1026)"),
         f"{_LS}prepare_legacy_retirement]": (
             "lifespan_step", _BOOTSTRAP + "the pre-retirement backup, before any owner moves in this start (#1211 R3)"),
         f"{_LS}_ensure_unused_vault_key]": (

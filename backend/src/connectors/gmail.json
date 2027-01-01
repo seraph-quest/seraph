@@ -1,0 +1,76 @@
+{
+  "schema": "seraph-connector-manifest.v1",
+  "connector_id": "gmail",
+  "version": 1,
+  "display_name": "Gmail",
+  "provider_kind": "native",
+  "auth_methods": [
+    {
+      "id": "google",
+      "kind": "oauth2_imported",
+      "scopes": [
+        {"scope": "https://www.googleapis.com/auth/gmail.readonly", "why": "Read the messages and labels you select."},
+        {"scope": "https://www.googleapis.com/auth/gmail.send", "why": "Send the exact reply you approve."}
+      ],
+      "revoke": {"supported": true}
+    }
+  ],
+  "egress": ["gmail.googleapis.com"],
+  "data_classes": ["message_metadata", "message_body"],
+  "capabilities": [
+    {
+      "id": "mail.labels.list",
+      "kind": "read",
+      "auth_method": "google",
+      "scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+      "data_classes": ["message_metadata"],
+      "grant_selectors": []
+    },
+    {
+      "id": "mail.messages.read",
+      "kind": "read",
+      "auth_method": "google",
+      "scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+      "data_classes": ["message_body"],
+      "grant_selectors": ["label"]
+    },
+    {
+      "id": "mail.sync",
+      "kind": "read",
+      "auth_method": "google",
+      "scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+      "data_classes": ["message_metadata"],
+      "grant_selectors": ["how_far_back"]
+    },
+    {
+      "id": "mail.reply.draft",
+      "kind": "draft",
+      "auth_method": "google",
+      "scopes": [],
+      "data_classes": ["message_body"],
+      "drafts_for": "mail.reply.send"
+    },
+    {
+      "id": "mail.reply.send",
+      "kind": "send",
+      "auth_method": "google",
+      "scopes": ["https://www.googleapis.com/auth/gmail.send"],
+      "data_classes": ["message_body"],
+      "effect": "external_write",
+      "approval": "exact",
+      "at_most_once": true,
+      "readback": "mail.sent.observe",
+      "payload_fields": ["conversation", "text"],
+      "target_fields": ["conversation"]
+    },
+    {
+      "id": "mail.sent.observe",
+      "kind": "read",
+      "auth_method": "google",
+      "scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+      "data_classes": ["message_metadata"],
+      "grant_selectors": ["conversation"],
+      "effect_readback": true
+    }
+  ]
+}

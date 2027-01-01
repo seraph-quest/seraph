@@ -13,14 +13,28 @@ Follows ADR-043's narrowed crash-recovery threat model:
   never decide whether a prior producer is dead or recoverable.
 - Recovery NEVER re-executes commands, model calls, or remote writes.
 - Stage cleanup runs strictly AFTER the ``BEGIN IMMEDIATE`` fenced DB CAS
-  checks pass, via component-wise ``dir_fd`` ``O_NOFOLLOW`` traversal confined
-  to ``<workspace>/artifacts/repo-sandbox/staging`` with verified inode identity.
+  pre-check passes, and strictly OUTSIDE SQLite's write lock (while holding
+  ``held_lane``), via component-wise ``dir_fd`` ``O_NOFOLLOW`` traversal
+  confined to ``<workspace>/artifacts/repo-sandbox/staging`` with verified
+  inode identity. Verified ``stage.removed = True`` is required before
+  writing ``repository:physical-cleanup:v1``.
+- ``close_no_result`` writes ``repository:physical-cleanup:v1`` leaving the
+  Root non-terminal, releases ``held_lane``, and delegates terminalization /
+  lane release to the canonical Stop owner (``repository:stop-intent:v1`` ->
+  ``repository:terminal:v1`` + ``repo-repair-execution-release``). It never
+  jumps directly to ``status="failed"``.
+- ``adopt`` delegates to the canonical cleanup/readback writer
+  (``_reconcile_original_repository_cleanup`` /
+  ``publish_original_repository_completion``) and fails closed if no
+  canonical writer is attached. It never writes synthetic
+  ``repository:cleanup`` / ``repository:readback`` checkpoints directly.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import stat
@@ -63,6 +77,16 @@ MAX_PHYSICAL_CLEANUP_BYTES = 16_384
 MAX_CHECKPOINT_HISTORY = 50
 MAX_RESTART_OUTPUT_BYTES = 16 * 1024 * 1024
 _SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_logger = logging.getLogger(__name__)
+
+
+class StopDelegationStatus(str, Enum):
+    """Status of delegating a closed-without-result Root to the canonical Stop owner."""
+
+    NOT_APPLICABLE = "not_applicable"
+    COMPLETED = "completed"
+    PENDING = "pending"
+    UNAVAILABLE = "unavailable"
 
 
 class RecoveryOutcome(str, Enum):
@@ -112,6 +136,15 @@ class RepoRestartRecoveryError(Exception):
         super().__init__(message)
 
 
+class PhysicalCleanupStage(BaseModel):
+    """Verified stage-cleanup outcome; ``removed`` is strictly ``True`` per ADR-043."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    identity: list[int] | None = None
+    removed: Literal[True] = True
+
+
 class PhysicalCleanupRecord(BaseModel):
     """ADR-043 ``repository.physical_cleanup.v1`` journal record (<= 16 KiB, zero clock fields)."""
 
@@ -134,7 +167,7 @@ class PhysicalCleanupRecord(BaseModel):
     descendants_gone: dict[str, str] | None = None
     dispatch_marker: Literal["absent", "present", "unknown"]
     completion: str
-    stage: dict[str, Any]
+    stage: PhysicalCleanupStage
     effects: Literal["none", "confined_to_stage", "unknown_outside_sandbox"]
     recorded_by: Literal["restart_reconciler"] = "restart_reconciler"
 
@@ -167,6 +200,7 @@ class ReconciliationReceipt(BaseModel):
     new_revision: int
     fencing_token: int
     physical_cleanup_record: dict[str, Any] | None = None
+    stop_status: StopDelegationStatus = StopDelegationStatus.NOT_APPLICABLE
     audit_event_id: str
     receipt_digest: str
     no_learning: Literal[True] = True
@@ -214,6 +248,38 @@ class StageRemover(Protocol):
     """Injectable safe stage-directory cleanup hook."""
 
     def __call__(self, stage_path: Path, expected_identity: tuple[int, int] | None) -> bool: ...
+
+
+@runtime_checkable
+class CanonicalCompletionPublisher(Protocol):
+    """Canonical cleanup/readback writer delegating to ``_reconcile_original_repository_cleanup``."""
+
+    async def __call__(
+        self,
+        *,
+        service: Any,
+        jobs: Any,
+        job_id: str,
+        owner_principal_id: str,
+        owner_session_id: str,
+        expected_job_revision: int,
+    ) -> Mapping[str, Any]: ...
+
+
+@runtime_checkable
+class CanonicalStopRunner(Protocol):
+    """Canonical Stop/release owner delegating to ``repo_repair_stop.stop_repository_root``."""
+
+    async def __call__(
+        self,
+        *,
+        service: Any,
+        jobs: Any,
+        job_id: str,
+        owner_principal_id: str,
+        owner_session_id: str,
+        reason: str,
+    ) -> Mapping[str, Any]: ...
 
 
 def _digest_payload(payload: Any) -> str:
@@ -298,6 +364,8 @@ def _extract_journal_evidence(
     responses: set[str] = set()
     cleanups: set[str] = set()
     readbacks: dict[str, dict[str, Any]] = {}
+    stop_intent_reason: str | None = None
+    inventory_schema: str | None = None
 
     for seq, item in enumerate(checkpoints, start=1):
         cid = str(item["checkpoint_id"])
@@ -338,8 +406,15 @@ def _extract_journal_evidence(
             cleanups.add(cid.removeprefix("repository:cleanup:"))
         elif cid.startswith("repository:readback:"):
             readbacks[cid.removeprefix("repository:readback:")] = _verified_checkpoint_payload(item)
+        elif cid == "repository:inventory:v1":
+            payload = _verified_checkpoint_payload(item)
+            raw_schema = payload.get("schema")
+            if isinstance(raw_schema, str):
+                inventory_schema = raw_schema
         elif cid in {"repository:stop-intent:v1", "repository:terminal:v1"}:
-            _verified_checkpoint_payload(item)
+            payload = _verified_checkpoint_payload(item)
+            if cid == "repository:stop-intent:v1" and isinstance(payload.get("stop_reason"), str):
+                stop_intent_reason = payload["stop_reason"]
 
     # Derive the latest iteration strictly from prepared/execution/producer/callback journal order:
     # a newer prepared or execution iteration always supersedes an older registered iteration.
@@ -385,6 +460,8 @@ def _extract_journal_evidence(
         "readback": readbacks.get(latest_iteration_id) if latest_iteration_id else None,
         "model_call_open": model_call_open,
         "stop_requested": stop_requested,
+        "stop_intent_reason": stop_intent_reason,
+        "inventory_schema": inventory_schema,
         "physical_cleanup_recorded": PHYSICAL_CLEANUP_CHECKPOINT_ID in by_id,
     }
 
@@ -658,6 +735,8 @@ class RepoRestartReconciler:
         boot_reader: Callable[[], str | None] = process_gone.current_boot_id,
         verify_completion: RestartCompletionVerifier | None = None,
         stage_remover: StageRemover | None = None,
+        completion_publisher: CanonicalCompletionPublisher | None = None,
+        stop_runner: CanonicalStopRunner | None = None,
         workspace_root: Path | None = None,
     ) -> None:
         self._observe_producer: ProducerObserver = observe_producer or process_gone.observe
@@ -673,6 +752,148 @@ class RepoRestartReconciler:
                 workspace_root=self._workspace_root(),
             )
         )
+        self._completion_publisher = completion_publisher
+        self._stop_runner = stop_runner
+
+    @staticmethod
+    async def _default_publish_completion(
+        *,
+        service: Any,
+        jobs: Any,
+        job_id: str,
+        owner_principal_id: str,
+        owner_session_id: str,
+        expected_job_revision: int,
+    ) -> Mapping[str, Any]:
+        from src.work_board.contracts import WorkBoardOwner
+        from src.workflows.repo_repair_source_recovery import _reconcile_original_repository_cleanup
+
+        owner = WorkBoardOwner(principal_id=owner_principal_id, session_id=owner_session_id)
+        return await _reconcile_original_repository_cleanup(
+            service,
+            jobs,
+            job_id=job_id,
+            owner=owner,
+            expected_job_revision=expected_job_revision,
+        )
+
+    @staticmethod
+    async def _default_stop_runner(
+        *,
+        service: Any,
+        jobs: Any,
+        job_id: str,
+        owner_principal_id: str,
+        owner_session_id: str,
+        reason: str,
+    ) -> Mapping[str, Any]:
+        from src.work_board.contracts import WorkBoardOwner
+        from src.workflows.repo_repair_stop import stop_repository_root
+
+        owner = WorkBoardOwner(principal_id=owner_principal_id, session_id=owner_session_id)
+        return await stop_repository_root(
+            service,
+            jobs,
+            job_id=job_id,
+            owner=owner,
+            general_task_service=None,
+            reason=reason,
+        )
+
+    async def _verify_fenced_rows(
+        self,
+        db: Any,
+        *,
+        job_id: str,
+        owner_principal_id: str,
+        previous_revision: int,
+        current_fence: int,
+        task_id: str | None,
+        attempt_id: str | None,
+        expected_task_revision: int | None,
+        expected_fencing_token: int | None,
+    ) -> tuple[WorkflowRunState, WorkBoardTask | None, WorkBoardAttempt | None]:
+        """Verify run, task, and attempt CAS predicates under an active ``BEGIN IMMEDIATE`` transaction."""
+        live_run = (
+            await db.execute(
+                select(WorkflowRunState)
+                .where(col(WorkflowRunState.run_identity) == job_id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if live_run is None:
+            raise RepoRestartRecoveryError(
+                RecoveryRefusalCode.NOT_FOUND,
+                f"Workflow run '{job_id}' vanished before recovery commit",
+                status_code=404,
+            )
+        if (
+            live_run.owner_principal_id != owner_principal_id
+            or live_run.revision != previous_revision
+            or live_run.fencing_token != current_fence
+            or live_run.status in SETTLED_STATUSES
+        ):
+            raise RepoRestartRecoveryError(
+                RecoveryRefusalCode.LEASE_FENCE_MISMATCH,
+                "Workflow run state or fence changed concurrently before commit",
+            )
+
+        live_task: WorkBoardTask | None = None
+        if task_id is not None:
+            live_task = (
+                await db.execute(
+                    select(WorkBoardTask)
+                    .where(col(WorkBoardTask.task_id) == task_id)
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            if live_task is None:
+                raise RepoRestartRecoveryError(
+                    RecoveryRefusalCode.NOT_FOUND,
+                    f"WorkBoard task '{task_id}' vanished before recovery commit",
+                    status_code=404,
+                )
+            if live_task.owner_principal_id != owner_principal_id:
+                raise RepoRestartRecoveryError(
+                    RecoveryRefusalCode.OWNER_MISMATCH,
+                    "WorkBoard task owner mismatch before recovery commit",
+                    status_code=403,
+                )
+            if expected_task_revision is not None and live_task.task_revision != expected_task_revision:
+                raise RepoRestartRecoveryError(
+                    RecoveryRefusalCode.LEASE_FENCE_MISMATCH,
+                    "Task revision changed concurrently before recovery commit",
+                )
+
+        live_attempt: WorkBoardAttempt | None = None
+        if attempt_id is not None:
+            live_attempt = await db.get(WorkBoardAttempt, attempt_id, populate_existing=True)
+            if live_attempt is None:
+                raise RepoRestartRecoveryError(
+                    RecoveryRefusalCode.NOT_FOUND,
+                    f"WorkBoard attempt '{attempt_id}' vanished before recovery commit",
+                    status_code=404,
+                )
+            if live_attempt.ended_at is not None:
+                raise RepoRestartRecoveryError(
+                    RecoveryRefusalCode.ATTEMPT_NOT_RECOVERABLE,
+                    "WorkBoard attempt ended concurrently before recovery commit",
+                )
+            if task_id is not None and live_attempt.task_id != task_id:
+                raise RepoRestartRecoveryError(
+                    RecoveryRefusalCode.LEASE_FENCE_MISMATCH,
+                    "WorkBoard attempt task_id mismatch before recovery commit",
+                )
+            if (
+                live_attempt.workflow_run_id != live_run.run_identity
+                or live_attempt.fencing_token != live_run.fencing_token
+                or (expected_fencing_token is not None and live_attempt.fencing_token != expected_fencing_token)
+            ):
+                raise RepoRestartRecoveryError(
+                    RecoveryRefusalCode.LEASE_FENCE_MISMATCH,
+                    "Attempt workflow binding or fencing token changed concurrently",
+                )
+        return live_run, live_task, live_attempt
 
     def _workspace_root(self) -> Path:
         root = (
@@ -793,6 +1014,8 @@ class RepoRestartReconciler:
         attempt_id: str | None = None,
         expected_task_revision: int | None = None,
         action: SourceRecoveryAction | str = SourceRecoveryAction.RECONCILE_RESTART_RECOVERY,
+        source_service: Any = None,
+        jobs: Any = None,
     ) -> ReconciliationReceipt:
         """Verify kernel-dead witness + lease fence + provenance and transition a wedged run."""
         try:
@@ -907,6 +1130,7 @@ class RepoRestartReconciler:
             )
             previous_revision = int(run.revision)
             current_fence = int(run.fencing_token)
+            owner_session_id = str(run.operator_session_id or "")
 
         if not (
             (journal["intent"] and not journal["result_recorded"])
@@ -1089,251 +1313,528 @@ class RepoRestartReconciler:
             elif decision.action == "close_no_result":
                 assert decision.classification is not None and decision.effects is not None
                 outcome = RecoveryOutcome.CLOSED_NO_RESULT
-                new_run_status = "failed"
-                new_task_status = WorkBoardStatus.blocked.value if task_id is not None else None
+                new_run_status = previous_run_status
+                new_task_status = previous_task_status
             else:
                 outcome = RecoveryOutcome.RESUMED
-                if journal["stop_requested"]:
-                    new_run_status = "cancelled"
-                    new_task_status = WorkBoardStatus.blocked.value if task_id is not None else None
-                else:
-                    recorded_status = str((journal["readback"] or {}).get("status") or "failed")
-                    new_run_status = "succeeded" if recorded_status == "succeeded" else "failed"
-                    new_task_status = (
-                        (
-                            WorkBoardStatus.review.value
-                            if recorded_status == "succeeded"
-                            else WorkBoardStatus.blocked.value
-                        )
-                        if task_id is not None
-                        else None
-                    )
 
             audit_event_id = uuid.uuid4().hex
             now = get_clock().now(timezone.utc)
             physical_record_dict: dict[str, Any] | None = None
+            stop_status = StopDelegationStatus.NOT_APPLICABLE
 
-            async with database.get_session() as db:
-                await db.execute(text("BEGIN IMMEDIATE"))
-                live_run = (
-                    await db.execute(
-                        select(WorkflowRunState)
-                        .where(col(WorkflowRunState.run_identity) == job_id)
-                        .execution_options(populate_existing=True)
-                    )
-                ).scalar_one_or_none()
-                if live_run is None:
-                    raise RepoRestartRecoveryError(
-                        RecoveryRefusalCode.NOT_FOUND,
-                        f"Workflow run '{job_id}' vanished before recovery commit",
-                        status_code=404,
-                    )
-                if (
-                    live_run.owner_principal_id != owner_principal_id
-                    or live_run.revision != previous_revision
-                    or live_run.fencing_token != current_fence
-                    or live_run.status in SETTLED_STATUSES
-                ):
-                    raise RepoRestartRecoveryError(
-                        RecoveryRefusalCode.LEASE_FENCE_MISMATCH,
-                        "Workflow run state or fence changed concurrently before commit",
+            if decision.action == "adopt":
+                publisher = self._completion_publisher
+                if publisher is None:
+                    if source_service is None or jobs is None:
+                        raise RepoRestartRecoveryError(
+                            RecoveryRefusalCode.WITNESS_UNVERIFIED,
+                            "Canonical completion writer is required to adopt restart completion; refusing synthetic checkpoint write",
+                            status_code=409,
+                        )
+                    publisher = self._default_publish_completion
+
+                # Verify fenced DB state before releasing lane and delegating to canonical writer.
+                async with database.get_session() as db:
+                    await db.execute(text("BEGIN IMMEDIATE"))
+                    await self._verify_fenced_rows(
+                        db,
+                        job_id=job_id,
+                        owner_principal_id=owner_principal_id,
+                        previous_revision=previous_revision,
+                        current_fence=current_fence,
+                        task_id=task_id,
+                        attempt_id=attempt_id,
+                        expected_task_revision=expected_task_revision,
+                        expected_fencing_token=expected_fencing_token,
                     )
 
-                live_task: WorkBoardTask | None = None
-                if task_id is not None:
-                    live_task = (
+                # Release held_lane before invoking canonical writer so it can acquire the producer flock cleanly.
+                if held_lane is not None:
+                    held_lane.release()
+                    held_lane = None
+
+                try:
+                    await publisher(
+                        service=source_service,
+                        jobs=jobs,
+                        job_id=job_id,
+                        owner_principal_id=owner_principal_id,
+                        owner_session_id=owner_session_id,
+                        expected_job_revision=previous_revision,
+                    )
+                except RepoRestartRecoveryError:
+                    raise
+                except Exception as exc:
+                    raise RepoRestartRecoveryError(
+                        RecoveryRefusalCode.WITNESS_UNVERIFIED,
+                        f"Canonical completion writer rejected adoption ({type(exc).__name__})",
+                        status_code=409,
+                    ) from exc
+
+                # Read back committed state and verify the canonical writer actually committed adoption.
+                async with database.get_session() as db:
+                    committed_run = (
                         await db.execute(
-                            select(WorkBoardTask)
-                            .where(col(WorkBoardTask.task_id) == task_id)
+                            select(WorkflowRunState)
+                            .where(col(WorkflowRunState.run_identity) == job_id)
                             .execution_options(populate_existing=True)
                         )
                     ).scalar_one_or_none()
-                    if live_task is None:
+                    if committed_run is None:
                         raise RepoRestartRecoveryError(
                             RecoveryRefusalCode.NOT_FOUND,
-                            f"WorkBoard task '{task_id}' vanished before recovery commit",
+                            f"Workflow run '{job_id}' vanished during adoption",
                             status_code=404,
                         )
-                    if live_task.owner_principal_id != owner_principal_id:
+                    committed_checkpoints = _parse_checkpoints(committed_run.checkpoint_receipts_json)
+                    committed_ids = {str(item["checkpoint_id"]) for item in committed_checkpoints}
+                    cleanup_readback_committed = bool(
+                        iteration_id
+                        and f"repository:cleanup:{iteration_id}" in committed_ids
+                        and f"repository:readback:{iteration_id}" in committed_ids
+                    )
+                    if not cleanup_readback_committed and committed_run.status not in SETTLED_STATUSES:
                         raise RepoRestartRecoveryError(
-                            RecoveryRefusalCode.OWNER_MISMATCH,
-                            "WorkBoard task owner mismatch before recovery commit",
-                            status_code=403,
+                            RecoveryRefusalCode.WITNESS_UNVERIFIED,
+                            "Canonical completion writer did not commit cleanup/readback or settle the run",
+                            status_code=409,
                         )
-                    if expected_task_revision is not None and live_task.task_revision != expected_task_revision:
-                        raise RepoRestartRecoveryError(
-                            RecoveryRefusalCode.LEASE_FENCE_MISMATCH,
-                            "Task revision changed concurrently before recovery commit",
-                        )
+                    committed_task = (
+                        (
+                            await db.execute(
+                                select(WorkBoardTask)
+                                .where(col(WorkBoardTask.task_id) == task_id)
+                                .execution_options(populate_existing=True)
+                            )
+                        ).scalar_one_or_none()
+                        if task_id is not None
+                        else None
+                    )
+                    new_run_status = str(committed_run.status)
+                    new_revision = int(committed_run.revision)
+                    if committed_task is not None:
+                        new_task_status = str(getattr(committed_task.status, "value", committed_task.status))
 
-                live_attempt: WorkBoardAttempt | None = None
-                if attempt_id is not None:
-                    live_attempt = await db.get(WorkBoardAttempt, attempt_id, populate_existing=True)
-                    if live_attempt is None:
-                        raise RepoRestartRecoveryError(
-                            RecoveryRefusalCode.NOT_FOUND,
-                            f"WorkBoard attempt '{attempt_id}' vanished before recovery commit",
-                            status_code=404,
+                    receipt_body = {
+                        "task_id": task_id,
+                        "attempt_id": attempt_id,
+                        "job_id": job_id,
+                        "owner_principal_id": owner_principal_id,
+                        "action": resolved_action.value,
+                        "outcome": outcome.value,
+                        "reason": decision.reason,
+                        "classification": decision.classification,
+                        "effects": decision.effects,
+                        "producer_gone_kind": producer_proof,
+                        "descendants_gone_kind": descendants_proof,
+                        "stop_status": stop_status.value,
+                        "previous_run_status": previous_run_status,
+                        "new_run_status": new_run_status,
+                        "previous_revision": previous_revision,
+                        "new_revision": new_revision,
+                        "fencing_token": current_fence,
+                    }
+                    receipt_digest = _digest_payload(receipt_body)
+                    db.add(
+                        AuditEvent(
+                            id=audit_event_id,
+                            actor=owner_principal_id,
+                            event_type=f"repo_restart_recovery_{outcome.value}",
+                            tool_name="repo_restart_reconciler",
+                            summary=f"ADR-043 kernel-proof restart recovery ({outcome.value}: {decision.reason})",
+                            details_json=json.dumps(
+                                {
+                                    **receipt_body,
+                                    "receipt_digest": receipt_digest,
+                                    "subreaper_cleanup_proven": subreaper_proven,
+                                    "physical_cleanup_record": None,
+                                    "delegated_to_canonical_writer": True,
+                                },
+                                sort_keys=True,
+                            ),
                         )
-                    if live_attempt.ended_at is not None:
-                        raise RepoRestartRecoveryError(
-                            RecoveryRefusalCode.ATTEMPT_NOT_RECOVERABLE,
-                            "WorkBoard attempt ended concurrently before recovery commit",
-                        )
-                    if task_id is not None and live_attempt.task_id != task_id:
-                        raise RepoRestartRecoveryError(
-                            RecoveryRefusalCode.LEASE_FENCE_MISMATCH,
-                            "WorkBoard attempt task_id mismatch before recovery commit",
-                        )
-                    if (
-                        live_attempt.workflow_run_id != live_run.run_identity
-                        or live_attempt.fencing_token != live_run.fencing_token
-                        or (expected_fencing_token is not None and live_attempt.fencing_token != expected_fencing_token)
-                    ):
-                        raise RepoRestartRecoveryError(
-                            RecoveryRefusalCode.LEASE_FENCE_MISMATCH,
-                            "Attempt workflow binding or fencing token changed concurrently",
-                        )
+                    )
+            elif decision.action == "close_no_result":
+                assert decision.classification is not None and decision.effects is not None
 
-                # All fenced DB CAS checks succeeded under BEGIN IMMEDIATE + held_lane.
-                # Only now perform physical staging directory removal (if closing with no result).
-                live_checkpoints = _parse_checkpoints(live_run.checkpoint_receipts_json)
-                if decision.action == "close_no_result":
-                    assert decision.classification is not None and decision.effects is not None
-                    stage_removed = True
-                    if stage_presence == "present" and stage_path is not None:
-                        stage_removed = self._stage_remover(stage_path, stage_identity)
-                    completion_label = (
-                        f"invalid:{completion_error or 'unknown'}"
-                        if completion == "invalid"
-                        else "absent"
-                    )
-                    physical_record = PhysicalCleanupRecord(
-                        iteration_id=iteration_id,
-                        registration_digest=registration_digest,
-                        classification=decision.classification,
-                        producer_gone={"kind": producer_proof or "not_applicable"},
-                        descendants_gone=(
-                            {"kind": decision.descendants_gone}
-                            if decision.descendants_gone is not None
-                            else None
-                        ),
-                        dispatch_marker=marker,
-                        completion=completion_label,
-                        stage={
-                            "identity": list(stage_identity) if stage_identity is not None else None,
-                            "removed": stage_removed,
-                        },
-                        effects=decision.effects,
-                    )
-                    physical_record_dict = physical_record.canonical_payload()
-                    live_checkpoints = _append_checkpoint(
-                        live_checkpoints,
-                        checkpoint_id=PHYSICAL_CLEANUP_CHECKPOINT_ID,
-                        payload=physical_record_dict,
-                        fencing_token=current_fence,
-                    )
-                elif decision.action == "adopt" and iteration_id is not None:
-                    adopted_status = (
-                        "succeeded"
-                        if new_run_status == "succeeded"
-                        else "held_partial"
-                        if new_run_status == "degraded"
-                        else "failed"
-                    )
-                    live_checkpoints = _append_checkpoint(
-                        live_checkpoints,
-                        checkpoint_id=f"repository:cleanup:{iteration_id}",
-                        payload={
-                            "status": adopted_status,
-                            "cleanup_proven": True,
-                            "adopted_by": "restart_reconciler",
-                            "producer_gone_kind": producer_proof,
-                            "descendants_gone_kind": descendants_proof,
-                        },
-                        fencing_token=current_fence,
-                    )
-                    live_checkpoints = _append_checkpoint(
-                        live_checkpoints,
-                        checkpoint_id=f"repository:readback:{iteration_id}",
-                        payload={
-                            "status": adopted_status,
-                            "outcome": completion_outcome,
-                            "adopted_by": "restart_reconciler",
-                        },
-                        fencing_token=current_fence,
+                # Fail closed if the Root's sealed inventory predates repository:physical-cleanup:v1 (v3/v4).
+                inv_schema = journal.get("inventory_schema")
+                if inv_schema is not None and inv_schema not in {
+                    "repository.checkpoint_inventory.v3",
+                    "repository.checkpoint_inventory.v4",
+                }:
+                    raise RepoRestartRecoveryError(
+                        RecoveryRefusalCode.WITNESS_UNVERIFIED,
+                        f"Root sealed inventory '{inv_schema}' does not reserve '{PHYSICAL_CLEANUP_CHECKPOINT_ID}'",
+                        status_code=409,
                     )
 
-                live_run.checkpoint_receipts_json = json.dumps(
-                    live_checkpoints, sort_keys=True, separators=(",", ":")
+                # Fail closed when stage presence is unknown unless provably undispatched with no stage created.
+                provably_no_stage = (
+                    not journal["registered"]
+                    and (marker == "absent" or restart_facts.producer_directory == "absent")
                 )
-                live_run.status = new_run_status
-                live_run.failure_reason = None if new_run_status == "succeeded" else decision.reason
-                live_run.lease_owner = None
-                live_run.lease_expires_at = None
-                live_run.finished_at = now
-                live_run.revision = previous_revision + 1
-                live_run.updated_at = now
-                db.add(live_run)
-
-                if live_attempt is not None:
-                    live_attempt.lease_owner = None
-                    live_attempt.lease_expires_at = None
-                    live_attempt.ended_at = now
-                    live_attempt.outcome = new_run_status
-                    live_attempt.updated_at = now
-                    db.add(live_attempt)
-
-                if live_task is not None:
-                    if new_task_status is not None:
-                        live_task.status = WorkBoardStatus(new_task_status)
-                    if new_task_status == WorkBoardStatus.blocked.value:
-                        live_task.block_kind = "execution_recovered"
-                        live_task.block_reason = decision.reason
-                    elif new_task_status == WorkBoardStatus.review.value:
-                        live_task.block_kind = None
-                        live_task.block_reason = None
-                    live_task.task_revision = int(live_task.task_revision) + 1
-                    live_task.updated_at = now
-                    db.add(live_task)
-
-                receipt_body = {
-                    "task_id": task_id,
-                    "attempt_id": attempt_id,
-                    "job_id": job_id,
-                    "owner_principal_id": owner_principal_id,
-                    "action": resolved_action.value,
-                    "outcome": outcome.value,
-                    "reason": decision.reason,
-                    "classification": decision.classification,
-                    "effects": decision.effects,
-                    "producer_gone_kind": producer_proof,
-                    "descendants_gone_kind": descendants_proof,
-                    "previous_run_status": previous_run_status,
-                    "new_run_status": new_run_status,
-                    "previous_revision": previous_revision,
-                    "new_revision": previous_revision + 1,
-                    "fencing_token": current_fence,
-                }
-                receipt_digest = _digest_payload(receipt_body)
-                db.add(
-                    AuditEvent(
-                        id=audit_event_id,
-                        actor=owner_principal_id,
-                        event_type=f"repo_restart_recovery_{outcome.value}",
-                        tool_name="repo_restart_reconciler",
-                        summary=f"ADR-043 kernel-proof restart recovery ({outcome.value}: {decision.reason})",
-                        details_json=json.dumps(
-                            {
-                                **receipt_body,
-                                "receipt_digest": receipt_digest,
-                                "subreaper_cleanup_proven": subreaper_proven,
-                                "physical_cleanup_record": physical_record_dict,
-                            },
-                            sort_keys=True,
-                        ),
+                if stage_presence == "unknown" and not provably_no_stage:
+                    raise RepoRestartRecoveryError(
+                        RecoveryRefusalCode.WITNESS_UNVERIFIED,
+                        "Staging directory presence/identity is unknown; refusing to record stage.removed=True",
+                        status_code=409,
+                        details={"stage_presence": stage_presence},
                     )
+
+                # Phase 1: Short BEGIN IMMEDIATE CAS pre-check BEFORE touching the filesystem.
+                # Releases SQLite's write lock immediately before recursive dir_fd removal.
+                async with database.get_session() as db:
+                    await db.execute(text("BEGIN IMMEDIATE"))
+                    await self._verify_fenced_rows(
+                        db,
+                        job_id=job_id,
+                        owner_principal_id=owner_principal_id,
+                        previous_revision=previous_revision,
+                        current_fence=current_fence,
+                        task_id=task_id,
+                        attempt_id=attempt_id,
+                        expected_task_revision=expected_task_revision,
+                        expected_fencing_token=expected_fencing_token,
+                    )
+
+                # Phase 2: Remove staging directory strictly OUTSIDE BEGIN IMMEDIATE while holding held_lane.
+                # Never record stage.removed=False silently: fail closed if removal is not verified True.
+                if stage_presence == "present" and stage_path is not None:
+                    stage_removed = bool(self._stage_remover(stage_path, stage_identity))
+                    if not stage_removed:
+                        raise RepoRestartRecoveryError(
+                            RecoveryRefusalCode.WITNESS_UNVERIFIED,
+                            "Staging directory removal failed; refusing to commit closing record",
+                            status_code=409,
+                            details={"stage_removed": False},
+                        )
+
+                completion_label = (
+                    f"invalid:{completion_error or 'unknown'}"
+                    if completion == "invalid"
+                    else "absent"
                 )
+                physical_record = PhysicalCleanupRecord(
+                    iteration_id=iteration_id,
+                    registration_digest=registration_digest,
+                    classification=decision.classification,
+                    producer_gone={"kind": producer_proof or "not_applicable"},
+                    descendants_gone=(
+                        {"kind": decision.descendants_gone}
+                        if decision.descendants_gone is not None
+                        else None
+                    ),
+                    dispatch_marker=marker,
+                    completion=completion_label,
+                    stage=PhysicalCleanupStage(
+                        identity=list(stage_identity) if stage_identity is not None else None,
+                        removed=True,
+                    ),
+                    effects=decision.effects,
+                )
+                physical_record_dict = physical_record.canonical_payload()
+
+                # Phase 3: Short BEGIN IMMEDIATE commit of repository:physical-cleanup:v1 ONLY.
+                # Per ADR-043, leaves the Root non-terminal (never jumps directly to status="failed").
+                new_run_status = previous_run_status
+                new_task_status = previous_task_status
+                new_revision = previous_revision
+                already_recorded = False
+                async with database.get_session() as db:
+                    await db.execute(text("BEGIN IMMEDIATE"))
+                    live_run, _live_task, _live_attempt = await self._verify_fenced_rows(
+                        db,
+                        job_id=job_id,
+                        owner_principal_id=owner_principal_id,
+                        previous_revision=previous_revision,
+                        current_fence=current_fence,
+                        task_id=task_id,
+                        attempt_id=attempt_id,
+                        expected_task_revision=expected_task_revision,
+                        expected_fencing_token=expected_fencing_token,
+                    )
+                    live_checkpoints = _parse_checkpoints(live_run.checkpoint_receipts_json)
+                    already_recorded = any(
+                        item.get("checkpoint_id") == PHYSICAL_CLEANUP_CHECKPOINT_ID
+                        for item in live_checkpoints
+                    )
+                    if not already_recorded:
+                        live_checkpoints = _append_checkpoint(
+                            live_checkpoints,
+                            checkpoint_id=PHYSICAL_CLEANUP_CHECKPOINT_ID,
+                            payload=physical_record_dict,
+                            fencing_token=current_fence,
+                        )
+                        live_run.checkpoint_receipts_json = json.dumps(
+                            live_checkpoints, sort_keys=True, separators=(",", ":")
+                        )
+                        new_revision = previous_revision + 1
+                        live_run.revision = new_revision
+                        live_run.updated_at = now
+                        db.add(live_run)
+
+                # Phase 4: Release held_lane BEFORE invoking canonical Stop owner so it can acquire its own flock.
+                if held_lane is not None:
+                    held_lane.release()
+                    held_lane = None
+
+                # Phase 5: Delegate Stop/release sequence.
+                # Note: repo_repair_stop._positive_witness does not yet accept repository:physical-cleanup:v1
+                # without repository:cleanup/readback; calling stop_repository_root directly on a dispatched
+                # close_no_result Root would commit a dangling repository:stop-intent:v1 before raising.
+                # Keep stop_status=PENDING honestly until that separate Stop-witness slice lands.
+                runner = self._stop_runner
+                if runner is None and source_service is not None and jobs is not None:
+                    if journal["result_recorded"]:
+                        runner = self._default_stop_runner
+                    else:
+                        stop_status = StopDelegationStatus.PENDING
+                if runner is None:
+                    if stop_status is StopDelegationStatus.NOT_APPLICABLE:
+                        stop_status = StopDelegationStatus.UNAVAILABLE
+                else:
+                    stop_reason = (
+                        str(journal["stop_intent_reason"])
+                        if journal["stop_requested"] and journal.get("stop_intent_reason")
+                        else "operator_cancelled"
+                    )
+                    try:
+                        stop_result = await runner(
+                            service=source_service,
+                            jobs=jobs,
+                            job_id=job_id,
+                            owner_principal_id=owner_principal_id,
+                            owner_session_id=owner_session_id,
+                            reason=stop_reason,
+                        )
+                        stop_status = (
+                            StopDelegationStatus.PENDING
+                            if bool(stop_result.get("pending"))
+                            else StopDelegationStatus.COMPLETED
+                        )
+                    except Exception as exc:
+                        _logger.warning(
+                            "ADR-043 canonical Stop delegation remained pending for job_id=%s: %s",
+                            job_id,
+                            type(exc).__name__,
+                        )
+                        stop_status = StopDelegationStatus.PENDING
+
+                # Phase 6: Read back actual committed DB state and emit AuditEvent with the EXACT final receipt_digest.
+                async with database.get_session() as db:
+                    post_run = (
+                        await db.execute(
+                            select(WorkflowRunState)
+                            .where(col(WorkflowRunState.run_identity) == job_id)
+                            .execution_options(populate_existing=True)
+                        )
+                    ).scalar_one_or_none()
+                    post_task = (
+                        (
+                            await db.execute(
+                                select(WorkBoardTask)
+                                .where(col(WorkBoardTask.task_id) == task_id)
+                                .execution_options(populate_existing=True)
+                            )
+                        ).scalar_one_or_none()
+                        if task_id is not None
+                        else None
+                    )
+                    if post_run is not None:
+                        new_run_status = str(post_run.status)
+                        new_revision = int(post_run.revision)
+                    if post_task is not None:
+                        new_task_status = str(getattr(post_task.status, "value", post_task.status))
+
+                    receipt_body = {
+                        "task_id": task_id,
+                        "attempt_id": attempt_id,
+                        "job_id": job_id,
+                        "owner_principal_id": owner_principal_id,
+                        "action": resolved_action.value,
+                        "outcome": outcome.value,
+                        "reason": decision.reason,
+                        "classification": decision.classification,
+                        "effects": decision.effects,
+                        "producer_gone_kind": producer_proof,
+                        "descendants_gone_kind": descendants_proof,
+                        "stop_status": stop_status.value,
+                        "previous_run_status": previous_run_status,
+                        "new_run_status": new_run_status,
+                        "previous_revision": previous_revision,
+                        "new_revision": new_revision,
+                        "fencing_token": current_fence,
+                    }
+                    receipt_digest = _digest_payload(receipt_body)
+                    db.add(
+                        AuditEvent(
+                            id=audit_event_id,
+                            actor=owner_principal_id,
+                            event_type=f"repo_restart_recovery_{outcome.value}",
+                            tool_name="repo_restart_reconciler",
+                            summary=f"ADR-043 kernel-proof restart physical cleanup ({decision.reason})",
+                            details_json=json.dumps(
+                                {
+                                    **receipt_body,
+                                    "receipt_digest": receipt_digest,
+                                    "subreaper_cleanup_proven": subreaper_proven,
+                                    "physical_cleanup_record": physical_record_dict,
+                                },
+                                sort_keys=True,
+                            ),
+                        )
+                    )
+            else:
+                # decision.action == "resume": verify fence, release lane, then delegate to canonical owner.
+                async with database.get_session() as db:
+                    await db.execute(text("BEGIN IMMEDIATE"))
+                    await self._verify_fenced_rows(
+                        db,
+                        job_id=job_id,
+                        owner_principal_id=owner_principal_id,
+                        previous_revision=previous_revision,
+                        current_fence=current_fence,
+                        task_id=task_id,
+                        attempt_id=attempt_id,
+                        expected_task_revision=expected_task_revision,
+                        expected_fencing_token=expected_fencing_token,
+                    )
+
+                if journal["stop_requested"]:
+                    runner = self._stop_runner
+                    if runner is None and source_service is not None and jobs is not None:
+                        runner = self._default_stop_runner
+                    if runner is None:
+                        raise RepoRestartRecoveryError(
+                            RecoveryRefusalCode.WITNESS_UNVERIFIED,
+                            "Canonical Stop owner is required to resume stop_intent; refusing direct status write",
+                            status_code=409,
+                        )
+                    if held_lane is not None:
+                        held_lane.release()
+                        held_lane = None
+                    stop_reason = str(journal.get("stop_intent_reason") or "operator_cancelled")
+                    try:
+                        stop_result = await runner(
+                            service=source_service,
+                            jobs=jobs,
+                            job_id=job_id,
+                            owner_principal_id=owner_principal_id,
+                            owner_session_id=owner_session_id,
+                            reason=stop_reason,
+                        )
+                        stop_status = (
+                            StopDelegationStatus.PENDING
+                            if bool(stop_result.get("pending"))
+                            else StopDelegationStatus.COMPLETED
+                        )
+                    except RepoRestartRecoveryError:
+                        raise
+                    except Exception as exc:
+                        raise RepoRestartRecoveryError(
+                            RecoveryRefusalCode.WITNESS_UNVERIFIED,
+                            f"Canonical Stop owner rejected resume ({type(exc).__name__})",
+                            status_code=409,
+                        ) from exc
+                else:
+                    publisher = self._completion_publisher
+                    if publisher is None and source_service is not None and jobs is not None:
+                        publisher = self._default_publish_completion
+                    if publisher is None:
+                        raise RepoRestartRecoveryError(
+                            RecoveryRefusalCode.WITNESS_UNVERIFIED,
+                            "Canonical completion writer is required to resume recorded result; refusing direct status write",
+                            status_code=409,
+                        )
+                    if held_lane is not None:
+                        held_lane.release()
+                        held_lane = None
+                    try:
+                        await publisher(
+                            service=source_service,
+                            jobs=jobs,
+                            job_id=job_id,
+                            owner_principal_id=owner_principal_id,
+                            owner_session_id=owner_session_id,
+                            expected_job_revision=previous_revision,
+                        )
+                    except RepoRestartRecoveryError:
+                        raise
+                    except Exception as exc:
+                        raise RepoRestartRecoveryError(
+                            RecoveryRefusalCode.WITNESS_UNVERIFIED,
+                            f"Canonical completion writer rejected resume ({type(exc).__name__})",
+                            status_code=409,
+                        ) from exc
+
+                async with database.get_session() as db:
+                    resumed_run = (
+                        await db.execute(
+                            select(WorkflowRunState)
+                            .where(col(WorkflowRunState.run_identity) == job_id)
+                            .execution_options(populate_existing=True)
+                        )
+                    ).scalar_one_or_none()
+                    resumed_task = (
+                        (
+                            await db.execute(
+                                select(WorkBoardTask)
+                                .where(col(WorkBoardTask.task_id) == task_id)
+                                .execution_options(populate_existing=True)
+                            )
+                        ).scalar_one_or_none()
+                        if task_id is not None
+                        else None
+                    )
+                    if resumed_run is not None:
+                        new_run_status = str(resumed_run.status)
+                        new_revision = int(resumed_run.revision)
+                    else:
+                        new_revision = previous_revision
+                    if resumed_task is not None:
+                        new_task_status = str(getattr(resumed_task.status, "value", resumed_task.status))
+
+                    receipt_body = {
+                        "task_id": task_id,
+                        "attempt_id": attempt_id,
+                        "job_id": job_id,
+                        "owner_principal_id": owner_principal_id,
+                        "action": resolved_action.value,
+                        "outcome": outcome.value,
+                        "reason": decision.reason,
+                        "classification": decision.classification,
+                        "effects": decision.effects,
+                        "producer_gone_kind": producer_proof,
+                        "descendants_gone_kind": descendants_proof,
+                        "stop_status": stop_status.value,
+                        "previous_run_status": previous_run_status,
+                        "new_run_status": new_run_status,
+                        "previous_revision": previous_revision,
+                        "new_revision": new_revision,
+                        "fencing_token": current_fence,
+                    }
+                    receipt_digest = _digest_payload(receipt_body)
+                    db.add(
+                        AuditEvent(
+                            id=audit_event_id,
+                            actor=owner_principal_id,
+                            event_type=f"repo_restart_recovery_{outcome.value}",
+                            tool_name="repo_restart_reconciler",
+                            summary=f"ADR-043 kernel-proof restart resume ({decision.reason})",
+                            details_json=json.dumps(
+                                {
+                                    **receipt_body,
+                                    "receipt_digest": receipt_digest,
+                                    "subreaper_cleanup_proven": subreaper_proven,
+                                    "physical_cleanup_record": None,
+                                    "delegated_to_canonical_writer": True,
+                                },
+                                sort_keys=True,
+                            ),
+                        )
+                    )
 
             return ReconciliationReceipt(
                 task_id=task_id,
@@ -1352,9 +1853,10 @@ class RepoRestartReconciler:
                 previous_task_status=previous_task_status,
                 new_task_status=new_task_status,
                 previous_revision=previous_revision,
-                new_revision=previous_revision + 1,
+                new_revision=new_revision,
                 fencing_token=current_fence,
                 physical_cleanup_record=physical_record_dict,
+                stop_status=stop_status,
                 audit_event_id=audit_event_id,
                 receipt_digest=receipt_digest,
             )
@@ -1371,6 +1873,8 @@ class RepoRestartReconciler:
         expected_job_revision: int | None = None,
         expected_fencing_token: int | None = None,
         action: SourceRecoveryAction | str = SourceRecoveryAction.RECONCILE_RESTART_RECOVERY,
+        source_service: Any = None,
+        jobs: Any = None,
     ) -> ReconciliationReceipt:
         """Resolve a wedged WorkBoard task + latest open attempt + workflow run and reconcile it."""
         async with database.get_session() as db:
@@ -1425,15 +1929,20 @@ class RepoRestartReconciler:
             attempt_id=attempt_id,
             expected_task_revision=expected_task_revision,
             action=action,
+            source_service=source_service,
+            jobs=jobs,
         )
 
 
 repo_restart_reconciler = RepoRestartReconciler()
 
 __all__ = [
+    "CanonicalCompletionPublisher",
+    "CanonicalStopRunner",
     "MAX_PHYSICAL_CLEANUP_BYTES",
     "PHYSICAL_CLEANUP_CHECKPOINT_ID",
     "PhysicalCleanupRecord",
+    "PhysicalCleanupStage",
     "ProducerObserver",
     "ReconciliationReceipt",
     "RecoveryOutcome",
@@ -1444,5 +1953,6 @@ __all__ = [
     "SourceRecoveryAction",
     "SourceRecoveryRequest",
     "StageRemover",
+    "StopDelegationStatus",
     "repo_restart_reconciler",
 ]

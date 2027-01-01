@@ -3290,19 +3290,123 @@ async def recover_task_repository_source(
     body: SourceRecoveryRequest,
 ):
     """Unblock a wedged repository task via ADR-043 kernel-proof restart reconciliation."""
+    from sqlmodel import col, desc
     from src.api.capabilities import _require_authenticated_capability_operator
+    from src.api.workflows_repo_repair import _has_live_repo_producer
     from src.execution import repo_restart_reconciler as reconciler_mod
 
     response.headers["Cache-Control"] = "no-store"
     operator = _require_authenticated_capability_operator(request)
+    owner_principal_id = operator.principal.principal_id
     try:
-        receipt = await reconciler_mod.repo_restart_reconciler.reconcile_task(
-            owner_principal_id=operator.principal.principal_id,
-            task_id=task_id,
-            expected_task_revision=body.expected_task_revision,
+        # Resolve task/attempt ownership and enforce ADR-043 boot-orphan fence
+        # matching POST /api/workflows/repo-repair/{job_id}/source-recovery.
+        async with get_session() as db:
+            task = (
+                await db.execute(select(WorkBoardTask).where(col(WorkBoardTask.task_id) == task_id))
+            ).scalar_one_or_none()
+            if task is None:
+                raise reconciler_mod.RepoRestartRecoveryError(
+                    reconciler_mod.RecoveryRefusalCode.NOT_FOUND,
+                    f"WorkBoard task '{task_id}' not found",
+                    status_code=404,
+                )
+            if task.owner_principal_id != owner_principal_id:
+                raise reconciler_mod.RepoRestartRecoveryError(
+                    reconciler_mod.RecoveryRefusalCode.OWNER_MISMATCH,
+                    "WorkBoard task belongs to another principal",
+                    status_code=403,
+                )
+            if task.task_revision != body.expected_task_revision:
+                raise reconciler_mod.RepoRestartRecoveryError(
+                    reconciler_mod.RecoveryRefusalCode.LEASE_FENCE_MISMATCH,
+                    "Task revision changed before recovery",
+                    details={
+                        "expected_task_revision": body.expected_task_revision,
+                        "actual_task_revision": task.task_revision,
+                    },
+                )
+            attempt = (
+                await db.execute(
+                    select(WorkBoardAttempt)
+                    .where(col(WorkBoardAttempt.task_id) == task_id)
+                    .order_by(desc(col(WorkBoardAttempt.created_at)), desc(col(WorkBoardAttempt.attempt_id)))
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if attempt is None or not attempt.workflow_run_id:
+                raise reconciler_mod.RepoRestartRecoveryError(
+                    reconciler_mod.RecoveryRefusalCode.ATTEMPT_NOT_RECOVERABLE,
+                    "WorkBoard task has no linked durable workflow attempt to recover",
+                )
+            if attempt.ended_at is not None:
+                raise reconciler_mod.RepoRestartRecoveryError(
+                    reconciler_mod.RecoveryRefusalCode.ATTEMPT_NOT_RECOVERABLE,
+                    "Latest WorkBoard attempt has already ended and is not recoverable",
+                )
+            attempt_id = str(attempt.attempt_id)
+            job_id = str(attempt.workflow_run_id)
+            run = (
+                await db.execute(select(WorkflowRunState).where(col(WorkflowRunState.run_identity) == job_id))
+            ).scalar_one_or_none()
+            if run is None:
+                raise reconciler_mod.RepoRestartRecoveryError(
+                    reconciler_mod.RecoveryRefusalCode.NOT_FOUND,
+                    f"Workflow run '{job_id}' not found",
+                    status_code=404,
+                )
+            if run.owner_principal_id != owner_principal_id:
+                raise reconciler_mod.RepoRestartRecoveryError(
+                    reconciler_mod.RecoveryRefusalCode.OWNER_MISMATCH,
+                    "Workflow run belongs to another principal",
+                    status_code=403,
+                )
+
+        from src.work_board.general_task import GeneralTaskService
+        from src.workflows.repo_repair import RepoRepairService
+
+        tasks = getattr(dispatcher, "general_tasks", None)
+        source = getattr(tasks, "repository_source_service", None)
+        if (
+            type(tasks) is not GeneralTaskService
+            or not tasks.started
+            or type(source) is not RepoRepairService
+            or source.jobs is None
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "repository_source_recovery_unavailable",
+                    "operator_visible": True,
+                    "no_learning": True,
+                },
+            )
+        restart_orphans = getattr(source, "_restart_orphans", None)
+        if (
+            restart_orphans is None
+            or job_id not in restart_orphans
+            or _has_live_repo_producer(source, job_id)
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "repository_source_recovery_unavailable",
+                    "operator_visible": True,
+                    "no_learning": True,
+                },
+            )
+
+        receipt = await reconciler_mod.repo_restart_reconciler.reconcile_run(
+            owner_principal_id=owner_principal_id,
+            job_id=job_id,
             expected_job_revision=body.expected_job_revision,
             expected_fencing_token=body.expected_fencing_token,
+            task_id=task_id,
+            attempt_id=attempt_id,
+            expected_task_revision=body.expected_task_revision,
             action=body.action,
+            source_service=source,
+            jobs=source.jobs,
         )
         return receipt.model_dump(mode="json")
     except reconciler_mod.RepoRestartRecoveryError as exc:

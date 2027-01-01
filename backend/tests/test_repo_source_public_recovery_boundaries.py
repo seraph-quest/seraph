@@ -22,6 +22,8 @@ from tests.test_general_task_planner import accounting_db, forbid_external_infer
 # action is held fail-closed (HTTP 503) for #1009; the inference deadline cap
 # these journeys also cover is proven without it in
 # test_repository_work_natural_intent.py.
+# ADR-043 Principle 4 keeps non-boot-orphan/live-producer public Source recovery
+# at HTTP 503 pending Slice 8 full-service restart acceptance (#1063).
 pytestmark = pytest.mark.skip(
     reason="public Source crash recovery is held (fail-closed 503) pending the managed-recovery follow-up #1063")
 

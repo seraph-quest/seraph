@@ -467,9 +467,9 @@ def source_payload(row: GitHubActivitySource | None) -> dict[str, Any]:
 
 
 OTHER_IDENTITY_ACTIVE_MESSAGE = (
-    "A GitHub source enabled under another ownership identity of this workspace is on and collecting with the "
-    "local gh login. Recover that ownership (log in with its recovery code, or from the browser that holds its "
-    "continuity cookie) to manage it, or stop it here.")
+    "A GitHub source enabled under another account link of this workspace is on and collecting with the "
+    "local gh login. Sign in from the browser you used to set up Seraph, or use your recovery code, "
+    "to manage it — or stop it here.")
 
 
 def other_identity_source_payload(row: GitHubActivitySource) -> dict[str, Any]:
@@ -1472,10 +1472,10 @@ def _day(value: str | None, tz: ZoneInfo) -> date:
 
 
 OWNERSHIP_REQUIRED_MESSAGE = (
-    "This login has no ownership identity. If you or another login enabled the GitHub activity source before, "
-    "recover that ownership first: log in with your recovery code, or from the browser that holds your "
-    "continuity cookie. Enrolling a new ownership identity leaves an earlier source with the old identity. "
-    "Enroll only if you never had one (Operator ownership and recovery, the bar above the cockpit).")
+    "This sign-in isn't linked to your Seraph account history yet. If you or another sign-in turned on "
+    "GitHub activity before, sign in from the browser you used to set up Seraph, or use your recovery code "
+    "first. Starting a new account link leaves an earlier source under the previous link. "
+    "Set up a new link only if you never had one (Operator ownership and recovery, the bar above the cockpit).")
 
 
 @github_activity_router.get("")

@@ -282,8 +282,14 @@ export function AccountRecoverySection({
         ) : (
           <div className="px-sidebar-stack">
             <div className="px-muted">
-              Active ownership identity: <code>{session?.operator_identity_id}</code>
+              Your account recovery link is active.
             </div>
+            <details className="px-muted">
+              <summary style={{ cursor: "pointer" }}>Advanced details</summary>
+              <div>
+                Ownership identity: <code>{session?.operator_identity_id}</code>
+              </div>
+            </details>
             <div className="px-row-gap">
               <PixelButton
                 variant={ButtonVariant.Secondary}
@@ -305,7 +311,7 @@ export function AccountRecoverySection({
                   onChange={(e) => setRevokeConfirmed(e.target.checked)}
                 />
                 <span className="px-muted">
-                  Revoke this ownership identity and sign out all active sessions
+                  Remove this account link and sign out all active devices
                 </span>
               </label>
               <div className="px-row-gap">

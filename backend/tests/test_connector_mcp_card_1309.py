@@ -554,3 +554,63 @@ async def test_a_legacy_server_counts_every_tool_it_exposes(client, db, mcp):
     assert len(mcp.manager.get_tools()) == 3
     assert (card["allowed_count"], card["left_off"], [tool["name"] for tool in card["tools"]]) == (
         3, {"name_collisions": 0, "unshowable": 2, "look_alike": 0}, ["search_issues"])
+
+
+async def test_mcp_card_credential_stores_in_vault_without_echo(client, db, mcp, caplog):
+    await _open()
+    await _install(client)
+    secret_token = "mcp-write-only-bearer-token-424242"
+
+    # Header-injection control chars (including trailing CRLF) fail closed with 422.
+    for bad_token in (f"{secret_token}\r\nX-Injected: 1", f"{secret_token}\r\n"):
+        bad = await client.post(
+            "/api/connectors/mcp/tracker/credential",
+            json={"token": bad_token},
+            headers=ORIGIN,
+        )
+        assert bad.status_code == 422
+        assert bad.headers.get("cache-control") == "no-store"
+        assert bad.json()["detail"]["code"] == "mcp_credential_invalid"
+        assert secret_token not in bad.text
+
+    # Missing server fails closed with 404.
+    missing = await client.post(
+        "/api/connectors/mcp/nonexistent/credential",
+        json={"token": secret_token},
+        headers=ORIGIN,
+    )
+    assert missing.status_code == 404
+    assert missing.headers.get("cache-control") == "no-store"
+
+    # Display URL strips userinfo and query strings.
+    from src.connectors.mcp_cards import _safe_display_url
+    assert _safe_display_url("https://user:pass@mcp.example.com:8443/mcp?api_key=secret#frag") == (
+        "https://mcp.example.com:8443/mcp"
+    )
+
+    caplog.clear()
+    saved = await client.post(
+        "/api/connectors/mcp/tracker/credential",
+        json={"token": secret_token},
+        headers=ORIGIN,
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.headers.get("cache-control") == "no-store"
+    assert saved.json()["credential_configured"] is True
+    assert secret_token not in saved.text
+
+    # Config uses a Vault placeholder, never the raw plaintext token.
+    cfg = mcp.manager.server_config("tracker")
+    assert cfg is not None
+    auth_header = cfg["headers"]["Authorization"]
+    assert auth_header.startswith("Bearer ${vault:")
+    assert secret_token not in auth_header
+
+    # GET card list and logs/audit never echo the raw token.
+    listed = await client.get("/api/connectors/mcp", headers=ORIGIN)
+    assert listed.status_code == 200
+    assert listed.json()["cards"][0]["credential_configured"] is True
+    assert listed.json()["cards"][0]["url"] == URL
+    assert secret_token not in listed.text
+    assert secret_token not in caplog.text
+    assert secret_token not in repr(mcp.events)

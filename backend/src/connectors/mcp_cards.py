@@ -41,6 +41,7 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping
 import unicodedata
+from urllib.parse import urlsplit, urlunsplit
 
 from src.connectors.manifest import (MAX_DISPLAY_NAME, MAX_MCP_TOOLS, MAX_MCP_TOOL_NAME, MCP_DATA_CLASS,
                                      MCP_SEND_APPROVAL, SCHEMA, ConnectorManifest, ConnectorManifestInvalid,
@@ -81,6 +82,28 @@ def _slug(value: str) -> str:
 def connector_id_for(server_name: str) -> str:
     """A manifest id for one server name: ``mcp_<slug>``, at most 48 characters."""
     return ("mcp_" + _slug(server_name))[:48].rstrip("_")
+
+
+def _safe_display_url(raw: Any) -> str:
+    """Return an endpoint URL without userinfo, query string, or fragment."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return ""
+    if not parts.scheme or not parts.hostname:
+        return ""
+    host = parts.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        return ""
+    netloc = f"{host}:{port}" if port is not None else host
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
 def _plain(value: str, limit: int, fallback: str) -> str:
@@ -220,10 +243,25 @@ def build_card(server_name: str, manager: Any) -> dict[str, Any]:
     enabled = bool(config.get("enabled", True))
     deferred = bool(getattr(manager, "is_seam_deferred", lambda _name: False)(server_name))
     store_source = resolve_mcp_store_source(config)
+    headers = config.get("headers") if isinstance(config.get("headers"), dict) else None
+    credential_configured = False
+    inspect_headers = getattr(manager, "inspect_headers", None)
+    if headers and callable(inspect_headers):
+        try:
+            missing_env, missing_vault, cred_sources = inspect_headers(headers)
+            credential_configured = (
+                not missing_env
+                and not missing_vault
+                and any(src in cred_sources for src in ("vault", "env"))
+            )
+        except Exception:
+            credential_configured = False
     return {
         "server": server_name,
         "connector_id": manifest.connector_id,
         "display_name": manifest.display_name,
+        "url": _safe_display_url(config.get("url")),
+        "credential_configured": credential_configured,
         "state": card_state(enabled=enabled, connected=connected, allowed=allowed_count, deferred=deferred),
         "enabled": enabled,
         "connected": connected,

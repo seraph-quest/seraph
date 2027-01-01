@@ -2,16 +2,18 @@
 
 Assembles an owner-scoped morning overview from existing local Seraph owners
 with zero model inference by default (``allow_model_inference=False``):
-* Active goals
-* WorkBoard items
-* Recent memory & entity updates (tombstone-filtered, secret-redacted)
-* Connector deltas (strictly local DB readback — zero external provider calls)
-* Research radar findings (persisted dossiers and inbox captures)
+* Active goals (strictly owner-scoped)
+* WorkBoard items (strictly owner-scoped)
+* Recent owner-scoped Entity Wiki fact updates (workspace-global ``Memory``
+  rows without an owner column are strictly omitted)
+* Connector deltas (strictly local DB readback filtered by ``since`` — zero
+  external provider calls or subprocesses)
+* Research radar findings (strictly owner-tagged persisted dossiers & inbox
+  captures; untagged and foreign entries are omitted)
 
 An optional synthesis hook may run ONLY when BOTH ``allow_model_inference=True``
-AND ``synthesis_consent_granted=True``, routing through an injected admitted
-callback or Seraph's existing admission/policy boundary with zero cross-provider
-fallback.
+AND ``synthesis_consent_granted=True`` AND the shared admission broker reports
+ready (zero cross-provider fallback).
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ import hashlib
 import inspect
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select as sa_select
@@ -37,10 +40,7 @@ from src.db.models import (
     GitHubActivitySource,
     Goal,
     GoalStatus,
-    Memory,
     MemoryEntity,
-    MemoryStatus,
-    MemoryTombstone,
     WorkBoardStatus,
     WorkBoardTask,
 )
@@ -90,6 +90,7 @@ class MorningBriefSynthesisStatus(StrEnum):
 
     DISABLED = "disabled"
     SKIPPED_NO_CONSENT = "skipped_no_consent"
+    SKIPPED_UNAVAILABLE = "skipped_unavailable"
     SKIPPED_EMPTY = "skipped_empty"
     SYNTHESIZED = "synthesized"
     DEGRADED = "degraded"
@@ -168,11 +169,50 @@ def _truncate_safe(value: Any, limit: int = _MAX_ITEM_TEXT) -> str:
     return collapsed[: max(1, limit - 3)].rstrip() + "..."
 
 
+def _sanitize_brief_url(raw_url: Any) -> str | None:
+    """Allow only credential-free http/https URLs; strip userinfo, query, and fragment."""
+    if not isinstance(raw_url, str):
+        return None
+    candidate = raw_url.strip()
+    if not candidate or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate):
+        return None
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    hostname = parsed.hostname.lower()
+    host_display = f"[{hostname}]" if ":" in hostname else hostname
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
+        netloc = f"{host_display}:{port}"
+    else:
+        netloc = host_display
+    return urlunsplit((scheme, netloc, parsed.path or "/", "", ""))[:1024]
+
+
 def _iso_utc(value: datetime | None) -> str | None:
     if value is None:
         return None
     aware = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
     return aware.astimezone(timezone.utc).isoformat()
+
+
+def _parse_aware_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def _validate_brief_date(brief_date: str | None, now: datetime) -> str:
@@ -299,68 +339,54 @@ async def _collect_memory_updates(
     since: datetime,
     limit: int,
 ) -> MorningBriefSection:
+    """Collect strictly owner-scoped Entity Wiki facts.
+
+    Workspace-global ``Memory`` rows carry no owner column and are strictly
+    omitted to prevent cross-owner leakage.
+    """
+    if not owner_identity_id:
+        return MorningBriefSection(
+            kind=BriefSectionKind.MEMORY_UPDATES,
+            title="Memory & Entity Updates",
+            status=BriefSourceStatus.UNCONFIGURED,
+            item_count=0,
+            items=[],
+            detail="No enrolled operator identity bound; unscoped_memory_omitted.",
+        )
+
     items: list[MorningBriefItem] = []
     try:
         async with db_engine.get_session() as db:
-            if owner_identity_id:
-                fact_rows = (
-                    await db.execute(
-                        sa_select(
-                            col(MemoryFact.fact_id),
-                            col(MemoryEntity.canonical_name),
-                            col(MemoryFact.predicate),
-                            col(MemoryFact.value_text),
-                            col(MemoryFact.updated_at),
-                        )
-                        .join(MemoryEntity, col(MemoryFact.entity_id) == col(MemoryEntity.id))
-                        .where(
-                            col(MemoryFact.owner_identity_id) == owner_identity_id,
-                            col(MemoryFact.status) == "active",
-                            col(MemoryFact.updated_at) >= since,
-                        )
-                        .order_by(col(MemoryFact.updated_at).desc(), col(MemoryFact.fact_id).asc())
-                        .limit(limit)
+            fact_rows = (
+                await db.execute(
+                    sa_select(
+                        col(MemoryFact.fact_id),
+                        col(MemoryEntity.canonical_name),
+                        col(MemoryFact.predicate),
+                        col(MemoryFact.value_text),
+                        col(MemoryFact.updated_at),
                     )
-                ).all()
-                for fact_id, entity_name, predicate, value_text, updated_at in fact_rows:
-                    items.append(
-                        MorningBriefItem(
-                            id=f"fact:{fact_id}",
-                            title=_truncate_safe(f"{entity_name} — {predicate}"),
-                            summary=_truncate_safe(value_text),
-                            source="entity_wiki",
-                            status="active",
-                            updated_at=_iso_utc(updated_at),
-                        )
+                    .join(MemoryEntity, col(MemoryFact.entity_id) == col(MemoryEntity.id))
+                    .where(
+                        col(MemoryFact.owner_identity_id) == owner_identity_id,
+                        col(MemoryFact.status) == "active",
+                        col(MemoryFact.updated_at) >= since,
                     )
-
-            remaining = limit - len(items)
-            if remaining > 0:
-                tombstoned = sa_select(col(MemoryTombstone.memory_id))
-                memory_rows = (
-                    await db.execute(
-                        select(Memory)
-                        .where(
-                            col(Memory.status) == MemoryStatus.active,
-                            col(Memory.updated_at) >= since,
-                            col(Memory.id).notin_(tombstoned),
-                        )
-                        .order_by(col(Memory.updated_at).desc(), col(Memory.id).asc())
-                        .limit(remaining)
+                    .order_by(col(MemoryFact.updated_at).desc(), col(MemoryFact.fact_id).asc())
+                    .limit(limit)
+                )
+            ).all()
+            for fact_id, entity_name, predicate, value_text, updated_at in fact_rows:
+                items.append(
+                    MorningBriefItem(
+                        id=f"fact:{fact_id}",
+                        title=_truncate_safe(f"{entity_name} — {predicate}"),
+                        summary=_truncate_safe(value_text),
+                        source="entity_wiki",
+                        status="active",
+                        updated_at=_iso_utc(updated_at),
                     )
-                ).scalars().all()
-                for mem in memory_rows:
-                    label = mem.summary or mem.content
-                    items.append(
-                        MorningBriefItem(
-                            id=f"memory:{mem.id}",
-                            title=_truncate_safe(label, 120) or "Memory update",
-                            summary=_truncate_safe(mem.content),
-                            source="memory",
-                            status=str(getattr(mem.status, "value", mem.status)),
-                            updated_at=_iso_utc(mem.updated_at),
-                        )
-                    )
+                )
     except (SQLAlchemyError, OSError, RuntimeError, ValueError):
         return MorningBriefSection(
             kind=BriefSectionKind.MEMORY_UPDATES,
@@ -368,7 +394,7 @@ async def _collect_memory_updates(
             status=BriefSourceStatus.DEGRADED,
             item_count=0,
             items=[],
-            detail="Memory and entity updates could not be read.",
+            detail="Owner-scoped entity wiki updates could not be read; unscoped_memory_omitted.",
             degraded=True,
         )
 
@@ -379,7 +405,7 @@ async def _collect_memory_updates(
             status=BriefSourceStatus.EMPTY,
             item_count=0,
             items=[],
-            detail="No recent memory or entity updates in window.",
+            detail="No recent owner-scoped entity updates in window (unscoped_memory_omitted).",
         )
     return MorningBriefSection(
         kind=BriefSectionKind.MEMORY_UPDATES,
@@ -387,7 +413,7 @@ async def _collect_memory_updates(
         status=BriefSourceStatus.OK,
         item_count=len(items),
         items=items,
-        detail=f"{len(items)} recent memory/entity update(s).",
+        detail=f"{len(items)} recent owner-scoped entity update(s) (unscoped_memory_omitted).",
     )
 
 
@@ -455,6 +481,15 @@ def _classify_connector_detail(status: ResearchSourceStatus, detail: str) -> Bri
     return BriefSourceStatus.UNCONFIGURED
 
 
+def _extract_entry_timestamp(entry: dict[str, Any]) -> datetime | None:
+    for key in ("occurred_at", "received_at", "fetched_at", "created_at"):
+        raw = entry.get(key)
+        parsed = _parse_aware_utc(raw)
+        if parsed is not None:
+            return parsed
+    return None
+
+
 async def _collect_connector_deltas(
     *,
     principal: TrustPrincipal,
@@ -462,12 +497,13 @@ async def _collect_connector_deltas(
     since: datetime,
     limit: int,
 ) -> MorningBriefSection:
+    since_utc = since.astimezone(timezone.utc) if since.tzinfo is not None else since.replace(tzinfo=timezone.utc)
     items: list[MorningBriefItem] = []
     source_states: list[BriefSourceStatus] = []
     notes: list[str] = []
 
     readers: tuple[tuple[str, Any], ...] = (
-        ("github", lambda: _read_github_db_deltas(owner_identity_id=owner_identity_id, since=since, limit=limit)),
+        ("github", lambda: _read_github_db_deltas(owner_identity_id=owner_identity_id, since=since_utc, limit=limit)),
         ("gmail", lambda: _read_google_connector_bindings("gmail", principal, limit)),
         ("calendar", lambda: _read_google_connector_bindings("calendar", principal, limit)),
         ("slack", lambda: _read_native_sdk_connector_evidence("slack", principal, limit)),
@@ -481,6 +517,18 @@ async def _collect_connector_deltas(
             source_states.append(BriefSourceStatus.DEGRADED)
             notes.append(f"{connector_name}:unavailable")
             continue
+
+        # Filter non-github connector deltas strictly by `since_utc`; omit undated/older rows.
+        if connector_name != "github":
+            filtered_items = [
+                entry for entry in raw_items
+                if (ts := _extract_entry_timestamp(entry)) is not None and ts >= since_utc
+            ]
+            if raw_status is ResearchSourceStatus.COLLECTED and not filtered_items:
+                raw_status = ResearchSourceStatus.EMPTY
+                detail = f"{connector_name}:0_item(s)_in_window"
+            raw_items = filtered_items
+
         mapped = _classify_connector_detail(raw_status, detail)
         source_states.append(mapped)
         notes.append(detail)
@@ -489,6 +537,7 @@ async def _collect_connector_deltas(
             continue
         for entry in raw_items[:remaining]:
             entry_id = str(entry.get("id") or f"{connector_name}:{len(items)}")
+            entry_ts = _extract_entry_timestamp(entry)
             items.append(
                 MorningBriefItem(
                     id=f"{connector_name}:{entry_id}"[:256],
@@ -496,12 +545,8 @@ async def _collect_connector_deltas(
                     summary=_truncate_safe(entry.get("summary") or entry.get("capability_id") or ""),
                     source=connector_name,
                     status=str(entry.get("status") or mapped.value)[:64],
-                    url=str(entry["url"])[:1024] if isinstance(entry.get("url"), str) and entry["url"].strip() else None,
-                    updated_at=(
-                        str(entry.get("occurred_at") or entry.get("received_at") or entry.get("fetched_at") or entry.get("created_at"))
-                        if any(entry.get(k) for k in ("occurred_at", "received_at", "fetched_at", "created_at"))
-                        else None
-                    ),
+                    url=_sanitize_brief_url(entry.get("url")),
+                    updated_at=entry_ts.isoformat() if entry_ts is not None else None,
                 )
             )
 
@@ -536,11 +581,17 @@ async def _collect_connector_deltas(
 def _collect_research_radar(
     *,
     workspace_dir: Path,
+    owner_principal_id: str,
     limit: int,
 ) -> MorningBriefSection:
+    """Read strictly owner-tagged dossiers & inbox captures (omit untagged/foreign rows)."""
     items: list[MorningBriefItem] = []
     try:
-        dossiers = list_persisted_dossiers(workspace_dir=workspace_dir, limit=min(3, limit))
+        dossiers = list_persisted_dossiers(
+            workspace_dir=workspace_dir,
+            limit=min(3, limit),
+            owner_principal_id=owner_principal_id,
+        )
         for dossier in dossiers:
             items.append(
                 MorningBriefItem(
@@ -554,7 +605,10 @@ def _collect_research_radar(
             )
         remaining = limit - len(items)
         if remaining > 0:
-            captures, _ = InboxCaptureStore(workspace_dir=workspace_dir).list_captures(limit=remaining)
+            captures, _ = InboxCaptureStore(workspace_dir=workspace_dir).list_captures(
+                limit=remaining,
+                owner_principal_id=owner_principal_id,
+            )
             for cap in captures:
                 items.append(
                     MorningBriefItem(
@@ -563,7 +617,7 @@ def _collect_research_radar(
                         summary=_truncate_safe(cap.content),
                         source=f"inbox:{cap.source.value}",
                         status="captured",
-                        url=cap.url,
+                        url=_sanitize_brief_url(cap.url),
                         updated_at=cap.captured_at,
                     )
                 )
@@ -585,7 +639,7 @@ def _collect_research_radar(
             status=BriefSourceStatus.EMPTY,
             item_count=0,
             items=[],
-            detail="No persisted research dossiers or inbox captures yet.",
+            detail="No owner-scoped research dossiers or inbox captures yet.",
         )
     return MorningBriefSection(
         kind=BriefSectionKind.RESEARCH_RADAR,
@@ -641,7 +695,8 @@ def _render_markdown(brief: MorningBrief) -> str:
             lines.append(f"_{section.detail}_")
             lines.append("")
         for item in section.items:
-            suffix = f" ({item.url})" if item.url else ""
+            safe_url = _sanitize_brief_url(item.url)
+            suffix = f" ({safe_url})" if safe_url else ""
             if item.summary:
                 lines.append(f"- **{item.title}**: {item.summary}{suffix}")
             else:
@@ -649,6 +704,18 @@ def _render_markdown(brief: MorningBrief) -> str:
         if section.items:
             lines.append("")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _broker_is_ready(broker_status: Any) -> tuple[bool, str]:
+    if not isinstance(broker_status, dict):
+        return False, "admission_broker_status_invalid"
+    if bool(broker_status.get("degraded")):
+        code = str(broker_status.get("degradation_code") or "degraded")
+        return False, f"admission_broker_degraded:{code}"
+    state = str(broker_status.get("status") or "").strip().lower()
+    if state != "ready":
+        return False, f"admission_broker_not_ready:{state or 'unknown'}"
+    return True, "ready"
 
 
 async def _run_optional_synthesis(
@@ -677,21 +744,32 @@ async def _run_optional_synthesis(
             model_inference_called=False,
             detail="No source items available to synthesize.",
         )
-    if synthesizer is None:
-        # Check the shared admission broker without making any unconsented external call.
+
+    # Always verify the shared admission broker health before any synthesis callback runs.
+    try:
         broker = get_remote_inference_admission_broker()
         broker_status = await broker.status()
-        if not broker_status.get("enabled", True):
-            return MorningBriefSynthesis(
-                status=MorningBriefSynthesisStatus.SKIPPED_NO_CONSENT,
-                model_inference_called=False,
-                detail="Inference admission broker is disabled; keeping deterministic brief.",
-            )
+    except Exception as exc:
         return MorningBriefSynthesis(
-            status=MorningBriefSynthesisStatus.SKIPPED_NO_CONSENT,
+            status=MorningBriefSynthesisStatus.SKIPPED_UNAVAILABLE,
             model_inference_called=False,
-            detail="No admitted synthesis callback bound; keeping deterministic brief.",
+            detail=f"admission_broker_unavailable:{type(exc).__name__}",
         )
+    ready, reason = _broker_is_ready(broker_status)
+    if not ready:
+        return MorningBriefSynthesis(
+            status=MorningBriefSynthesisStatus.SKIPPED_UNAVAILABLE,
+            model_inference_called=False,
+            detail=reason,
+        )
+
+    if synthesizer is None:
+        return MorningBriefSynthesis(
+            status=MorningBriefSynthesisStatus.SKIPPED_UNAVAILABLE,
+            model_inference_called=False,
+            detail="No admitted synthesis route bound; keeping deterministic brief.",
+        )
+
     try:
         raw_result = synthesizer(sections, brief_date)
         if inspect.isawaitable(raw_result):
@@ -758,7 +836,11 @@ async def generate_morning_sovereign_brief(
         since=since,
         limit=bounded_limit,
     )
-    radar_section = _collect_research_radar(workspace_dir=root, limit=bounded_limit)
+    radar_section = _collect_research_radar(
+        workspace_dir=root,
+        owner_principal_id=clean_principal_id,
+        limit=bounded_limit,
+    )
 
     sections = [
         goals_section,

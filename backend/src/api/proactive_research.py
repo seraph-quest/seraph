@@ -87,6 +87,12 @@ DAILY_BRIEFING_JOB_ID = "daily_briefing"
 
 _GMAIL_SERVICES: tuple[str, ...] = ("gmail_readonly", "gmail_send")
 _GOOGLE_CALENDAR_SERVICES: tuple[str, ...] = ("calendar_readonly",)
+_CONNECTOR_READ_CAPABILITIES: dict[str, frozenset[str]] = {
+    "slack": frozenset({"slack.channels.list", "slack.messages.read"}),
+    "m365": frozenset({"m365.mail.read", "m365.calendar.read"}),
+    "gmail": frozenset({"gmail.messages.read", "gmail.read", "mail.read"}),
+    "google_calendar": frozenset({"calendar.events.read", "calendar.read"}),
+}
 
 
 class ReadinessState(str, Enum):
@@ -109,7 +115,7 @@ class SourceReadinessStatus(str, Enum):
 class DossierScheduleGrantRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    allowed_connectors: list[str] | None = Field(default=None, max_length=6)
+    allowed_connectors: list[str] | None = Field(default=None, max_length=16)
     expires_at: datetime | None = None
 
 
@@ -220,10 +226,12 @@ def _assess_paired_edge_nodes(operator: AuthenticatedOperator) -> PairedEdgeNode
     except (OSError, ValueError, TypeError, KeyError, ValidationError, RuntimeError):
         return PairedEdgeNodesReadiness(
             status=ReadinessState.OFFLINE,
+            source_status=SourceReadinessStatus.DEGRADED,
             paired_node_count=0,
             online_node_count=0,
             browser_relay_ready=False,
             detail="Edge node status is currently unavailable.",
+            action_reason="Check edge node service health and retry.",
         )
 
     edge_nodes = [
@@ -314,10 +322,12 @@ def _assess_browser_companion_pack(
         if runtime_snapshot is None:
             return BrowserCompanionPackReadiness(
                 status=ReadinessState.OFFLINE,
+                source_status=SourceReadinessStatus.DEGRADED,
                 catalog_available=catalog_available,
                 installed=False,
                 enabled=False,
                 detail="Browser Companion Pack status is currently unavailable.",
+                action_reason="Check extension registry health and retry.",
             )
 
         installed_ext = next(
@@ -529,6 +539,9 @@ async def _has_active_sdk_read_grant(
     connector_id: str,
     sdk_entries: list[dict[str, Any]],
 ) -> bool:
+    read_caps = _CONNECTOR_READ_CAPABILITIES.get(connector_id, frozenset())
+    if not read_caps:
+        return False
     ready_revs = {
         str(entry.get("connection_id") or ""): int(entry.get("revision") or 0)
         for entry in sdk_entries
@@ -543,6 +556,7 @@ async def _has_active_sdk_read_grant(
                     col(ConnectorGrant.owner_principal_id) == operator.principal.principal_id,
                     col(ConnectorGrant.connector_id) == connector_id,
                     col(ConnectorGrant.connection_id).in_(set(ready_revs.keys())),
+                    col(ConnectorGrant.capability_id).in_(read_caps),
                     col(ConnectorGrant.state) == "active",
                 )
             )
@@ -678,13 +692,21 @@ async def _assess_personal_connectors(operator: AuthenticatedOperator) -> list[C
                 legacy_summary=legacy_google,
                 extra_unavailable=sdk_failed,
             )
-            if status is ReadinessState.READY and legacy_google is not None and legacy_google.state is ConnectionState.CONNECTED:
-                consent_ok = await _has_active_google_read_consent(
+            if status is ReadinessState.READY:
+                legacy_consented = False
+                if legacy_google is not None and legacy_google.state is ConnectionState.CONNECTED:
+                    consent_ok = await _has_active_google_read_consent(
+                        operator,
+                        connector_id=connector_id,
+                        services=services,
+                    )
+                    legacy_consented = consent_ok is True
+                sdk_consented = await _has_active_sdk_read_grant(
                     operator,
                     connector_id=connector_id,
-                    services=services,
+                    sdk_entries=sdk_by_connector.get(connector_id, []),
                 )
-                if consent_ok is False:
+                if not (legacy_consented or sdk_consented):
                     status = ReadinessState.NEEDS_SETUP
                     detail = f"{label} is connected, but active read consent is required."
             c_source_status, c_action_reason = _source_status_for_readiness(status, detail)
@@ -1014,6 +1036,11 @@ async def opt_in_dossier_schedule_grant(
             raise HTTPException(
                 status_code=422,
                 detail={"code": "invalid_connectors", "message": "allowed_connectors must not be empty."},
+            )
+        if len(normalized) > len(ALLOWED_DOSSIER_CONNECTORS):
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "too_many_connectors", "message": "Too many unique connectors requested."},
             )
         unknown = sorted(normalized - ALLOWED_DOSSIER_CONNECTORS)
         if unknown:

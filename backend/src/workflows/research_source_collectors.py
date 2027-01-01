@@ -44,6 +44,7 @@ _MAX_FEED_ITEMS = 50
 _MAX_TEXT_FIELD_CHARS = 500
 _MAX_HTML_TAG_TEXT_CHARS = 2048
 _DEFAULT_HTTP_TIMEOUT_SECONDS = 10.0
+_ALLOWED_BROWSER_HOOK_CONTEXT_KEYS = frozenset({"max_bytes", "timeout_seconds", "read_only", "viewport"})
 _CONNECTOR_ALLOWED_READERS = frozenset({"github", "gmail", "calendar", "slack", "m365", "repos"})
 _NATIVE_SDK_READ_CAPABILITIES: Mapping[str, frozenset[str]] = {
     "slack": frozenset({"slack.channels.list", "slack.messages.read"}),
@@ -574,6 +575,58 @@ def _validate_https_url(raw_url: str) -> str:
     return url
 
 
+def _validate_browser_lane_url(raw_url: str) -> str:
+    """Strict Browser Lane URL check: public HTTPS + site policy + fail-closed DNS resolution."""
+    url = _validate_https_url(raw_url)
+    decision = evaluate_site_access(url, resolve_dns=True)
+    if not decision.allowed:
+        raise _BlockedSourceError(f"site_policy_blocked:{decision.reason or 'denied'}")
+    resolved = decision.resolved_addresses
+    if not resolved:
+        import socket
+
+        parsed = urlparse(url)
+        hostname = (parsed.hostname or "").lower()
+        try:
+            literal = ipaddress.ip_address(hostname)
+            resolved = (str(literal),)
+        except ValueError:
+            try:
+                infos = socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)
+            except OSError as exc:
+                raise _BlockedSourceError("dns_resolution_failed") from exc
+            resolved = tuple(str(info[4][0]) for info in infos if info[4])
+    if not resolved:
+        raise _BlockedSourceError("dns_resolution_failed")
+    for addr in resolved:
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError as exc:
+            raise _BlockedSourceError("invalid_resolved_address") from exc
+        if not ip.is_global or ip.is_multicast:
+            raise _BlockedSourceError("non_global_address_blocked")
+    return url
+
+
+def _sanitize_browser_item_url(raw_url: Any) -> str | None:
+    if not isinstance(raw_url, str):
+        return None
+    candidate = raw_url.strip()
+    if not candidate or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate):
+        return None
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    decision = evaluate_site_access(candidate, resolve_dns=False)
+    if not decision.allowed:
+        return None
+    return _sanitize_url_for_receipt(candidate)
+
+
 def _coerce_http_response(raw: Any) -> FetchedHttpResponse:
     if isinstance(raw, FetchedHttpResponse):
         return raw
@@ -706,6 +759,7 @@ async def _read_repos_composite_async(
     Never fabricates PR/commit records when a source is unconfigured,
     disconnected, or missing read consent.
     """
+    from sqlalchemy import func
     from sqlmodel import col, select
 
     from src.db import engine as db_engine
@@ -766,19 +820,24 @@ async def _read_repos_composite_async(
                     degraded = True
                     source_notes.append(f"github:{gh_source.state}")
                 else:
+                    gh_stmt = select(GitHubActivityItem).where(
+                        col(GitHubActivityItem.owner_identity_id) == identity_id
+                    )
+                    if repo_filters:
+                        gh_stmt = gh_stmt.where(
+                            func.lower(col(GitHubActivityItem.repository)).in_(repo_filters)
+                        )
                     gh_rows = (
                         await db.execute(
-                            select(GitHubActivityItem)
-                            .where(col(GitHubActivityItem.owner_identity_id) == identity_id)
-                            .order_by(col(GitHubActivityItem.occurred_at).desc(), col(GitHubActivityItem.id).asc())
-                            .limit(limit)
+                            gh_stmt.order_by(
+                                col(GitHubActivityItem.occurred_at).desc(),
+                                col(GitHubActivityItem.id).asc(),
+                            ).limit(limit)
                         )
                     ).scalars().all()
                     matched_gh = 0
                     for row in gh_rows:
                         repo_slug = str(row.repository or "")
-                        if repo_filters and repo_slug.lower() not in repo_filters:
-                            continue
                         items.append(
                             {
                                 "id": f"github:{row.id}",
@@ -849,6 +908,7 @@ async def _read_native_sdk_connector_evidence(
 ) -> tuple[ResearchSourceStatus, list[dict[str, Any]], str]:
     """Read-only metadata snapshot from local ConnectorEvidence for Slack/M365 (zero external contact)."""
     from sqlalchemy import select as sa_select
+    from sqlalchemy import func
     from sqlmodel import col, select
 
     from config.settings import settings
@@ -941,6 +1001,7 @@ async def _read_google_connector_bindings(
     limit: int,
 ) -> tuple[ResearchSourceStatus, list[dict[str, Any]], str]:
     from sqlalchemy import select as sa_select
+    from sqlalchemy import func
     from sqlmodel import col, select
 
     from src.db import engine as db_engine
@@ -1177,7 +1238,7 @@ class ResearchSourceCollector:
                 ),
             )
         try:
-            validated_url = _validate_https_url(req.url)
+            validated_url = _validate_browser_lane_url(req.url)
         except _BlockedSourceError as exc:
             return BrowserLaneSnapshotResult(
                 items=[],
@@ -1202,8 +1263,12 @@ class ResearchSourceCollector:
                 ),
             )
 
-        hook_context: dict[str, Any] = dict(context or {})
-        hook_context.setdefault("max_bytes", req.max_bytes)
+        hook_context: dict[str, Any] = {"max_bytes": req.max_bytes}
+        if context:
+            for key, value in context.items():
+                if key in _ALLOWED_BROWSER_HOOK_CONTEXT_KEYS and isinstance(value, (str, int, float, bool)):
+                    hook_context[key] = value
+        hook_context["max_bytes"] = req.max_bytes
         try:
             raw_output = await _resolve_maybe_awaitable_async(
                 self._browser_snapshot_hook(validated_url, hook_context)
@@ -1220,7 +1285,67 @@ class ResearchSourceCollector:
                 ),
             )
 
-        items = _normalize_items_payload(raw_output)
+        # Enforce strict response byte cap before normalizing.
+        if isinstance(raw_output, (bytes, bytearray)):
+            encoded_len = len(raw_output)
+        elif isinstance(raw_output, str):
+            encoded_len = len(raw_output.encode("utf-8"))
+        else:
+            try:
+                encoded_len = len(json.dumps(raw_output, ensure_ascii=False).encode("utf-8"))
+            except (TypeError, ValueError):
+                return BrowserLaneSnapshotResult(
+                    items=[],
+                    receipt=BrowserLaneSnapshotReceipt(
+                        status=BrowserLaneSnapshotStatus.DEGRADED,
+                        url=safe_url,
+                        item_count=0,
+                        detail="browser_lane_unserializable_response",
+                        collected_at=_utc_now_iso(),
+                    ),
+                )
+        if encoded_len > req.max_bytes:
+            return BrowserLaneSnapshotResult(
+                items=[],
+                receipt=BrowserLaneSnapshotReceipt(
+                    status=BrowserLaneSnapshotStatus.DEGRADED,
+                    url=safe_url,
+                    item_count=0,
+                    detail="browser_lane_response_too_large",
+                    collected_at=_utc_now_iso(),
+                ),
+            )
+
+        # Check item count cap before silent truncation.
+        raw_count = 0
+        if isinstance(raw_output, Mapping) and isinstance(raw_output.get("items"), list):
+            raw_count = len(raw_output["items"])
+        elif isinstance(raw_output, Sequence) and not isinstance(raw_output, (str, bytes, bytearray)):
+            raw_count = len(raw_output)
+        if raw_count > _MAX_FEED_ITEMS:
+            return BrowserLaneSnapshotResult(
+                items=[],
+                receipt=BrowserLaneSnapshotReceipt(
+                    status=BrowserLaneSnapshotStatus.DEGRADED,
+                    url=safe_url,
+                    item_count=0,
+                    detail="browser_lane_too_many_items",
+                    collected_at=_utc_now_iso(),
+                ),
+            )
+
+        normalized_items = _normalize_items_payload(raw_output)
+        items: list[dict[str, Any]] = []
+        for entry in normalized_items:
+            cleaned = dict(entry)
+            if "url" in cleaned:
+                sanitized = _sanitize_browser_item_url(cleaned.get("url"))
+                if sanitized is None:
+                    cleaned.pop("url", None)
+                else:
+                    cleaned["url"] = sanitized
+            items.append(cleaned)
+
         status = BrowserLaneSnapshotStatus.COLLECTED if items else BrowserLaneSnapshotStatus.EMPTY
         return BrowserLaneSnapshotResult(
             items=items,

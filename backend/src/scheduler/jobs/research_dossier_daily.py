@@ -29,7 +29,9 @@ from src.api.local_drafts import LocalDraftChannel, persist_local_draft_for_prin
 from src.approval.runtime import (
     get_current_trust_principal,
     reset_runtime_context,
+    reset_runtime_operator,
     set_runtime_context,
+    set_runtime_operator,
 )
 from src.audit.runtime import log_scheduler_job_event
 from src.db.engine import get_session
@@ -72,8 +74,10 @@ class DossierScheduleGrant:
     def is_expired(self, now: datetime) -> bool:
         if self.expires_at is None:
             return False
-        exp = self.expires_at if self.expires_at.tzinfo is not None else self.expires_at.replace(tzinfo=timezone.utc)
-        cur = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+        if self.expires_at.tzinfo is None:
+            return True
+        exp = self.expires_at.astimezone(timezone.utc)
+        cur = now.astimezone(timezone.utc) if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
         return exp <= cur
 
     def to_read_only_principal(self) -> TrustPrincipal:
@@ -114,11 +118,17 @@ def register_dossier_schedule_grant(
             raise ValueError(f"Unsupported dossier schedule connector(s): {', '.join(invalid)}")
     else:
         normalized_connectors = DEFAULT_DOSSIER_CONNECTORS
+    now_utc = get_clock().now(timezone.utc)
+    if expires_at is not None:
+        if expires_at.tzinfo is None:
+            raise ValueError("expires_at must include a timezone offset")
+        if expires_at.astimezone(timezone.utc) <= now_utc:
+            raise ValueError("expires_at must be in the future")
     grant = DossierScheduleGrant(
         owner_principal_id=clean_principal,
         operator_session_id=clean_session,
-        granted_at=get_clock().now(timezone.utc),
-        expires_at=expires_at,
+        granted_at=now_utc,
+        expires_at=expires_at.astimezone(timezone.utc) if expires_at is not None else None,
         allowed_connectors=normalized_connectors,
     )
     with _GRANT_LOCK:
@@ -363,7 +373,26 @@ async def _run_dossier_for_single_owner(
             dossier_date=effective_date,
             include_inbox_captures=True,
             allowed_connectors=allowed_connectors,
+            owner_principal_id=owner_principal_id,
         )
+
+    if delegated_grant_used:
+        rechecked = await resolve_active_dossier_schedule_grant(
+            get_clock().now(timezone.utc),
+            owner_principal_id=owner_principal_id,
+        )
+        if rechecked is None:
+            recheck_summary = _skipped_summary(
+                effective_date=effective_date,
+                reason="dossier_schedule_grant_revoked_mid_run",
+                owner_principal_id=owner_principal_id,
+            )
+            await log_scheduler_job_event(
+                job_name=RESEARCH_DOSSIER_DAILY_JOB_ID,
+                outcome="skipped",
+                details=recheck_summary,
+            )
+            return recheck_summary
 
     materialized_draft_count = 0
     materialized_inbox_count = 0
@@ -379,6 +408,24 @@ async def _run_dossier_for_single_owner(
     if current_tick() is not None:
         async with get_session() as fence_db:
             await assert_tick_fence(fence_db)
+
+    if delegated_grant_used:
+        rechecked = await resolve_active_dossier_schedule_grant(
+            get_clock().now(timezone.utc),
+            owner_principal_id=owner_principal_id,
+        )
+        if rechecked is None:
+            recheck_summary = _skipped_summary(
+                effective_date=effective_date,
+                reason="dossier_schedule_grant_revoked_mid_run",
+                owner_principal_id=owner_principal_id,
+            )
+            await log_scheduler_job_event(
+                job_name=RESEARCH_DOSSIER_DAILY_JOB_ID,
+                outcome="skipped",
+                details=recheck_summary,
+            )
+            return recheck_summary
 
     telegram_receipt = await send_dossier_telegram_summary(
         run_result.dossier,
@@ -439,6 +486,7 @@ async def _run_with_grant(
         "safe",
         trust_principal=grant.to_read_only_principal(),
     )
+    op_token = set_runtime_operator(None)
     try:
         return await _run_dossier_for_single_owner(
             effective_workspace=effective_workspace,
@@ -451,6 +499,7 @@ async def _run_with_grant(
             telegram_adapter=telegram_adapter,
         )
     finally:
+        reset_runtime_operator(op_token)
         reset_runtime_context(context_tokens)
 
 
@@ -612,18 +661,40 @@ async def run_research_dossier_daily(
                 )
             owner_runs.append(owner_summary)
 
-        last_succeeded = next(
-            (item for item in reversed(owner_runs) if item.get("status") == "succeeded"),
-            owner_runs[-1],
+        any_failed = failed_owners > 0 or any(r.get("status") == "failed" for r in owner_runs)
+        all_failed = failed_owners == len(owner_runs)
+        any_tg_failed = any(r.get("telegram_status") == "failed" for r in owner_runs)
+        tg_statuses = {str(r.get("telegram_status") or "") for r in owner_runs}
+        if any_tg_failed:
+            agg_telegram_status = "failed"
+            agg_telegram_reason = next(
+                (r.get("telegram_reason") for r in owner_runs if r.get("telegram_status") == "failed"),
+                "owner_telegram_failed",
+            )
+        elif len(tg_statuses) == 1:
+            agg_telegram_status = next(iter(tg_statuses))
+            agg_telegram_reason = owner_runs[0].get("telegram_reason")
+        else:
+            agg_telegram_status = "degraded"
+            agg_telegram_reason = "mixed_owner_delivery_status"
+        if all_failed:
+            agg_status = "failed"
+        elif any_failed or agg_telegram_status == "failed":
+            agg_status = "degraded"
+        else:
+            agg_status = "succeeded"
+        first_succeeded = next(
+            (item for item in owner_runs if item.get("status") == "succeeded"),
+            owner_runs[0],
         )
         duration_ms = int((get_clock().perf_counter() - started_at) * 1000)
         return {
-            "status": "partial" if failed_owners else "succeeded",
+            "status": agg_status,
             "owner_principal_id": None,
             "owner_count": len(owner_runs),
             "failed_owner_count": failed_owners,
             "owner_runs": owner_runs,
-            "dossier_id": last_succeeded.get("dossier_id"),
+            "dossier_id": None if all_failed else first_succeeded.get("dossier_id"),
             "dossier_date": effective_date,
             "evaluated_instance_count": sum(int(r.get("evaluated_instance_count", 0)) for r in owner_runs),
             "skipped_instance_count": sum(int(r.get("skipped_instance_count", 0)) for r in owner_runs),
@@ -633,8 +704,8 @@ async def run_research_dossier_daily(
             "materialized_draft_count": sum(int(r.get("materialized_draft_count", 0)) for r in owner_runs),
             "materialized_inbox_count": sum(int(r.get("materialized_inbox_count", 0)) for r in owner_runs),
             "delegated_grant_used": True,
-            "telegram_status": last_succeeded.get("telegram_status", "skipped_disabled"),
-            "telegram_reason": last_succeeded.get("telegram_reason"),
+            "telegram_status": agg_telegram_status,
+            "telegram_reason": agg_telegram_reason,
             "allow_model_inference": False,
             "duration_ms": duration_ms,
         }

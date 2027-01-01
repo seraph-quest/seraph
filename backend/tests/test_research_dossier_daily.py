@@ -310,6 +310,7 @@ async def test_scheduler_job_fail_safe_unpaired_and_telegram_idempotency(
         assert len(unpaired_adapter.calls) == 1
 
         # 2. Paired Telegram sends ONCE for 2026-12-22, and skips duplicates on re-run
+        expected_owner_hash = hashlib.sha256(b"op-dossier-sched").hexdigest()[:16]
         paired_adapter = _StubTelegramAdapter(paired=True)
         first_res = await run_research_dossier_daily(
             workspace_dir=tmp_path,
@@ -319,7 +320,7 @@ async def test_scheduler_job_fail_safe_unpaired_and_telegram_idempotency(
         assert first_res["allow_model_inference"] is False
         assert first_res["telegram_status"] == TelegramDossierDeliveryStatus.SENT.value
         assert len(paired_adapter.calls) == 1
-        assert paired_adapter.calls[0]["idempotency_key"] == "research-dossier-daily:2026-12-22"
+        assert paired_adapter.calls[0]["idempotency_key"] == f"research-dossier-daily:{expected_owner_hash}:2026-12-22"
 
         second_res = await run_research_dossier_daily(
             workspace_dir=tmp_path,
@@ -339,7 +340,7 @@ async def test_scheduler_job_fail_safe_unpaired_and_telegram_idempotency(
         )
         assert next_day_res["telegram_status"] == TelegramDossierDeliveryStatus.SENT.value
         assert len(paired_adapter.calls) == 2
-        assert paired_adapter.calls[1]["idempotency_key"] == "research-dossier-daily:2026-12-23"
+        assert paired_adapter.calls[1]["idempotency_key"] == f"research-dossier-daily:{expected_owner_hash}:2026-12-23"
     finally:
         reset_dossier_schedule_grants()
 

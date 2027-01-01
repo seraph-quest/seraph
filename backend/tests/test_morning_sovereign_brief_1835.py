@@ -30,12 +30,20 @@ from src.api.proactive_research import (
     ReadinessState,
     SourceReadinessStatus,
 )
-from src.approval.runtime import reset_runtime_context, set_runtime_context
+from src.approval.runtime import (
+    get_current_operator,
+    reset_runtime_context,
+    reset_runtime_operator,
+    set_runtime_context,
+    set_runtime_operator,
+)
 from src.auth.service import AuthenticatedOperator, authenticate_token
 from src.db.engine import get_session
 from src.db.fact_models import MemoryFact
 from src.db.models import (
     AuditEvent,
+    ConnectorConnection,
+    ConnectorGrant,
     ForgejoConnection,
     GitHubActivityItem,
     GitHubActivitySource,
@@ -53,9 +61,11 @@ from src.db.models import (
     WorkBoardTask,
 )
 from src.scheduler.jobs.research_dossier_daily import (
+    DossierScheduleGrant,
     get_dossier_schedule_grant,
     register_dossier_schedule_grant,
     reset_dossier_schedule_grants,
+    revoke_dossier_schedule_grant,
     run_research_dossier_daily,
 )
 from src.security.trust_contract import PrincipalType, TrustPrincipal
@@ -72,6 +82,7 @@ from src.workflows.morning_brief import (
     BriefSourceStatus,
     MorningBrief,
     MorningBriefSynthesisStatus,
+    _sanitize_brief_url,
     generate_morning_sovereign_brief,
 )
 from src.workflows.proactive_research import (
@@ -79,8 +90,10 @@ from src.workflows.proactive_research import (
     InboxCaptureRequest,
     InboxCaptureSource,
     InboxCaptureStore,
+    TelegramDossierDeliveryStatus,
     build_and_persist_daily_dossier,
     build_research_blueprint_engine,
+    send_dossier_telegram_summary,
 )
 from src.workflows.research_source_collectors import (
     BrowserLaneSnapshotRequest,
@@ -325,9 +338,12 @@ async def test_scheduled_dossier_runner_iterates_only_active_grants_never_none_o
             operator_session_id=op_active.session_id,
             expires_at=now + timedelta(hours=4),
         )
-        register_dossier_schedule_grant(
+        from src.scheduler.jobs import research_dossier_daily as rdd_mod
+
+        rdd_mod._DELEGATED_GRANTS[op_expired.principal.principal_id] = DossierScheduleGrant(
             owner_principal_id=op_expired.principal.principal_id,
             operator_session_id=op_expired.session_id,
+            granted_at=now - timedelta(hours=1),
             expires_at=now - timedelta(minutes=5),
         )
 
@@ -448,16 +464,51 @@ async def test_morning_sovereign_brief_zero_inference_sections_and_isolation(aut
         await db.flush()
         db.add(MemoryTombstone(memory_id=deleted_mem.id, actor="operator", reason="forget"))
 
-    # Persisted dossier + inbox capture
-    build_and_persist_daily_dossier(workspace_dir=auth_env, dossier_date="2026-12-28", title="Test Radar Dossier")
-    InboxCaptureStore(workspace_dir=auth_env).append(
+    # Persisted dossiers & captures: owned by A, owned by B, and untagged
+    build_and_persist_daily_dossier(
+        workspace_dir=auth_env,
+        dossier_date="2026-12-28",
+        title="Owner A Radar Dossier",
+        owner_principal_id=op_a.principal.principal_id,
+    )
+    build_and_persist_daily_dossier(
+        workspace_dir=auth_env,
+        dossier_date="2026-12-28",
+        title="Owner B Secret Dossier",
+        owner_principal_id=op_b.principal.principal_id,
+    )
+    build_and_persist_daily_dossier(
+        workspace_dir=auth_env,
+        dossier_date="2026-12-28",
+        title="Untagged Legacy Dossier",
+        owner_principal_id=None,
+    )
+    capture_store = InboxCaptureStore(workspace_dir=auth_env)
+    capture_store.append(
         InboxCaptureRequest(
             source=InboxCaptureSource.MANUAL,
             title="New Paper Note",
             content="Interesting local-first paper",
-            url="https://arxiv.org/abs/2601.00001",
+            url="https://arxiv.org/abs/2601.00001?token=secret#frag",
             tags=["radar"],
-        )
+        ),
+        owner_principal_id=op_a.principal.principal_id,
+    )
+    capture_store.append(
+        InboxCaptureRequest(
+            source=InboxCaptureSource.MANUAL,
+            title="Owner B Private Clip",
+            content="Must not leak to A",
+        ),
+        owner_principal_id=op_b.principal.principal_id,
+    )
+    capture_store.append(
+        InboxCaptureRequest(
+            source=InboxCaptureSource.MANUAL,
+            title="Untagged Global Clip",
+            content="Must not leak to A",
+        ),
+        owner_principal_id=None,
     )
 
     def _forbid_synthesizer(_sections: Any, _date: str) -> tuple[str, str | None]:
@@ -490,15 +541,22 @@ async def test_morning_sovereign_brief_zero_inference_sections_and_isolation(aut
     assert [i.title for i in by_kind[BriefSectionKind.WORK_BOARD].items] == ["Wire grant endpoints"]
     assert "supersecret123" not in brief.markdown
 
+    # Only owner-scoped Entity Wiki facts surface; unscoped workspace Memory rows are omitted
     mem_titles = " ".join(i.title for i in by_kind[BriefSectionKind.MEMORY_UPDATES].items)
     assert "seraph-quest/seraph" in mem_titles
+    assert "Check attestation" not in brief.markdown
     assert "Tombstoned" not in brief.markdown
     assert "ghp_secretvalue" not in brief.markdown
+    assert "unscoped_memory_omitted" in by_kind[BriefSectionKind.MEMORY_UPDATES].detail
 
     # Connectors are unconfigured (honest, never fake OK)
     assert by_kind[BriefSectionKind.CONNECTOR_DELTAS].status is BriefSourceStatus.UNCONFIGURED
     assert by_kind[BriefSectionKind.RESEARCH_RADAR].status is BriefSourceStatus.OK
     assert by_kind[BriefSectionKind.RESEARCH_RADAR].item_count == 2
+    assert "Owner B" not in brief.markdown
+    assert "Untagged" not in brief.markdown
+    assert "token=secret" not in brief.markdown
+    assert "#frag" not in brief.markdown
 
     # API GET & POST checks
     app = serving_app()
@@ -551,9 +609,10 @@ async def test_morning_sovereign_brief_optional_synthesis_gating(auth_env: Path)
     assert empty_brief.model_inference_invoked is False
     assert called == []
 
-    # Add one item so synthesis executes through injected boundary
+    # Add one owner-tagged item so synthesis executes through injected boundary
     InboxCaptureStore(workspace_dir=auth_env).append(
-        InboxCaptureRequest(source=InboxCaptureSource.MANUAL, title="Signal", content="Content")
+        InboxCaptureRequest(source=InboxCaptureSource.MANUAL, title="Signal", content="Content"),
+        owner_principal_id=op_a.principal.principal_id,
     )
     no_consent = await generate_morning_sovereign_brief(
         principal=op_a.principal,
@@ -565,6 +624,44 @@ async def test_morning_sovereign_brief_optional_synthesis_gating(auth_env: Path)
         synthesizer=_mock_synth,
     )
     assert no_consent.synthesis.status is MorningBriefSynthesisStatus.SKIPPED_NO_CONSENT
+    assert called == []
+
+    # Ready broker + consent + NO bound callback -> SKIPPED_UNAVAILABLE (not SKIPPED_NO_CONSENT)
+    no_route = await generate_morning_sovereign_brief(
+        principal=op_a.principal,
+        owner_identity_id=id_a,
+        workspace_dir=auth_env,
+        brief_date="2026-12-28",
+        allow_model_inference=True,
+        synthesis_consent_granted=True,
+        synthesizer=None,
+    )
+    assert no_route.synthesis.status is MorningBriefSynthesisStatus.SKIPPED_UNAVAILABLE
+    assert no_route.model_inference_invoked is False
+
+    # Degraded broker blocks even an injected synthesizer callback
+    class _DegradedBroker:
+        async def status(self) -> dict[str, Any]:
+            return {"status": "degraded", "degraded": True, "degradation_code": "capacity_lost"}
+
+    from src.workflows import morning_brief as mb_mod
+
+    orig_get_broker = mb_mod.get_remote_inference_admission_broker
+    mb_mod.get_remote_inference_admission_broker = lambda: _DegradedBroker()  # type: ignore[assignment]
+    try:
+        blocked_brief = await generate_morning_sovereign_brief(
+            principal=op_a.principal,
+            owner_identity_id=id_a,
+            workspace_dir=auth_env,
+            brief_date="2026-12-28",
+            allow_model_inference=True,
+            synthesis_consent_granted=True,
+            synthesizer=_mock_synth,
+        )
+    finally:
+        mb_mod.get_remote_inference_admission_broker = orig_get_broker
+    assert blocked_brief.synthesis.status is MorningBriefSynthesisStatus.SKIPPED_UNAVAILABLE
+    assert blocked_brief.model_inference_invoked is False
     assert called == []
 
     ok_brief = await generate_morning_sovereign_brief(
@@ -754,7 +851,19 @@ async def test_repos_injected_reader_respects_allowed_connectors() -> None:
     assert allowed.payload["items"][0]["title"] == "PR in a/b"
 
 
-async def test_browser_lane_snapshot_hook_gating_and_receipts() -> None:
+async def test_browser_lane_snapshot_hook_gating_and_receipts(monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+
+    # Mock DNS resolution cleanly so tests never touch the network.
+    def _fake_getaddrinfo(host: str, *_args: Any, **_kwargs: Any) -> list[Any]:
+        if host == "evil-rebind.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+        if host == "nxdomain.example":
+            raise socket.gaierror("not found")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+
     # Disabled by default
     res_disabled = await collect_browser_lane_snapshot(
         BrowserLaneSnapshotRequest(url="https://example.com/research")
@@ -775,20 +884,63 @@ async def test_browser_lane_snapshot_hook_gating_and_receipts() -> None:
     )
     assert res_private.receipt.status is BrowserLaneSnapshotStatus.POLICY_BLOCKED
 
+    # DNS rebinding to loopback -> POLICY_BLOCKED
+    res_rebind = await collect_browser_lane_snapshot(
+        BrowserLaneSnapshotRequest(url="https://evil-rebind.example/secret", enabled=True, consent_granted=True),
+        browser_snapshot_hook=lambda _url, _ctx: [{"title": "Should never run"}],
+    )
+    assert res_rebind.receipt.status is BrowserLaneSnapshotStatus.POLICY_BLOCKED
+
+    # DNS failure -> POLICY_BLOCKED
+    res_nx = await collect_browser_lane_snapshot(
+        BrowserLaneSnapshotRequest(url="https://nxdomain.example/x", enabled=True, consent_granted=True),
+        browser_snapshot_hook=lambda _url, _ctx: [{"title": "Should never run"}],
+    )
+    assert res_nx.receipt.status is BrowserLaneSnapshotStatus.POLICY_BLOCKED
+
     # No hook configured -> UNCONFIGURED
     res_unconf = await collect_browser_lane_snapshot(
         BrowserLaneSnapshotRequest(url="https://example.com/research", enabled=True, consent_granted=True)
     )
     assert res_unconf.receipt.status is BrowserLaneSnapshotStatus.UNCONFIGURED
 
-    # Mocked success -> COLLECTED
+    # Mocked success -> COLLECTED; unsafe context keys stripped; unsafe item URLs dropped/sanitized
+    seen_ctx: dict[str, Any] = {}
+
+    def _capture_ctx(url: str, ctx: Any) -> list[dict[str, Any]]:
+        seen_ctx.update(ctx)
+        return [
+            {"id": "s1", "title": "Safe", "url": "https://example.com/doc?token=secret#frag"},
+            {"id": "s2", "title": "Bad", "url": "javascript:alert(1)"},
+        ]
+
     res_ok = await collect_browser_lane_snapshot(
         BrowserLaneSnapshotRequest(url="https://example.com/research?token=secret", enabled=True, consent_granted=True),
-        browser_snapshot_hook=lambda url, _ctx: [{"id": "s1", "title": "Snapshot", "url": url}],
+        browser_snapshot_hook=_capture_ctx,
+        context={"viewport": "desktop", "bearer_token": "MUST_BE_STRIPPED", "nested": {"x": 1}},
     )
     assert res_ok.receipt.status is BrowserLaneSnapshotStatus.COLLECTED
-    assert res_ok.receipt.item_count == 1
+    assert res_ok.receipt.item_count == 2
     assert "token=secret" not in res_ok.receipt.url
+    assert "bearer_token" not in seen_ctx and "nested" not in seen_ctx
+    assert res_ok.items[0]["url"] == "https://example.com/doc"
+    assert "url" not in res_ok.items[1]
+
+    # Oversized response -> DEGRADED
+    res_big = await collect_browser_lane_snapshot(
+        BrowserLaneSnapshotRequest(url="https://example.com/big", enabled=True, consent_granted=True, max_bytes=1024),
+        browser_snapshot_hook=lambda _url, _ctx: [{"id": "big", "title": "x" * 2048}],
+    )
+    assert res_big.receipt.status is BrowserLaneSnapshotStatus.DEGRADED
+    assert res_big.receipt.detail == "browser_lane_response_too_large"
+
+    # Too many items -> DEGRADED
+    res_many = await collect_browser_lane_snapshot(
+        BrowserLaneSnapshotRequest(url="https://example.com/many", enabled=True, consent_granted=True),
+        browser_snapshot_hook=lambda _url, _ctx: [{"id": f"i{n}", "title": "t"} for n in range(60)],
+    )
+    assert res_many.receipt.status is BrowserLaneSnapshotStatus.DEGRADED
+    assert res_many.receipt.detail == "browser_lane_too_many_items"
 
     # Mocked empty -> EMPTY
     res_empty = await collect_browser_lane_snapshot(
@@ -900,3 +1052,270 @@ async def test_readiness_never_reports_ready_for_unconsented_google_or_ungranted
     assert by_id["google_calendar"].status is ReadinessState.NEEDS_SETUP
     assert by_id["google_calendar"].source_status is SourceReadinessStatus.CONSENT_REQUIRED
     assert by_id["github"].status is not ReadinessState.READY
+
+
+# ── 6. Review-fix regressions (#1835 pro review) ─────────────────────────────
+
+
+def test_brief_url_sanitizer_drops_unsafe_schemes_and_strips_query_fragment() -> None:
+    assert _sanitize_brief_url("javascript:alert(1)") is None
+    assert _sanitize_brief_url("data:text/html,<script>") is None
+    assert _sanitize_brief_url("https://user:pass@example.com/p?token=secret#frag") == "https://example.com/p"
+    assert _sanitize_brief_url("http://example.com:80/a?x=1") == "http://example.com/a"
+
+
+def test_grant_registration_rejects_naive_and_expired_datetimes() -> None:
+    reset_dossier_schedule_grants()
+    with pytest.raises(ValueError, match="timezone"):
+        register_dossier_schedule_grant(
+            owner_principal_id="op-naive",
+            operator_session_id="sess-naive",
+            expires_at=datetime(2099, 1, 1, 0, 0, 0),
+        )
+    with pytest.raises(ValueError, match="future"):
+        register_dossier_schedule_grant(
+            owner_principal_id="op-past",
+            operator_session_id="sess-past",
+            expires_at=datetime(2020, 1, 1, 0, 0, 0, tzinfo=UTC),
+        )
+    naive_grant = DossierScheduleGrant(
+        owner_principal_id="op-n",
+        operator_session_id="sess-n",
+        granted_at=datetime.now(UTC),
+        expires_at=datetime(2099, 1, 1, 0, 0, 0),
+    )
+    assert naive_grant.is_expired(datetime.now(UTC)) is True
+
+
+async def test_multi_owner_telegram_isolation_operator_clear_and_failure_aggregation(
+    auth_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, op_a, _ = await _seed_operator_session(token=OP_A_TOKEN)
+    _, op_b, _ = await _seed_operator_session(token=OP_B_TOKEN)
+
+    # Distinct owners on the same date send independently under distinct idempotency keys
+    class _SpyTG:
+        def __init__(self) -> None:
+            self.keys: list[str] = []
+
+        async def send_proactive_message(
+            self,
+            *,
+            content: str,
+            idempotency_key: str,
+            expected_owner_principal_id: str | None = None,
+        ) -> dict[str, Any]:
+            del content, expected_owner_principal_id
+            self.keys.append(idempotency_key)
+            return {"status": "delivered", "external_message_id": f"tg-{len(self.keys)}"}
+
+    spy = _SpyTG()
+    dos_a = build_and_persist_daily_dossier(
+        workspace_dir=auth_env,
+        dossier_date="2026-12-29",
+        owner_principal_id=op_a.principal.principal_id,
+        title="Dossier A",
+    )
+    dos_b = build_and_persist_daily_dossier(
+        workspace_dir=auth_env,
+        dossier_date="2026-12-29",
+        owner_principal_id=op_b.principal.principal_id,
+        title="Dossier B",
+    )
+    assert dos_a.dossier_id != dos_b.dossier_id
+    r_a = await send_dossier_telegram_summary(
+        dos_a,
+        workspace_dir=auth_env,
+        telegram_adapter=spy,
+        expected_owner_principal_id=op_a.principal.principal_id,
+    )
+    r_b = await send_dossier_telegram_summary(
+        dos_b,
+        workspace_dir=auth_env,
+        telegram_adapter=spy,
+        expected_owner_principal_id=op_b.principal.principal_id,
+    )
+    assert r_a.status is TelegramDossierDeliveryStatus.SENT
+    assert r_b.status is TelegramDossierDeliveryStatus.SENT
+    assert r_a.idempotency_key != r_b.idempotency_key
+    assert len(spy.keys) == 2
+
+    # Multi-owner scheduler clears ambient _current_operator and never masks earlier failure
+    observed_operators: list[Any] = []
+
+    async def _stub_single_owner(**kwargs: Any) -> dict[str, Any]:
+        observed_operators.append(get_current_operator())
+        if kwargs["owner_principal_id"] == sorted([op_a.principal.principal_id, op_b.principal.principal_id])[0]:
+            raise RuntimeError("owner_one_boom")
+        return {
+            "status": "succeeded",
+            "owner_principal_id": kwargs["owner_principal_id"],
+            "dossier_id": "ok-dossier",
+            "dossier_date": kwargs["effective_date"],
+            "evaluated_instance_count": 1,
+            "skipped_instance_count": 0,
+            "failed_instance_count": 0,
+            "changed_signal_count": 0,
+            "action_card_count": 0,
+            "materialized_draft_count": 0,
+            "materialized_inbox_count": 0,
+            "delegated_grant_used": True,
+            "telegram_status": "sent",
+            "telegram_reason": None,
+            "allow_model_inference": False,
+        }
+
+    monkeypatch.setattr(
+        "src.scheduler.jobs.research_dossier_daily._run_dossier_for_single_owner",
+        _stub_single_owner,
+    )
+    register_dossier_schedule_grant(
+        owner_principal_id=op_a.principal.principal_id,
+        operator_session_id=op_a.session_id,
+    )
+    register_dossier_schedule_grant(
+        owner_principal_id=op_b.principal.principal_id,
+        operator_session_id=op_b.session_id,
+    )
+    service_principal = TrustPrincipal(
+        principal_id="service:scheduler:research_dossier_daily",
+        principal_type=PrincipalType.SERVICE,
+        grants=(),
+        job_id="sched-test",
+    )
+    ctx_tokens = set_runtime_context(None, "high_risk", trust_principal=service_principal)
+    op_token = set_runtime_operator(op_a)
+    try:
+        agg = await run_research_dossier_daily(workspace_dir=auth_env, dossier_date="2026-12-29")
+    finally:
+        reset_runtime_operator(op_token)
+        reset_runtime_context(ctx_tokens)
+    assert observed_operators == [None, None]
+    assert agg["status"] == "degraded"
+    assert agg["failed_owner_count"] == 1
+    assert agg["telegram_status"] == "failed"
+
+
+async def test_sdk_non_read_grant_and_fallback_degraded_source_status(
+    auth_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cookies, op, _ = await _seed_operator_session(token=OP_A_TOKEN)
+    monkeypatch.setattr(settings, "slack_connector_enabled", True)
+    monkeypatch.setattr(settings, "slack_oauth_client_id", "slack-client-1")
+
+    async with get_session() as db:
+        conn = ConnectorConnection(
+            connection_id="conn-slack-1",
+            owner_principal_id=op.principal.principal_id,
+            owner_session_id=op.session_id,
+            connector_id="slack",
+            manifest_digest="a" * 64,
+            auth_method="oauth_pkce",
+            state="ready",
+            revision=1,
+            account_label="workspace",
+            vault_secret_key="vault:slack:1",
+        )
+        db.add(conn)
+        # SDK-only Gmail connection without any read consent grant MUST NOT be READY.
+        db.add(
+            ConnectorConnection(
+                connection_id="conn-gmail-sdk-1",
+                owner_principal_id=op.principal.principal_id,
+                owner_session_id=op.session_id,
+                connector_id="gmail",
+                manifest_digest="b" * 64,
+                auth_method="oauth_pkce",
+                state="ready",
+                revision=1,
+                account_label="op@example.com",
+                vault_secret_key="vault:gmail:sdk-1",
+            )
+        )
+        await db.flush()
+        # Non-read-only write grant MUST NOT satisfy read readiness!
+        db.add(
+            ConnectorGrant(
+                owner_principal_id=op.principal.principal_id,
+                owner_session_id=op.session_id,
+                connector_id="slack",
+                connection_id="conn-slack-1",
+                connection_revision=1,
+                capability_id="slack.messages.post",
+                state="active",
+            )
+        )
+
+    def _boom(_op: Any) -> Any:
+        raise RuntimeError("mesh_down")
+
+    monkeypatch.setattr(readiness_api, "build_device_mesh", _boom)
+
+    app = serving_app()
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers={"Origin": ORIGIN},
+        cookies=cookies,
+    ) as client:
+        resp = await client.get("/api/proactive-research/readiness")
+
+    assert resp.status_code == 200
+    parsed = ProactiveResearchReadinessResponse.model_validate(resp.json())
+    assert parsed.paired_edge_nodes.source_status is SourceReadinessStatus.DEGRADED
+    by_id = {c.id: c for c in parsed.connectors}
+    assert by_id["slack"].status is ReadinessState.NEEDS_SETUP
+    assert by_id["slack"].source_status is SourceReadinessStatus.CONSENT_REQUIRED
+    assert by_id["gmail"].status is ReadinessState.NEEDS_SETUP
+    assert by_id["gmail"].source_status is SourceReadinessStatus.CONSENT_REQUIRED
+
+
+async def test_mid_run_grant_revocation_aborts_before_materialization(
+    auth_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, op_a, _ = await _seed_operator_session(token=OP_A_TOKEN)
+    register_dossier_schedule_grant(
+        owner_principal_id=op_a.principal.principal_id,
+        operator_session_id=op_a.session_id,
+    )
+    materialized = False
+
+    async def _stub_materialize(*_args: Any, **_kwargs: Any) -> tuple[int, int]:
+        nonlocal materialized
+        materialized = True
+        return 1, 1
+
+    async def _revoking_build(**kwargs: Any) -> Any:
+        revoke_dossier_schedule_grant(op_a.principal.principal_id)
+        dossier = build_and_persist_daily_dossier(
+            workspace_dir=auth_env,
+            dossier_date=kwargs["dossier_date"],
+            owner_principal_id=op_a.principal.principal_id,
+        )
+        return SimpleNamespace(
+            dossier=dossier,
+            evaluated_instance_count=0,
+            skipped_instance_count=0,
+            failed_instances=[],
+        )
+
+    monkeypatch.setattr(
+        "src.scheduler.jobs.research_dossier_daily.run_enabled_research_blueprints_and_build_dossier_async",
+        _revoking_build,
+    )
+    monkeypatch.setattr(
+        "src.scheduler.jobs.research_dossier_daily.materialize_dossier_action_cards",
+        _stub_materialize,
+    )
+
+    res = await run_research_dossier_daily(
+        workspace_dir=auth_env,
+        dossier_date="2026-12-30",
+        owner_principal_id=op_a.principal.principal_id,
+    )
+    assert res["status"] == "skipped"
+    assert res["reason"] == "dossier_schedule_grant_revoked_mid_run"
+    assert materialized is False

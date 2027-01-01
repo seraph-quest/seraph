@@ -166,10 +166,10 @@ async def capture_inbox_signal(
     request: Request,
     response: Response,
 ) -> InboxCaptureResponse:
-    _require_authenticated_capability_operator(request)
+    operator = _require_authenticated_capability_operator(request)
     response.headers["Cache-Control"] = "no-store"
     try:
-        item = _capture_store().append(req)
+        item = _capture_store().append(req, owner_principal_id=operator.principal.principal_id)
         return InboxCaptureResponse(item=item)
     except ProactiveResearchError as exc:
         raise HTTPException(
@@ -184,10 +184,13 @@ async def list_inbox_captures(
     response: Response,
     limit: int = Query(default=50, ge=1, le=200),
 ) -> InboxCaptureListResponse:
-    _require_authenticated_capability_operator(request)
+    operator = _require_authenticated_capability_operator(request)
     response.headers["Cache-Control"] = "no-store"
     try:
-        items, total = _capture_store().list_captures(limit=limit)
+        items, total = _capture_store().list_captures(
+            limit=limit,
+            owner_principal_id=operator.principal.principal_id,
+        )
         return InboxCaptureListResponse(items=items, total=total)
     except ProactiveResearchError as exc:
         raise HTTPException(
@@ -202,12 +205,15 @@ async def build_research_dossier(
     request: Request,
     response: Response,
 ) -> DailyResearchDossierResponse:
-    _require_authenticated_capability_operator(request)
+    operator = _require_authenticated_capability_operator(request)
     response.headers["Cache-Control"] = "no-store"
     try:
         captures: list[InboxCaptureItem] = []
         if req.include_inbox_captures:
-            captures, _ = _capture_store().list_captures(limit=req.max_captures)
+            captures, _ = _capture_store().list_captures(
+                limit=req.max_captures,
+                owner_principal_id=operator.principal.principal_id,
+            )
         dossier = build_and_persist_daily_dossier(
             workspace_dir=settings.workspace_dir,
             dossier_date=req.dossier_date,
@@ -215,6 +221,7 @@ async def build_research_dossier(
             inbox_captures=captures,
             title=req.title,
             synthesizer=None,
+            owner_principal_id=operator.principal.principal_id,
         )
         return DailyResearchDossierResponse(dossier=dossier)
     except ProactiveResearchError as exc:
@@ -231,13 +238,14 @@ async def list_research_dossiers(
     dossier_date: str | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=100),
 ) -> DailyResearchDossierListResponse:
-    _require_authenticated_capability_operator(request)
+    operator = _require_authenticated_capability_operator(request)
     response.headers["Cache-Control"] = "no-store"
     try:
         dossiers = list_persisted_dossiers(
             workspace_dir=settings.workspace_dir,
             dossier_date=dossier_date,
             limit=limit,
+            owner_principal_id=operator.principal.principal_id,
         )
         return DailyResearchDossierListResponse(dossiers=dossiers)
     except ProactiveResearchError as exc:
@@ -262,6 +270,7 @@ async def run_daily_research_dossier(
             title=req.title,
             include_inbox_captures=req.include_inbox_captures,
             max_captures=req.max_captures,
+            owner_principal_id=operator.principal.principal_id,
         )
         if req.notify_telegram:
             telegram_receipt = await send_dossier_telegram_summary(

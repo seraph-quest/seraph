@@ -58,6 +58,10 @@ export function normalizeChatRuntime(value: unknown): ChatRuntimeStatus | null {
     owner_kind: (value.owner_kind ?? null) as ChatRuntimeStatus["owner_kind"] };
 }
 export function chatRuntimeLabel(status: ChatRuntimeStatus): string {
+  if (status.loop === "blocked") return "Chat: Paused";
+  return "Chat: Running";
+}
+export function chatRuntimeDiagnosticLabel(status: ChatRuntimeStatus): string {
   if (status.loop === "blocked") return `Chat blocked · ${status.reason}`;
   const loop = status.loop === "cordis.agent-loop.v1" ? "Cordis agent loop" : "legacy agent loop";
   return `Chat: ${loop} (${status.loop}) · route ${status.route}${status.owner_epoch === null ? "" : ` · owner epoch ${status.owner_epoch}`}`;
@@ -77,6 +81,10 @@ export function normalizeGuardianRuntime(value: unknown): GuardianRuntimeStatus 
     reason: value.reason as string | null, recovery: value.recovery as string | null };
 }
 export function guardianRuntimeLabel(status: GuardianRuntimeStatus): string {
+  if (status.loop === "blocked") return "Scheduled work: Paused";
+  return "Scheduled work: Ready";
+}
+export function guardianRuntimeDiagnosticLabel(status: GuardianRuntimeStatus): string {
   if (status.loop === "blocked") return `Scheduled guardian work blocked · ${status.reason}`;
   const loop = status.loop === "cordis.guardian.v1" ? "Cordis guardian loop" : "legacy guardian path";
   return `Scheduled guardian work: ${loop} (${status.loop})${status.owner_epoch === null ? "" : ` · owner epoch ${status.owner_epoch}`}`;
@@ -96,6 +104,10 @@ export function normalizeBoardWorkerRuntime(value: unknown): BoardWorkerRuntimeS
     reason: value.reason as string | null, recovery: value.recovery as string | null };
 }
 export function boardWorkerRuntimeLabel(status: BoardWorkerRuntimeStatus): string {
+  if (status.loop === "blocked") return "Task drafts: Paused";
+  return "Task drafts: Ready";
+}
+export function boardWorkerRuntimeDiagnosticLabel(status: BoardWorkerRuntimeStatus): string {
   if (status.loop === "blocked") return `Task drafts blocked · ${status.reason}`;
   const loop = status.loop === "cordis.board-workers.v1" ? "Cordis board-workers loop" : "legacy draft path";
   return `Task drafts: ${loop} (${status.loop})${status.owner_epoch === null ? "" : ` · owner epoch ${status.owner_epoch}`}`;
@@ -187,6 +199,14 @@ export function normalizeLifecycleRuntime(value: unknown): LifecycleRuntimeStatu
     transition: (value.transition ?? null) as string | null, last_transition: lastTransition, blocked_jobs: blockedJobs };
 }
 export function lifecycleRuntimeLabel(status: LifecycleRuntimeStatus): string {
+  const name = status.domain === "seraph.scheduler.v1" ? "Scheduled work" : "Task dispatch";
+  if (status.state === "active") return `${name}: Ready`;
+  if (status.state === "disabled") return `${name}: Off`;
+  if (status.state === "blocked") return `${name}: Needs attention`;
+  if (status.state === "unavailable") return `${name}: Unavailable`;
+  return `${name}: ${status.state}`;
+}
+export function lifecycleRuntimeDiagnosticLabel(status: LifecycleRuntimeStatus): string {
   const name = status.domain === "seraph.scheduler.v1" ? "Scheduled work" : "Task dispatch";
   const owner = status.owner === null ? "" : ` · ${status.owner} owner${status.owner_epoch === null ? "" : ` epoch ${status.owner_epoch}`}`;
   const transition = status.transition ? ` · transition: ${status.transition}` : "";

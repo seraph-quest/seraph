@@ -254,7 +254,15 @@ describe("SystemMapCanvas", () => {
       if (path === "/api/connectors") {
         return new Response(
           JSON.stringify({
-            connectors: [{ connector_id: "slack", display_name: "Slack", enabled: true, available: true }],
+            connectors: [
+              {
+                connector_id: "slack",
+                display_name: "Slack",
+                enabled: true,
+                available: true,
+                connections: [{ state: "active", account_label: "team" }],
+              },
+            ],
           }),
           { status: 200 },
         );
@@ -625,7 +633,15 @@ describe("SystemMapCanvas", () => {
         return Promise.resolve(
           new Response(
             JSON.stringify({
-              connectors: [{ connector_id: "gcal", display_name: "Google Calendar", enabled: true, available: true }],
+              connectors: [
+                {
+                  connector_id: "gcal",
+                  display_name: "Google Calendar",
+                  enabled: true,
+                  available: true,
+                  connections: [{ state: "active", account_label: "me@example.com" }],
+                },
+              ],
             }),
             { status: 200 },
           ),

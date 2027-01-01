@@ -114,14 +114,44 @@ class ForgejoService:
         if snapshot is None: raise ForgejoError("forgejo_owner_vault_credential_required")
         value = credential_payload(snapshot.value)
         encrypted = encrypt(canonical(value).decode())
+        return await self._store_configured_credential(
+            owner,
+            encrypted=encrypted,
+            expected_revision=expected_revision,
+            vault_key=vault_key,
+            expected_binding_digest=snapshot.binding_digest,
+        )
+
+    async def configure_from_credential(self, owner, *, user_name, password, expected_revision):
+        """Validate and encrypt direct write-only credentials outside the short canonical writer."""
+        if type(expected_revision) is not int or expected_revision < 0:
+            raise ForgejoError("forgejo_configuration_revision_invalid", status_code=422)
+        value = credential_payload(json.dumps({"user_name": user_name, "password": password}))
+        encrypted = encrypt(canonical(value).decode())
+        return await self._store_configured_credential(
+            owner,
+            encrypted=encrypted,
+            expected_revision=expected_revision,
+        )
+
+    async def _store_configured_credential(
+        self,
+        owner,
+        *,
+        encrypted,
+        expected_revision,
+        vault_key=None,
+        expected_binding_digest=None,
+    ):
         identity = str(uuid.uuid4())
         async with engine.get_session() as db:
             await writer(db)
             await original_root(db, owner)
-            source = await db.scalar(select(Secret).where(Secret.key == vault_key,
-                Secret.owner_principal_id == owner.principal_id, Secret.revoked_at.is_(None)))
-            if source is None or secret_binding_digest(source) != snapshot.binding_digest:
-                raise ForgejoError("forgejo_staged_vault_credential_changed")
+            if vault_key is not None:
+                source = await db.scalar(select(Secret).where(Secret.key == vault_key,
+                    Secret.owner_principal_id == owner.principal_id, Secret.revoked_at.is_(None)))
+                if source is None or secret_binding_digest(source) != expected_binding_digest:
+                    raise ForgejoError("forgejo_staged_vault_credential_changed")
             row = await db.scalar(select(ForgejoConnection).where(ForgejoConnection.owner_principal_id == owner.principal_id))
             if (row is None and expected_revision != 0) or (row and row.revision != expected_revision):
                 raise ForgejoError("forgejo_configuration_revision_changed")

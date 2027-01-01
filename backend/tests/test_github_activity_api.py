@@ -447,7 +447,8 @@ async def test_a_lost_identity_login_sees_and_stops_the_old_source(client, async
     lost = await lose_identity(client)
     status = (await client.get("/api/capabilities/github/activity")).json()
     assert status["ownership_required"] is True
-    assert "recover that ownership first" in status["message"] and "recovery code" in status["message"]
+    assert "sign in from the browser you used to set up Seraph" in status["message"] and "recovery code" in status["message"]
+    assert "continuity cookie" not in status["message"].lower()
     (other,) = status["other_identity_sources"]
     assert other["state"] == "active" and other["controls"] == ["stop"] and other["revision"] == 1
     assert _foreign_text_absent(other)
@@ -602,3 +603,13 @@ def test_ownership_required_message_points_at_the_ownership_bar():
     message = github_activity.OWNERSHIP_REQUIRED_MESSAGE
     assert "Operator ownership and recovery, the bar above the cockpit" in message
     assert "Settings" not in message
+
+
+def test_github_activity_messages_avoid_continuity_cookie_jargon():
+    for message in (
+        github_activity.OWNERSHIP_REQUIRED_MESSAGE,
+        github_activity.OTHER_IDENTITY_ACTIVE_MESSAGE,
+    ):
+        assert "continuity cookie" not in message.lower()
+        assert "browser you used to set up seraph" in message.lower()
+        assert "recovery code" in message.lower()

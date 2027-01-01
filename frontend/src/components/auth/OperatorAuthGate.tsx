@@ -169,7 +169,7 @@ function LoginForm({
       <div className="cockpit-auth-eyebrow">Seraph operator access</div>
       <h1 className="cockpit-auth-title mt-3">Sign in to the cockpit</h1>
       <p className="cockpit-auth-copy mt-2">
-        The backend keeps the operator credential and session cookie server-side. Your password is sent only to the configured local backend.
+        Your password is checked directly by your Seraph server and stays on it.
       </p>
       <label className="cockpit-auth-label mt-5 block" htmlFor="operator-password">
         Operator password
@@ -657,8 +657,13 @@ export function OperatorAuthGate({
             <LocalNoLoginBadge />
           </div>
         ) : null
-      ) : (
+      ) : session.ownership_continuity === "legacy_rebind_required" ? (
         <OperatorOwnershipRecovery key={session.session_id} session={session} onSessionChanged={refreshSession} />
+      ) : (
+        <details className="border-b border-white/10 px-4 py-1 text-xs opacity-75">
+          <summary className="cursor-pointer">Account recovery</summary>
+          <OperatorOwnershipRecovery key={session.session_id} session={session} onSessionChanged={refreshSession} />
+        </details>
       )}
       {session.ownership_continuity === "legacy_rebind_required" && (
         <div
@@ -666,8 +671,8 @@ export function OperatorAuthGate({
           aria-live="polite"
           className="cockpit-auth-recovery-notice border-b border-amber-400/30 bg-amber-400/10 px-4 py-2 text-xs"
         >
-          Older work remains stored but is blocked in its previous operator scope. Seraph did not restore historical grants or approvals;
-          create fresh work in this scope and review it normally.
+          Older work is still saved, but it stays locked under your previous sign-in link. Previous permissions and approvals weren&apos;t carried over —
+          start fresh tasks here and review them as usual.
         </div>
       )}
       {children}

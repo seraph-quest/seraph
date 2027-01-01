@@ -77,11 +77,11 @@ export const CAPABILITY_TEMPLATES: ReadonlyArray<CapabilityTemplateSpec> = [
   },
   {
     id: CapabilityTemplateId.BrowserCompanion,
-    name: "Browser Companion (dsh-browser-agent)",
-    description: "Dedicated-profile browser automation governed by Core site_policy and exact-digest approvals.",
+    name: "Browser Companion",
+    description: "Uses a separate Seraph-only browser profile with approved websites and your approval before making changes.",
     supportedKinds: [MeshNodeKind.CoreHost, MeshNodeKind.DesktopDaemon],
     riskTier: NodeCapabilityRiskTier.ApprovalRequired,
-    governanceLabel: "Dedicated Profile + Exact-Digest Approval",
+    governanceLabel: "Separate Profile + Approval Before Changes",
     capabilityIdPrefix: "browser:",
   },
   {
@@ -90,7 +90,7 @@ export const CAPABILITY_TEMPLATES: ReadonlyArray<CapabilityTemplateSpec> = [
     description: "Opt-in OS accessibility tree reads and bounded UI actions on a paired Desktop Daemon.",
     supportedKinds: [MeshNodeKind.DesktopDaemon],
     riskTier: NodeCapabilityRiskTier.HighRisk,
-    governanceLabel: "High Risk (Host Opt-In + Exact-Digest Approval)",
+    governanceLabel: "High Risk (Host Opt-In + Approval Before Changes)",
     capabilityIdPrefix: "desktop:control",
   },
   {
@@ -601,21 +601,28 @@ export function AddCapabilityWizard({
 
             {selectedTemplate.id === CapabilityTemplateId.BrowserCompanion ? (
               <PixelFrame className="px-editor-card" data-testid="wizard-browser-disclosure">
-                <div className="px-label">Dedicated Browser Profile &amp; Governance Disclosure</div>
+                <div className="px-label">Dedicated Browser Profile &amp; Safety Rules</div>
                 <ul className="px-list" style={{ margin: "0.4rem 0" }}>
                   <li className="px-muted">
-                    <strong>Dedicated Profile Only:</strong> <code>dsh-browser-agent</code> runs in an
-                    isolated browser profile dedicated to Seraph — never your personal default browser profile.
+                    <strong>Dedicated Profile Only:</strong> Seraph uses an isolated browser profile — never
+                    your personal default browser profile.
                   </li>
                   <li className="px-muted">
-                    <strong>Core site_policy Enforced:</strong> Every URL navigation is filtered by Seraph
-                    Core&apos;s <code>site_policy</code> allowlist/blocklist before execution.
+                    <strong>Approved Websites Only:</strong> Every webpage visit is checked against Seraph&apos;s
+                    allowed site list before opening.
                   </li>
                   <li className="px-muted">
-                    <strong>Exact-Digest Approvals:</strong> Interactive mutations (clicks, form fills,
-                    submissions) require an exact SHA-256 digest operator approval card.
+                    <strong>Asks Before Changes:</strong> Clicks, form fills, and submissions always wait for
+                    your approval of the exact action first.
                   </li>
                 </ul>
+                <details className="px-muted" style={{ marginTop: "0.4rem" }}>
+                  <summary style={{ cursor: "pointer" }}>Advanced details</summary>
+                  <div>
+                    Engine: <code>dsh-browser-agent</code> · Policy: <code>site_policy</code> · Approvals require
+                    exact SHA-256 digest confirmation.
+                  </div>
+                </details>
               </PixelFrame>
             ) : null}
 
@@ -625,9 +632,13 @@ export function AddCapabilityWizard({
                 <div className="px-muted">
                   Start <code>seraph-daemon run --desktop-control-opt-in</code> on{" "}
                   <strong>{selectedNode.label}</strong> (<code>{selectedNode.node_id}</code>) and enable the
-                  host-side Desktop Control toggle + per-app grants in Seraph Core. Every OS action requires
-                  exact-digest approval.
+                  host-side Desktop Control toggle + per-app grants in Seraph Core. Every OS action waits for
+                  your approval first.
                 </div>
+                <details className="px-muted" style={{ marginTop: "0.4rem" }}>
+                  <summary style={{ cursor: "pointer" }}>Advanced details</summary>
+                  <div>Every OS action requires exact-digest operator approval.</div>
+                </details>
               </PixelFrame>
             ) : null}
 

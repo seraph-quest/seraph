@@ -1,7 +1,8 @@
 """Explicit fixed-site controls; configuration/inspection never contact Forgejo."""
-from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from typing import Literal
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictBool
 
 from src.api.work_board import _operator, _owner
 from src.browser.forgejo_issue_title import ForgejoError
@@ -24,7 +25,9 @@ class Strict(BaseModel):
 
 
 class Configuration(Strict):
-    vault_key: str = Field(min_length=1, max_length=256)
+    vault_key: str | None = Field(default=None, min_length=1, max_length=256)
+    user_name: str | None = Field(default=None, min_length=1, max_length=128)
+    token: SecretStr | None = Field(default=None, min_length=8, max_length=512, repr=False)
     expected_revision: int = Field(ge=0)
 
 
@@ -80,14 +83,15 @@ def owner(request):
                        authenticated_token_hash=getattr(operator, "_token_hash", None))
 
 
-async def response(call):
+async def response(call, *, no_store: bool = False):
+    headers = {"Cache-Control": "no-store"} if no_store else None
     try: return await call
     except ForgejoError as exc:
-        raise HTTPException(exc.status_code, detail={"code": exc.reason}) from None
+        raise HTTPException(exc.status_code, detail={"code": exc.reason}, headers=headers) from None
     except BoardError as exc:
-        raise HTTPException(getattr(exc,"status_code",409),detail={"code":exc.code}) from None
+        raise HTTPException(getattr(exc,"status_code",409),detail={"code":exc.code}, headers=headers) from None
     except DurableJobError:
-        raise HTTPException(409,detail={"code":"forgejo_durable_job_conflict"}) from None
+        raise HTTPException(409,detail={"code":"forgejo_durable_job_conflict"}, headers=headers) from None
 
 
 @router.get("/connection")
@@ -96,8 +100,53 @@ async def connection(request: Request):
 
 
 @router.put("/connection")
-async def configure(request: Request, body: Configuration):
-    return await response(forgejo_service.configure_from_vault(owner(request), **body.model_dump()))
+async def configure(request: Request, http_response: Response, body: Configuration):
+    no_store_headers = {"Cache-Control": "no-store"}
+    http_response.headers["Cache-Control"] = "no-store"
+    try:
+        bound = owner(request)
+    except HTTPException as exc:
+        merged = {**(exc.headers or {}), **no_store_headers}
+        raise HTTPException(exc.status_code, detail=exc.detail, headers=merged) from None
+    has_vault_key = body.vault_key is not None
+    has_direct = body.token is not None or body.user_name is not None
+    if has_vault_key and has_direct:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "forgejo_credential_source_conflict"},
+            headers=no_store_headers,
+        )
+    if not has_vault_key and not has_direct:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "forgejo_credential_source_required"},
+            headers=no_store_headers,
+        )
+    if has_direct and (body.token is None or not body.user_name):
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "forgejo_user_name_and_token_required"},
+            headers=no_store_headers,
+        )
+    if body.token is not None:
+        return await response(
+            forgejo_service.configure_from_credential(
+                bound,
+                user_name=body.user_name,
+                password=body.token.get_secret_value(),
+                expected_revision=body.expected_revision,
+            ),
+            no_store=True,
+        )
+    assert body.vault_key is not None
+    return await response(
+        forgejo_service.configure_from_vault(
+            bound,
+            vault_key=body.vault_key,
+            expected_revision=body.expected_revision,
+        ),
+        no_store=True,
+    )
 
 
 @router.post("/connection/revoke")

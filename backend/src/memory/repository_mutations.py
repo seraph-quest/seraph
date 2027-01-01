@@ -82,7 +82,10 @@ class MemoryRepositoryMutationsMixin(_MemoryRepositoryBase):
             if entity is None and requested_aliases:
                 alias_candidates = (
                     await db.execute(
-                        select(MemoryEntity).where(MemoryEntity.entity_type == normalized_entity_type)
+                        select(MemoryEntity).where(
+                            MemoryEntity.entity_type == normalized_entity_type,
+                            ~col(MemoryEntity.canonical_key).startswith("owner:"),
+                        )
                     )
                 ).scalars().all()
                 requested_alias_keys = {_normalize_entity_key(alias, normalized_entity_type) for alias in requested_aliases}

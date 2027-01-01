@@ -432,6 +432,7 @@ async def _entity_for_owner(
 
 
 _ENTITY_NAME_MAX = 160
+OWNER_ENTITY_KEY_PREFIX = "owner:"
 
 
 def _owner_scoped_entity_key(
@@ -439,9 +440,9 @@ def _owner_scoped_entity_key(
     entity_type: MemoryEntityType,
     display_name: str,
 ) -> str:
-    owner_tag = hashlib.sha256(f"entity-anchor:{owner_identity_id}".encode("utf-8")).hexdigest()[:24]
+    owner_tag = hashlib.sha256(f"entity-anchor:{owner_identity_id}".encode("utf-8")).hexdigest()
     claim_part = hashlib.sha256(f"{entity_type.value}:{value_key(display_name)}".encode("utf-8")).hexdigest()
-    return f"owner:{owner_tag}:{claim_part}"
+    return f"{OWNER_ENTITY_KEY_PREFIX}{owner_tag}:{claim_part}"
 
 
 def _coerce_entity_type(entity_type: MemoryEntityType | str) -> MemoryEntityType:
@@ -492,7 +493,9 @@ async def ensure_owner_entity_in_session(
         async with db.begin_nested():
             entity = MemoryEntity(
                 canonical_key=scoped_key,
-                canonical_name=clean_name,
+                # Keep the raw display name exclusively in MemoryEntityAnchor so shared
+                # memory_entities rows never expose owner-supplied names.
+                canonical_name=scoped_key,
                 entity_type=resolved_type,
                 aliases_json="[]",
                 created_at=now,
@@ -1814,7 +1817,21 @@ def _extract_candidates_from_text(
     bounded_limit = min(max_candidates, PAGE_MAX)
     clean_ref = _identifier(source_ref, "fact_source_ref_invalid")
     clean_extractor = _identifier(extractor, "fact_extractor_invalid")
-    bounded_text = str(text or "")[:MAX_EXTRACTION_CHARS]
+    full_text = str(text or "")
+    if not full_text.strip():
+        return []
+    if len(full_text) > MAX_EXTRACTION_CHARS:
+        ws_cut = max(
+            full_text.rfind(" ", 0, MAX_EXTRACTION_CHARS + 1),
+            full_text.rfind("\n", 0, MAX_EXTRACTION_CHARS + 1),
+            full_text.rfind("\r", 0, MAX_EXTRACTION_CHARS + 1),
+            full_text.rfind("\t", 0, MAX_EXTRACTION_CHARS + 1),
+        )
+        if ws_cut <= 0:
+            return []
+        bounded_text = full_text[:ws_cut]
+    else:
+        bounded_text = full_text
     if not bounded_text.strip():
         return []
 
@@ -1837,7 +1854,9 @@ def _extract_candidates_from_text(
                     raw_excerpt = normalize_value(segment)
                 if len(raw_excerpt) > EXCERPT_MAX:
                     raw_excerpt = raw_excerpt[:EXCERPT_MAX].rsplit(" ", 1)[0].strip()
-                quoted = quoted_slice(bounded_text, raw_excerpt)
+                # Validate verbatim whole-word quote against the full untruncated source text
+                # so truncation near MAX_EXTRACTION_CHARS can never produce a mid-word prefix.
+                quoted = quoted_slice(full_text, raw_excerpt)
                 if quoted is None or len(value_key(quoted)) < EXCERPT_MIN or len(quoted) > EXCERPT_MAX:
                     continue
                 seen.add(dedupe)

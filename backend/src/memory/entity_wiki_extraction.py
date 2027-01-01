@@ -40,8 +40,10 @@ from src.db.models import (
 )
 from src.memory.facts import (
     _FORGOTTEN_MEMORY_SENTINEL,
+    _SQLITE_IN_CHUNK,
     FactReviewError,
     _audit,
+    _chunked,
     _decrypt_connector_evidence_in_session,
     _entity_for_owner,
     _is_entity_anchored_for_owner,
@@ -226,6 +228,10 @@ async def set_extraction_consent_in_session(
     """Persist per-owner opt-in consent for zero-LLM daily entity-wiki extraction."""
     if not isinstance(enabled, bool):
         raise FactReviewError("extraction_consent_invalid", 422)
+    if include_memory is not None and not isinstance(include_memory, bool):
+        raise FactReviewError("extraction_consent_invalid", 422)
+    if include_connector_items is not None and not isinstance(include_connector_items, bool):
+        raise FactReviewError("extraction_consent_invalid", 422)
 
     if update_default_entity and default_entity_id is not None:
         await _entity_for_owner(db, owner_identity_id, default_entity_id)
@@ -393,6 +399,21 @@ async def extract_proposals_for_owner_in_session(
     connector_items_scanned = 0
     watermarks_advanced = False
     hit_cap = False
+    seen_unanchored_memory = False
+    has_pending_connector_items = False
+
+    def _chunked_in(column: Any, values: list[str]) -> Any:
+        chunks = _chunked(values, _SQLITE_IN_CHUNK)
+        if len(chunks) == 1:
+            return column.in_(chunks[0])
+        return or_(*(column.in_(chunk) for chunk in chunks))
+
+    _SKIPPABLE_PROPOSAL_CODES = frozenset({
+        "fact_claim_already_active",
+        "fact_claim_pending",
+        "fact_request_conflict",
+        "fact_source_excerpt_invalid",
+    })
 
     # 1. Scan new owned active Memory records past the composite watermark.
     if state.include_memory and session_ids and bounded_memories > 0:
@@ -400,7 +421,7 @@ async def extract_proposals_for_owner_in_session(
             select(1).where(col(MemoryTombstone.memory_id) == col(Memory.id))
         )
         mem_stmt = select(Memory).where(
-            col(Memory.source_session_id).in_(session_ids),
+            _chunked_in(col(Memory.source_session_id), session_ids),
             col(Memory.status) == MemoryStatus.active,
             col(Memory.content) != _FORGOTTEN_MEMORY_SENTINEL,
             ~tombstoned,
@@ -421,8 +442,7 @@ async def extract_proposals_for_owner_in_session(
             ).all()
         )
         for memory in memories:
-            remaining = bounded_proposals - proposed_count
-            if remaining <= 0:
+            if proposed_count >= bounded_proposals:
                 hit_cap = True
                 break
             target_entity_id: str | None = None
@@ -435,25 +455,27 @@ async def extract_proposals_for_owner_in_session(
 
             memories_scanned += 1
             if target_entity_id is None:
-                # Do not advance the watermark past an unanchored memory when no default
-                # entity is configured, so enabling a default entity later picks it up cleanly.
+                # Hold the watermark before this unanchored memory so enabling a default
+                # entity later picks it up cleanly (even if later memories in the batch are anchored).
+                seen_unanchored_memory = True
                 skipped_count += 1
                 continue
 
             candidates = extract_facts_from_memory_records(
                 [memory],
                 entity_id=target_entity_id,
-                max_candidates=min(_MAX_CANDIDATES_PER_RECORD, remaining),
+                max_candidates=_MAX_CANDIDATES_PER_RECORD,
             )
+            record_incomplete = False
             for candidate in candidates:
+                if proposed_count >= bounded_proposals:
+                    hit_cap = True
+                    record_incomplete = True
+                    break
                 try:
                     staged = await propose_fact_in_session(db, owner_identity_id, actor, candidate)
                 except FactReviewError as exc:
-                    if exc.code in {
-                        "fact_claim_already_active",
-                        "fact_claim_pending",
-                        "fact_request_conflict",
-                    }:
+                    if exc.code in _SKIPPABLE_PROPOSAL_CODES:
                         skipped_count += 1
                         continue
                     raise
@@ -462,20 +484,17 @@ async def extract_proposals_for_owner_in_session(
                 else:
                     proposed_count += 1
 
-            state.memory_watermark_at = memory.created_at
-            state.memory_watermark_id = memory.id
-            watermarks_advanced = True
+            if record_incomplete:
+                break
+            if not seen_unanchored_memory:
+                state.memory_watermark_at = memory.created_at
+                state.memory_watermark_id = memory.id
+                watermarks_advanced = True
 
     # 2. Scan new owned live ConnectorEvidence records past the composite watermark.
-    if (
-        state.include_connector_items
-        and principal_ids
-        and default_entity_id is not None
-        and bounded_connector > 0
-        and not hit_cap
-    ):
+    if state.include_connector_items and principal_ids and bounded_connector > 0 and not hit_cap:
         conn_stmt = select(ConnectorEvidence).where(
-            col(ConnectorEvidence.owner_principal_id).in_(principal_ids),
+            _chunked_in(col(ConnectorEvidence.owner_principal_id), principal_ids),
             col(ConnectorEvidence.body_cipher).is_not(None),
             col(ConnectorEvidence.purged_at).is_(None),
         )
@@ -487,67 +506,75 @@ async def extract_proposals_for_owner_in_session(
         )
         if wm_clause is not None:
             conn_stmt = conn_stmt.where(wm_clause)
-        evidence_rows = list(
-            (
-                await db.scalars(
-                    conn_stmt.order_by(
-                        col(ConnectorEvidence.created_at),
-                        col(ConnectorEvidence.evidence_id),
-                    ).limit(bounded_connector)
+
+        if default_entity_id is None:
+            pending_ev_id = await db.scalar(
+                select(col(ConnectorEvidence.evidence_id))
+                .where(
+                    _chunked_in(col(ConnectorEvidence.owner_principal_id), principal_ids),
+                    col(ConnectorEvidence.body_cipher).is_not(None),
+                    col(ConnectorEvidence.purged_at).is_(None),
+                    *([wm_clause] if wm_clause is not None else []),
                 )
-            ).all()
-        )
-        for evidence in evidence_rows:
-            remaining = bounded_proposals - proposed_count
-            if remaining <= 0:
-                hit_cap = True
-                break
-            connector_items_scanned += 1
-            decrypted = await _decrypt_connector_evidence_in_session(db, evidence)
-            if decrypted is None:
-                skipped_count += 1
+                .limit(1)
+            )
+            has_pending_connector_items = pending_ev_id is not None
+        else:
+            evidence_rows = list(
+                (
+                    await db.scalars(
+                        conn_stmt.order_by(
+                            col(ConnectorEvidence.created_at),
+                            col(ConnectorEvidence.evidence_id),
+                        ).limit(bounded_connector)
+                    )
+                ).all()
+            )
+            for evidence in evidence_rows:
+                if proposed_count >= bounded_proposals:
+                    hit_cap = True
+                    break
+                connector_items_scanned += 1
+                decrypted = await _decrypt_connector_evidence_in_session(db, evidence)
+                if decrypted is None:
+                    skipped_count += 1
+                    state.connector_watermark_at = evidence.created_at
+                    state.connector_watermark_id = evidence.evidence_id
+                    watermarks_advanced = True
+                    continue
+                candidates = extract_facts_from_connector_evidence(
+                    evidence.evidence_id,
+                    decrypted,
+                    entity_id=default_entity_id,
+                    connector_id=evidence.connector_id,
+                    max_candidates=_MAX_CANDIDATES_PER_RECORD,
+                )
+                record_incomplete = False
+                for candidate in candidates:
+                    if proposed_count >= bounded_proposals:
+                        hit_cap = True
+                        record_incomplete = True
+                        break
+                    try:
+                        staged = await propose_fact_in_session(db, owner_identity_id, actor, candidate)
+                    except FactReviewError as exc:
+                        if exc.code in _SKIPPABLE_PROPOSAL_CODES:
+                            skipped_count += 1
+                            continue
+                        raise
+                    if staged.get("replayed"):
+                        skipped_count += 1
+                    else:
+                        proposed_count += 1
+                if record_incomplete:
+                    break
                 state.connector_watermark_at = evidence.created_at
                 state.connector_watermark_id = evidence.evidence_id
                 watermarks_advanced = True
-                continue
-            candidates = extract_facts_from_connector_evidence(
-                evidence.evidence_id,
-                decrypted,
-                entity_id=default_entity_id,
-                connector_id=evidence.connector_id,
-                max_candidates=min(_MAX_CANDIDATES_PER_RECORD, remaining),
-            )
-            for candidate in candidates:
-                try:
-                    staged = await propose_fact_in_session(db, owner_identity_id, actor, candidate)
-                except FactReviewError as exc:
-                    if exc.code in {
-                        "fact_claim_already_active",
-                        "fact_claim_pending",
-                        "fact_request_conflict",
-                    }:
-                        skipped_count += 1
-                        continue
-                    raise
-                if staged.get("replayed"):
-                    skipped_count += 1
-                else:
-                    proposed_count += 1
-            state.connector_watermark_at = evidence.created_at
-            state.connector_watermark_id = evidence.evidence_id
-            watermarks_advanced = True
 
-    if (
-        default_entity_id is None
-        and memories_scanned == 0
-        and connector_items_scanned == 0
-        and state.include_connector_items
-        and not state.include_memory
-    ):
-        status = ExtractionRunStatus.NO_ANCHORED_ENTITY
-    elif hit_cap:
+    if hit_cap:
         status = ExtractionRunStatus.PARTIAL
-    elif default_entity_id is None and memories_scanned > 0 and proposed_count == 0 and skipped_count == memories_scanned:
+    elif default_entity_id is None and (seen_unanchored_memory or has_pending_connector_items):
         status = ExtractionRunStatus.NO_ANCHORED_ENTITY
     else:
         status = ExtractionRunStatus.SUCCEEDED

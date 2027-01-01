@@ -31,6 +31,7 @@ from src.db.models import (
     ConnectorConnection,
     ConnectorEvidence,
     Memory,
+    MemoryEntity,
     MemoryEntityType,
     MemoryKind,
     MemoryStatus,
@@ -42,11 +43,15 @@ from src.memory.entity_wiki_extraction import (
     ExtractionRunStatus,
     extract_proposals_for_owner,
     run_entity_wiki_daily_extract_proposals,
+    set_extraction_consent_in_session,
 )
 from src.memory.facts import (
     FactCandidate,
     FactReviewError,
+    MAX_EXTRACTION_CHARS,
+    OWNER_ENTITY_KEY_PREFIX,
     ensure_owner_entity,
+    extract_facts_from_memory_records,
     propose_fact,
     read_entity_facts,
 )
@@ -687,3 +692,262 @@ async def test_init_scheduler_registers_daily_extract_without_model_inference(
         assert recorded_flags.get("entity_wiki_daily_extract_proposals") is False
     finally:
         scheduler_engine.shutdown_scheduler()
+
+
+# ─── 3. Pro-review regression tests (MEDIUM #1-#4 + LOW items) ───
+
+
+@pytest.mark.asyncio
+async def test_owner_scoped_entity_never_leaks_raw_name_or_collides_with_legacy_lookups(two_owners):
+    owner_a, _ = two_owners
+    secret_name = "Confidential Client X99"
+    anchored = await ensure_owner_entity(
+        owner_a,
+        canonical_name=secret_name,
+        entity_type=MemoryEntityType.person,
+    )
+    entity_id = anchored["entity_id"]
+    assert anchored["display_name"] == secret_name
+
+    async with get_session() as db:
+        row = await db.get(MemoryEntity, entity_id)
+        assert row is not None
+        scoped_key = row.canonical_key
+        assert scoped_key.startswith(OWNER_ENTITY_KEY_PREFIX)
+        parts = scoped_key.split(":")
+        assert len(parts) == 3
+        assert len(parts[1]) == 64 and len(parts[2]) == 64
+        # Raw display name must NEVER appear on the shared memory_entities row.
+        assert secret_name not in row.canonical_name
+        assert row.canonical_name == scoped_key
+
+    # Legacy global get_or_create_entity with matching aliases or canonical_key must not match/mutate it.
+    legacy = await memory_repository.get_or_create_entity(
+        canonical_name="Legacy Alias Probe",
+        entity_type=MemoryEntityType.person,
+        aliases=[secret_name, scoped_key],
+    )
+    assert legacy.id != entity_id
+    async with get_session() as db:
+        owner_row = await db.get(MemoryEntity, entity_id)
+        assert owner_row is not None
+        assert owner_row.aliases_json == "[]"
+
+    # Legacy find_entities_by_names must never return owner-scoped rows.
+    found = await memory_repository.find_entities_by_names(
+        names=[scoped_key, secret_name],
+        entity_type=MemoryEntityType.person,
+    )
+    assert entity_id not in {ent.id for ent in found.values()}
+
+
+@pytest.mark.asyncio
+async def test_proposal_cap_mid_record_preserves_watermark_and_extracts_remaining_fact(two_owners):
+    owner_a, _ = two_owners
+    t0 = datetime(2026, 12, 31, 7, 0, tzinfo=UTC)
+    ent = await ensure_owner_entity(
+        owner_a,
+        canonical_name="Ada",
+        entity_type=MemoryEntityType.person,
+    )
+    mem_id = await _seed_memory(
+        owner_a.session_id,
+        "Ada works as Principal Architect and prefers crisp morning updates.",
+        created_at=t0,
+    )
+    async with get_session() as db:
+        db.add(
+            EntityWikiExtractionState(
+                owner_identity_id=owner_a.operator_identity_id,
+                enabled=True,
+                default_entity_id=ent["entity_id"],
+            )
+        )
+
+    # First run with max_proposals=1 proposes fact #1, leaves watermark before mem_id.
+    res1 = await extract_proposals_for_owner(owner_a.operator_identity_id, max_proposals=1)
+    assert res1.status is ExtractionRunStatus.PARTIAL
+    assert res1.proposed_count == 1
+    assert res1.watermarks_advanced is False
+    async with get_session() as db:
+        state = await db.get(EntityWikiExtractionState, owner_a.operator_identity_id)
+        assert state is not None
+        assert state.memory_watermark_id is None
+
+    # Second run replays fact #1, proposes fact #2, and advances watermark past mem_id.
+    res2 = await extract_proposals_for_owner(owner_a.operator_identity_id, max_proposals=1)
+    assert res2.status is ExtractionRunStatus.SUCCEEDED
+    assert res2.proposed_count == 1
+    assert res2.watermarks_advanced is True
+    async with get_session() as db:
+        state = await db.get(EntityWikiExtractionState, owner_a.operator_identity_id)
+        assert state is not None
+        assert state.memory_watermark_id == mem_id
+    assert await _count(MemoryFactProposal, MemoryFactProposal.owner_identity_id == owner_a.operator_identity_id) == 2
+
+    # Same guarantee for ConnectorEvidence with 2 candidates and max_proposals=1.
+    ev_id = await _seed_connector_evidence(
+        owner_a.principal.principal_id,
+        owner_a.session_id,
+        connector_id="slack",
+        text="Ada is based in Warsaw and leads seraph-quest/seraph.",
+        created_at=datetime(2026, 12, 31, 7, 5, tzinfo=UTC),
+    )
+    ev_res1 = await extract_proposals_for_owner(owner_a.operator_identity_id, max_proposals=1)
+    assert ev_res1.status is ExtractionRunStatus.PARTIAL
+    assert ev_res1.proposed_count == 1
+    async with get_session() as db:
+        state = await db.get(EntityWikiExtractionState, owner_a.operator_identity_id)
+        assert state is not None
+        assert state.connector_watermark_id is None
+
+    ev_res2 = await extract_proposals_for_owner(owner_a.operator_identity_id, max_proposals=1)
+    assert ev_res2.status is ExtractionRunStatus.SUCCEEDED
+    assert ev_res2.proposed_count == 1
+    async with get_session() as db:
+        state = await db.get(EntityWikiExtractionState, owner_a.operator_identity_id)
+        assert state is not None
+        assert state.connector_watermark_id == ev_id
+
+
+@pytest.mark.asyncio
+async def test_anchored_memory_after_unanchored_memory_never_jumps_watermark(two_owners):
+    owner_a, _ = two_owners
+    t0 = datetime(2026, 12, 31, 8, 0, tzinfo=UTC)
+    t1 = datetime(2026, 12, 31, 8, 1, tzinfo=UTC)
+    ent = await ensure_owner_entity(
+        owner_a,
+        canonical_name="Ada",
+        entity_type=MemoryEntityType.person,
+    )
+    await _seed_memory(
+        owner_a.session_id,
+        "Ada works as Principal Architect.",
+        created_at=t0,
+        subject_entity_id=None,
+    )
+    m2_id = await _seed_memory(
+        owner_a.session_id,
+        "Ada prefers short letters.",
+        created_at=t1,
+        subject_entity_id=ent["entity_id"],
+    )
+    async with get_session() as db:
+        db.add(EntityWikiExtractionState(owner_identity_id=owner_a.operator_identity_id, enabled=True))
+
+    res1 = await extract_proposals_for_owner(owner_a.operator_identity_id)
+    assert res1.status is ExtractionRunStatus.NO_ANCHORED_ENTITY
+    assert res1.proposed_count == 1
+    assert res1.watermarks_advanced is False
+    async with get_session() as db:
+        state = await db.get(EntityWikiExtractionState, owner_a.operator_identity_id)
+        assert state is not None
+        assert state.memory_watermark_id is None
+
+    # Configuring default_entity_id later picks up m1 without losing it (and replays m2).
+    async with get_session() as db:
+        state = await db.get(EntityWikiExtractionState, owner_a.operator_identity_id)
+        assert state is not None
+        state.default_entity_id = ent["entity_id"]
+    res2 = await extract_proposals_for_owner(owner_a.operator_identity_id)
+    assert res2.status is ExtractionRunStatus.SUCCEEDED
+    assert res2.proposed_count == 1
+    assert res2.watermarks_advanced is True
+    async with get_session() as db:
+        state = await db.get(EntityWikiExtractionState, owner_a.operator_identity_id)
+        assert state is not None
+        assert state.memory_watermark_id == m2_id
+
+
+@pytest.mark.asyncio
+async def test_truncation_near_max_extraction_chars_never_produces_mid_word_excerpt(two_owners):
+    owner_a, _ = two_owners
+    ent = await ensure_owner_entity(
+        owner_a,
+        canonical_name="Ada",
+        entity_type=MemoryEntityType.person,
+    )
+    prefix = "Intro note. "
+    target = "role: SuperLongWordStraddlingBoundary"
+    pad_len = MAX_EXTRACTION_CHARS - len(prefix) - len("role: SuperLong")
+    assert pad_len > 0
+    filler = ("note " * ((pad_len // 5) + 1))[:pad_len]
+    # Ensure a clean space right before `target` while the word itself straddles offset 24,576.
+    long_text = prefix + filler[:-1] + " " + target
+    assert len(long_text) > MAX_EXTRACTION_CHARS
+    assert long_text[MAX_EXTRACTION_CHARS - 1].isalpha() and long_text[MAX_EXTRACTION_CHARS].isalpha()
+
+    # Direct extractor emits zero mid-word truncated excerpts.
+    candidates = extract_facts_from_memory_records(
+        [("mem-long-1", long_text)],
+        entity_id=ent["entity_id"],
+    )
+    assert all("SuperLong" not in c.value_text for c in candidates)
+
+    # Full extraction run handles it cleanly and advances watermark without raising.
+    mem_id = await _seed_memory(
+        owner_a.session_id,
+        long_text,
+        created_at=datetime(2026, 12, 31, 9, 0, tzinfo=UTC),
+    )
+    async with get_session() as db:
+        db.add(
+            EntityWikiExtractionState(
+                owner_identity_id=owner_a.operator_identity_id,
+                enabled=True,
+                default_entity_id=ent["entity_id"],
+            )
+        )
+    res = await extract_proposals_for_owner(owner_a.operator_identity_id)
+    assert res.status is ExtractionRunStatus.SUCCEEDED
+    assert res.watermarks_advanced is True
+    async with get_session() as db:
+        state = await db.get(EntityWikiExtractionState, owner_a.operator_identity_id)
+        assert state is not None
+        assert state.memory_watermark_id == mem_id
+
+
+@pytest.mark.asyncio
+async def test_no_anchored_entity_for_pending_connector_items_and_strict_include_bools(two_owners):
+    owner_a, _ = two_owners
+    await _seed_connector_evidence(
+        owner_a.principal.principal_id,
+        owner_a.session_id,
+        connector_id="slack",
+        text="Ada works as Principal Architect.",
+        created_at=datetime(2026, 12, 31, 10, 0, tzinfo=UTC),
+    )
+    async with get_session() as db:
+        db.add(
+            EntityWikiExtractionState(
+                owner_identity_id=owner_a.operator_identity_id,
+                enabled=True,
+                default_entity_id=None,
+                include_memory=True,
+                include_connector_items=True,
+            )
+        )
+    res = await extract_proposals_for_owner(owner_a.operator_identity_id)
+    assert res.status is ExtractionRunStatus.NO_ANCHORED_ENTITY
+    assert res.proposed_count == 0
+
+    # Strict bool validation on include_memory and include_connector_items.
+    async with get_session() as db:
+        with pytest.raises(FactReviewError) as err1:
+            await set_extraction_consent_in_session(
+                db,
+                owner_a.operator_identity_id,
+                owner_a.principal.principal_id,
+                enabled=True,
+                include_memory="true",  # type: ignore[arg-type]
+            )
+        assert (err1.value.code, err1.value.status_code) == ("extraction_consent_invalid", 422)
+        with pytest.raises(FactReviewError) as err2:
+            await set_extraction_consent_in_session(
+                db,
+                owner_a.operator_identity_id,
+                owner_a.principal.principal_id,
+                enabled=True,
+                include_connector_items=1,  # type: ignore[arg-type]
+            )
+        assert (err2.value.code, err2.value.status_code) == ("extraction_consent_invalid", 422)

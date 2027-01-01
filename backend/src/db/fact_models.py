@@ -98,7 +98,7 @@ class MemoryEntityAnchor(SQLModel, table=True):
     __tablename__ = "memory_entity_anchors"
     __table_args__ = (
         Index("ux_memory_entity_anchors_owner_entity", "owner_identity_id", "entity_id", unique=True),
-        Index("ix_memory_entity_anchors_owner_type_key", "owner_identity_id", "entity_type", "canonical_key"),
+        Index("ux_memory_entity_anchors_owner_type_key", "owner_identity_id", "entity_type", "canonical_key", unique=True),
     )
 
     id: str = Field(default_factory=_uuid, primary_key=True)

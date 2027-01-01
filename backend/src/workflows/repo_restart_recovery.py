@@ -22,12 +22,13 @@ and lease expiry never decide what happened.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 import json
 import os
 from pathlib import Path
 import re
 import stat
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Mapping
 
 from src.execution import process_gone
 
@@ -457,13 +458,327 @@ def restart_projection(service, run) -> tuple[str, str] | None:
     return "held_unknown", decision.reason
 
 
+# ── publication restart classifier (ADR-043 slice 7, rows 12-14) ──────
+
+
+class PublicationRestartAction(str, Enum):
+    """Pure decision actions for interrupted repository publication restarts."""
+
+    NO_ACTION = "no_action"
+    AWAIT_EXIT = "await_exit"
+    FAIL_NOTHING_SENT = "fail_nothing_sent"
+    READBACK_ONLY = "readback_only"
+    FINALIZE_READBACK = "finalize_readback"
+    BLOCKED = "blocked"
+
+
+class PublicationLocalCommitState(str, Enum):
+    """Durable state of the local publication commit step."""
+
+    NOT_STARTED = "not_started"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    UNKNOWN = "unknown"
+
+
+class PublicationRemoteIntentState(str, Enum):
+    """Durable state of remote GitHub write intents recorded in the job journal."""
+
+    ABSENT = "absent"
+    PRESENT = "present"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class PublicationRestartFacts:
+    """Clock-free durable facts for an interrupted publication (ADR-043 rows 12-14)."""
+
+    job_id: str
+    settled: bool
+    local_commit_state: PublicationLocalCommitState
+    remote_intent_state: PublicationRemoteIntentState
+    remote_readback_verified: bool
+    local_producer: Producer
+    local_producer_proof: str | None = None
+    remote_intent_effects: tuple[str, ...] = ()
+    unresolved_remote_effects: tuple[str, ...] = ()
+    pr_readback_verified: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PublicationRestartDecision:
+    """Pure classification outcome; never replays a GitHub write."""
+
+    action: PublicationRestartAction
+    reason: str
+    message: str
+    nothing_sent_to_github: bool
+    replay_allowed: bool = False
+    readback_only: bool = False
+
+
+_PUBLICATION_LOCAL_EFFECT = "repo_publication_local_producer"
+_PUBLICATION_PR_EFFECT = "repo_publication_pr"
+_PUBLICATION_EFFECT_PREFIX = "repo_publication_"
+_PUBLICATION_SETTLED_STATUSES = frozenset({"succeeded", "cancelled", "failed"})
+_UNRESOLVED_REMOTE_EFFECT_STATUSES = frozenset({"intent", "dispatched", "unknown", "unknown_external_effect"})
+
+
+def publication_restart_facts_from_job(
+    job: Mapping[str, Any],
+    *,
+    local_producer: Producer = "not_observed",
+    local_producer_proof: str | None = None,
+) -> PublicationRestartFacts:
+    """Extract clock-free Slice 7 publication restart facts from a durable job dict."""
+    if not isinstance(job, Mapping):
+        raise TypeError("publication_job_mapping_required")
+    job_id = str(job.get("job_id") or "")
+    status = str(job.get("status") or "")
+    settled = status in _PUBLICATION_SETTLED_STATUSES
+
+    checkpoints_raw = job.get("checkpoints")
+    checkpoint_ids: set[str] = set()
+    if isinstance(checkpoints_raw, list):
+        checkpoints_valid = True
+        for entry in checkpoints_raw:
+            if not isinstance(entry, Mapping):
+                checkpoints_valid = False
+                break
+            cid = entry.get("checkpoint_id")
+            if not isinstance(cid, str):
+                checkpoints_valid = False
+                break
+            checkpoint_ids.add(cid)
+    else:
+        checkpoints_valid = False
+
+    effects_raw = job.get("effects")
+    if not isinstance(effects_raw, list):
+        return PublicationRestartFacts(
+            job_id=job_id,
+            settled=settled,
+            local_commit_state=PublicationLocalCommitState.UNKNOWN,
+            remote_intent_state=PublicationRemoteIntentState.UNKNOWN,
+            remote_readback_verified=False,
+            local_producer=local_producer,
+            local_producer_proof=local_producer_proof,
+        )
+
+    local_intent_seen = False
+    local_readback_ok = False
+    local_failed = False
+    local_status_unknown = False
+    remote_intents: list[str] = []
+    remote_readbacks: set[str] = set()
+    pr_readback_verified = False
+    effects_valid = True
+    remote_status_unknown = False
+
+    for entry in effects_raw:
+        if not isinstance(entry, Mapping):
+            effects_valid = False
+            break
+        effect_type = entry.get("effect_type")
+        if not isinstance(effect_type, str) or not effect_type.startswith(_PUBLICATION_EFFECT_PREFIX):
+            continue
+        raw_effect_id = entry.get("effect_id")
+        if raw_effect_id is not None and not isinstance(raw_effect_id, str):
+            effects_valid = False
+            break
+        effect_id = raw_effect_id if isinstance(raw_effect_id, str) and raw_effect_id else effect_type
+        raw_status = entry.get("status")
+        if not isinstance(raw_status, str):
+            effects_valid = False
+            break
+        entry_status = raw_status
+        raw_kind = entry.get("receipt_kind")
+        if raw_kind is not None and not isinstance(raw_kind, str):
+            effects_valid = False
+            break
+        receipt_kind = raw_kind if isinstance(raw_kind, str) else ""
+        details = entry.get("details")
+        verified = isinstance(details, Mapping) and details.get("verified") is True
+
+        if effect_type == _PUBLICATION_LOCAL_EFFECT:
+            if receipt_kind == "readback" and entry_status == "succeeded" and verified:
+                local_readback_ok = True
+            elif entry_status in {"intent", "dispatched"}:
+                local_intent_seen = True
+            elif entry_status == "failed":
+                local_failed = True
+            else:
+                local_status_unknown = True
+            continue
+
+        # Remote GitHub write effect (blob, tree, commit, branch, pr).
+        # job_runtime_effects replaces intent rows in-place with verified readback rows,
+        # so a succeeded verified readback proves a remote write intent existed.
+        if receipt_kind == "readback" and entry_status == "succeeded" and verified:
+            if effect_id not in remote_intents:
+                remote_intents.append(effect_id)
+            remote_readbacks.add(effect_id)
+            if effect_type == _PUBLICATION_PR_EFFECT:
+                pr_readback_verified = True
+        elif entry_status in _UNRESOLVED_REMOTE_EFFECT_STATUSES:
+            if effect_id not in remote_intents:
+                remote_intents.append(effect_id)
+        else:
+            # Unrecognized status (e.g. unverified succeeded, failed, blocked) fails closed.
+            remote_status_unknown = True
+            if effect_id not in remote_intents:
+                remote_intents.append(effect_id)
+
+    if not effects_valid or not checkpoints_valid or remote_status_unknown or local_status_unknown:
+        return PublicationRestartFacts(
+            job_id=job_id,
+            settled=settled,
+            local_commit_state=PublicationLocalCommitState.UNKNOWN,
+            remote_intent_state=PublicationRemoteIntentState.UNKNOWN,
+            remote_readback_verified=False,
+            local_producer=local_producer,
+            local_producer_proof=local_producer_proof,
+            remote_intent_effects=tuple(remote_intents),
+            unresolved_remote_effects=tuple(eid for eid in remote_intents if eid not in remote_readbacks),
+            pr_readback_verified=False,
+        )
+
+    if "local_commit" in checkpoint_ids or local_readback_ok:
+        local_commit_state = PublicationLocalCommitState.COMPLETED
+    elif local_failed:
+        local_commit_state = PublicationLocalCommitState.FAILED
+    elif local_intent_seen or "publication_supervisor_admission" in checkpoint_ids:
+        local_commit_state = PublicationLocalCommitState.IN_PROGRESS
+    else:
+        local_commit_state = PublicationLocalCommitState.NOT_STARTED
+
+    unresolved = tuple(eid for eid in remote_intents if eid not in remote_readbacks)
+    if remote_intents:
+        remote_intent_state = PublicationRemoteIntentState.PRESENT
+        remote_readback_verified = len(unresolved) == 0
+    else:
+        remote_intent_state = PublicationRemoteIntentState.ABSENT
+        remote_readback_verified = False
+
+    return PublicationRestartFacts(
+        job_id=job_id,
+        settled=settled,
+        local_commit_state=local_commit_state,
+        remote_intent_state=remote_intent_state,
+        remote_readback_verified=remote_readback_verified,
+        local_producer=local_producer,
+        local_producer_proof=local_producer_proof,
+        remote_intent_effects=tuple(remote_intents),
+        unresolved_remote_effects=unresolved,
+        pr_readback_verified=pr_readback_verified,
+    )
+
+
+def classify_publication_restart(facts: PublicationRestartFacts) -> PublicationRestartDecision:
+    """Pure decision table for ADR-043 Slice 7 (publication restart rows 12-14).
+
+    * Interrupted local commit with zero remote intent recorded -> fail cleanly
+      stating ``nothing was sent to GitHub``; retry requires a new publication
+      with fresh approval (ADR-043 D7).
+    * Remote intent recorded -> GET readback ONLY; NEVER replay the write.
+    """
+    if type(facts) is not PublicationRestartFacts:
+        raise TypeError("publication_restart_facts_required")
+    if facts.settled:
+        return PublicationRestartDecision(
+            action=PublicationRestartAction.NO_ACTION,
+            reason="restart_publication_settled",
+            message="Publication job is already settled; no restart action needed.",
+            nothing_sent_to_github=False,
+            replay_allowed=False,
+            readback_only=False,
+        )
+    if facts.remote_intent_state is PublicationRemoteIntentState.UNKNOWN:
+        return PublicationRestartDecision(
+            action=PublicationRestartAction.BLOCKED,
+            reason="restart_publication_remote_intent_unknown",
+            message="Publication effect journal is incomplete; refusing to replay any GitHub write.",
+            nothing_sent_to_github=False,
+            replay_allowed=False,
+            readback_only=True,
+        )
+    if facts.remote_intent_state is PublicationRemoteIntentState.PRESENT:
+        # Only finalize once the terminal PR write AND all recorded remote intents have verified readback.
+        # Partial intermediate readbacks (blob/tree/commit/branch only) MUST stay readback_only.
+        if facts.remote_readback_verified and facts.pr_readback_verified:
+            return PublicationRestartDecision(
+                action=PublicationRestartAction.FINALIZE_READBACK,
+                reason="restart_publication_readback_verified",
+                message="Remote GitHub PR and recorded intents are verified by readback; finalize without replaying writes.",
+                nothing_sent_to_github=False,
+                replay_allowed=False,
+                readback_only=True,
+            )
+        return PublicationRestartDecision(
+            action=PublicationRestartAction.READBACK_ONLY,
+            reason="restart_publication_readback_only",
+            message="Remote GitHub intent was recorded before restart; run GET readback only and never replay the write.",
+            nothing_sent_to_github=False,
+            replay_allowed=False,
+            readback_only=True,
+        )
+
+    # Zero remote intent recorded: check local producer liveness before failing cleanly.
+    if facts.local_producer == "alive":
+        return PublicationRestartDecision(
+            action=PublicationRestartAction.AWAIT_EXIT,
+            reason="restart_publication_local_producer_alive",
+            message="Local publication producer is still running; wait for exit before failing.",
+            nothing_sent_to_github=True,
+            replay_allowed=False,
+            readback_only=False,
+        )
+    if (
+        facts.local_commit_state is PublicationLocalCommitState.IN_PROGRESS
+        and facts.local_producer == "unproven"
+    ):
+        return PublicationRestartDecision(
+            action=PublicationRestartAction.BLOCKED,
+            reason="restart_" + (facts.local_producer_proof or "publication_producer_unproven"),
+            message="Local publication producer death is unproven; holding until exit is proven. No remote write will be replayed.",
+            nothing_sent_to_github=True,
+            replay_allowed=False,
+            readback_only=False,
+        )
+    if facts.local_commit_state is PublicationLocalCommitState.UNKNOWN:
+        return PublicationRestartDecision(
+            action=PublicationRestartAction.BLOCKED,
+            reason="restart_publication_local_state_unknown",
+            message="Local publication commit state is unknown; refusing automatic replay.",
+            nothing_sent_to_github=False,
+            replay_allowed=False,
+            readback_only=False,
+        )
+    return PublicationRestartDecision(
+        action=PublicationRestartAction.FAIL_NOTHING_SENT,
+        reason="restart_publication_local_interrupted",
+        message="Publication was interrupted before contacting GitHub; nothing was sent to GitHub. Start a new publication with fresh approval to retry.",
+        nothing_sent_to_github=True,
+        replay_allowed=False,
+        readback_only=False,
+    )
+
+
 __all__ = [
     "Decision",
+    "PublicationLocalCommitState",
+    "PublicationRemoteIntentState",
+    "PublicationRestartAction",
+    "PublicationRestartDecision",
+    "PublicationRestartFacts",
     "RestartFacts",
     "classify",
+    "classify_publication_restart",
     "descendants_gone",
     "gather_facts",
     "is_restart_orphan",
+    "publication_restart_facts_from_job",
     "record_boot_orphans",
     "restart_projection",
 ]

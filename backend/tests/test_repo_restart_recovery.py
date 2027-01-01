@@ -567,3 +567,283 @@ def test_only_boot_orphans_get_restart_reasons(monkeypatch):
     assert calls == ["skip"]
     monkeypatch.setattr(restart, "gather_facts", lambda service, run_, *, lane: _facts(isolated=True))
     assert restart.restart_projection(orphan, run) == ("held_unknown", "restart_interrupted_confined")
+
+
+# ── ADR-043 slice 7: publication restart classifier (rows 12-14) ──────
+
+
+def _pub_facts(**overrides) -> restart.PublicationRestartFacts:
+    values = dict(
+        job_id="pub-1",
+        settled=False,
+        local_commit_state=restart.PublicationLocalCommitState.IN_PROGRESS,
+        remote_intent_state=restart.PublicationRemoteIntentState.ABSENT,
+        remote_readback_verified=False,
+        local_producer="gone",
+        local_producer_proof="pid_absent",
+        remote_intent_effects=(),
+        unresolved_remote_effects=(),
+    )
+    values.update(overrides)
+    return restart.PublicationRestartFacts(**values)
+
+
+def test_slice7_publication_restart_rows_12_to_14():
+    # Row 12: interrupted local commit, no remote intent -> fail cleanly stating "nothing was sent to GitHub".
+    local_interrupted = restart.classify_publication_restart(_pub_facts())
+    assert local_interrupted.action is restart.PublicationRestartAction.FAIL_NOTHING_SENT
+    assert local_interrupted.nothing_sent_to_github is True
+    assert local_interrupted.replay_allowed is False
+    assert local_interrupted.readback_only is False
+    assert "nothing was sent to GitHub" in local_interrupted.message
+
+    # Completed local commit with zero remote intent -> same D7 rule: never auto-replay remote writes.
+    local_done_no_remote = restart.classify_publication_restart(
+        _pub_facts(local_commit_state=restart.PublicationLocalCommitState.COMPLETED)
+    )
+    assert local_done_no_remote.action is restart.PublicationRestartAction.FAIL_NOTHING_SENT
+    assert local_done_no_remote.nothing_sent_to_github is True
+    assert local_done_no_remote.replay_allowed is False
+    assert "nothing was sent to GitHub" in local_done_no_remote.message
+
+    # Local producer still alive with zero remote intent -> await exit.
+    local_alive = restart.classify_publication_restart(
+        _pub_facts(local_producer="alive", local_producer_proof="alive")
+    )
+    assert local_alive.action is restart.PublicationRestartAction.AWAIT_EXIT
+    assert local_alive.replay_allowed is False
+
+    # Local producer unproven during in-progress local commit -> fail closed blocked.
+    local_unproven = restart.classify_publication_restart(
+        _pub_facts(local_producer="unproven", local_producer_proof="lane_busy_unexplained")
+    )
+    assert local_unproven.action is restart.PublicationRestartAction.BLOCKED
+    assert local_unproven.replay_allowed is False
+
+    # Row 13: remote intent recorded, readback incomplete -> GET readback ONLY, never replay write!
+    remote_intent = restart.classify_publication_restart(
+        _pub_facts(
+            local_commit_state=restart.PublicationLocalCommitState.COMPLETED,
+            remote_intent_state=restart.PublicationRemoteIntentState.PRESENT,
+            remote_readback_verified=False,
+            remote_intent_effects=("pub-1:pr",),
+            unresolved_remote_effects=("pub-1:pr",),
+        )
+    )
+    assert remote_intent.action is restart.PublicationRestartAction.READBACK_ONLY
+    assert remote_intent.readback_only is True
+    assert remote_intent.replay_allowed is False
+    assert remote_intent.nothing_sent_to_github is False
+
+    # Row 14: remote intent recorded and PR readback verified -> finalize without replaying write.
+    remote_verified = restart.classify_publication_restart(
+        _pub_facts(
+            local_commit_state=restart.PublicationLocalCommitState.COMPLETED,
+            remote_intent_state=restart.PublicationRemoteIntentState.PRESENT,
+            remote_readback_verified=True,
+            pr_readback_verified=True,
+            remote_intent_effects=("pub-1:pr",),
+            unresolved_remote_effects=(),
+        )
+    )
+    assert remote_verified.action is restart.PublicationRestartAction.FINALIZE_READBACK
+    assert remote_verified.readback_only is True
+    assert remote_verified.replay_allowed is False
+
+    # Medium #7: intermediate readbacks ONLY (blob/tree/commit/branch, NO PR readback) -> READBACK_ONLY, never FINALIZE!
+    partial_readback = restart.classify_publication_restart(
+        _pub_facts(
+            local_commit_state=restart.PublicationLocalCommitState.COMPLETED,
+            remote_intent_state=restart.PublicationRemoteIntentState.PRESENT,
+            remote_readback_verified=True,
+            pr_readback_verified=False,
+            remote_intent_effects=("pub-1:blob_0", "pub-1:tree"),
+            unresolved_remote_effects=(),
+        )
+    )
+    assert partial_readback.action is restart.PublicationRestartAction.READBACK_ONLY
+    assert partial_readback.readback_only is True
+    assert partial_readback.replay_allowed is False
+
+    # Settled publication -> no_action.
+    settled = restart.classify_publication_restart(_pub_facts(settled=True))
+    assert settled.action is restart.PublicationRestartAction.NO_ACTION
+    assert settled.replay_allowed is False
+
+    # Corrupt/unknown remote intent -> blocked, never replay!
+    unknown_remote = restart.classify_publication_restart(
+        _pub_facts(remote_intent_state=restart.PublicationRemoteIntentState.UNKNOWN)
+    )
+    assert unknown_remote.action is restart.PublicationRestartAction.BLOCKED
+    assert unknown_remote.replay_allowed is False
+
+
+def test_slice7_publication_restart_facts_from_job_and_projection():
+    # Interrupted local producer before any remote intent.
+    job_local = {
+        "job_id": "pub-local",
+        "status": "running",
+        "checkpoints": [{"checkpoint_id": "publication_supervisor_admission"}],
+        "effects": [
+            {
+                "effect_id": "pub-local:local_producer",
+                "effect_type": "repo_publication_local_producer",
+                "status": "intent",
+                "receipt_kind": "effect",
+                "details": {"verified": False},
+            }
+        ],
+    }
+    proj_local = recovery.publication_restart_projection(job_local, local_producer="gone")
+    assert proj_local["action"] == "fail_nothing_sent"
+    assert proj_local["nothing_sent_to_github"] is True
+    assert proj_local["replay_allowed"] is False
+    assert "nothing was sent to GitHub" in proj_local["message"]
+
+    # Remote PR intent recorded without verified readback.
+    job_remote = {
+        "job_id": "pub-remote",
+        "status": "unknown_external_effect",
+        "checkpoints": [{"checkpoint_id": "local_commit"}],
+        "effects": [
+            {
+                "effect_id": "pub-remote:pr",
+                "effect_type": "repo_publication_pr",
+                "status": "intent",
+                "receipt_kind": "effect",
+                "details": {"verified": False},
+            }
+        ],
+    }
+    proj_remote = recovery.publication_restart_projection(job_remote)
+    assert proj_remote["action"] == "readback_only"
+    assert proj_remote["readback_only"] is True
+    assert proj_remote["replay_allowed"] is False
+    assert proj_remote["unresolved_remote_effects"] == ["pub-remote:pr"]
+
+    # Remote PR intent WITH matching verified readback.
+    job_verified = {
+        "job_id": "pub-verified",
+        "status": "unknown_external_effect",
+        "checkpoints": [{"checkpoint_id": "local_commit"}],
+        "effects": [
+            {
+                "effect_id": "pub-verified:pr",
+                "effect_type": "repo_publication_pr",
+                "status": "intent",
+                "receipt_kind": "effect",
+                "details": {"verified": False},
+            },
+            {
+                "effect_id": "pub-verified:pr",
+                "effect_type": "repo_publication_pr",
+                "status": "succeeded",
+                "receipt_kind": "readback",
+                "details": {"verified": True},
+            },
+        ],
+    }
+    proj_verified = recovery.publication_restart_projection(job_verified)
+    assert proj_verified["action"] == "finalize_readback"
+    assert proj_verified["remote_readback_verified"] is True
+    assert proj_verified["replay_allowed"] is False
+
+    # High #1: in-place replaced readback-only (no prior intent row) for intermediate blob -> PRESENT + READBACK_ONLY!
+    job_inplace_blob = {
+        "job_id": "pub-inplace-blob",
+        "status": "unknown_external_effect",
+        "checkpoints": [{"checkpoint_id": "local_commit"}],
+        "effects": [
+            {
+                "effect_id": "pub-inplace-blob:blob_1",
+                "effect_type": "repo_publication_blob_1",
+                "status": "succeeded",
+                "receipt_kind": "readback",
+                "details": {"verified": True},
+            }
+        ],
+    }
+    proj_inplace_blob = recovery.publication_restart_projection(job_inplace_blob)
+    assert proj_inplace_blob["remote_intent_state"] == "present"
+    assert proj_inplace_blob["action"] == "readback_only"
+    assert proj_inplace_blob["nothing_sent_to_github"] is False
+    assert proj_inplace_blob["replay_allowed"] is False
+
+    # High #1: "dispatched" remote effect -> unresolved PRESENT + READBACK_ONLY!
+    job_dispatched = {
+        "job_id": "pub-dispatched",
+        "status": "unknown_external_effect",
+        "checkpoints": [{"checkpoint_id": "local_commit"}],
+        "effects": [
+            {
+                "effect_id": "pub-dispatched:branch",
+                "effect_type": "repo_publication_branch",
+                "status": "dispatched",
+                "receipt_kind": "effect",
+                "details": {"verified": False},
+            }
+        ],
+    }
+    proj_dispatched = recovery.publication_restart_projection(job_dispatched)
+    assert proj_dispatched["remote_intent_state"] == "present"
+    assert proj_dispatched["action"] == "readback_only"
+    assert proj_dispatched["unresolved_remote_effects"] == ["pub-dispatched:branch"]
+
+    # High #1: unrecognized remote status & non-str checkpoint_id fail closed to UNKNOWN/BLOCKED!
+    for bad_job in (
+        {
+            "job_id": "pub-bad-status",
+            "status": "running",
+            "checkpoints": [],
+            "effects": [
+                {
+                    "effect_id": "pub-bad-status:pr",
+                    "effect_type": "repo_publication_pr",
+                    "status": "mystery_state",
+                    "receipt_kind": "effect",
+                    "details": {},
+                }
+            ],
+        },
+        {
+            "job_id": "pub-unverified-ok",
+            "status": "running",
+            "checkpoints": [],
+            "effects": [
+                {
+                    "effect_id": "pub-unverified-ok:pr",
+                    "effect_type": "repo_publication_pr",
+                    "status": "succeeded",
+                    "receipt_kind": "effect",
+                    "details": {"verified": False},
+                }
+            ],
+        },
+        {
+            "job_id": "pub-bad-cp",
+            "status": "running",
+            "checkpoints": [{"checkpoint_id": 123}],
+            "effects": [],
+        },
+    ):
+        proj_bad = recovery.publication_restart_projection(bad_job)
+        assert proj_bad["remote_intent_state"] == "unknown"
+        assert proj_bad["action"] == "blocked"
+        assert proj_bad["replay_allowed"] is False
+
+    # Malformed effects list -> fail closed blocked (never assume absent).
+    job_corrupt = {"job_id": "pub-bad", "status": "running", "checkpoints": [], "effects": "corrupt"}
+    proj_corrupt = recovery.publication_restart_projection(job_corrupt)
+    assert proj_corrupt["action"] == "blocked"
+    assert proj_corrupt["replay_allowed"] is False
+    assert proj_corrupt["readback_only"] is True
+
+    # Type check + zero clock fields on PublicationRestartFacts.
+    with pytest.raises(TypeError, match="publication_restart_facts_required"):
+        restart.classify_publication_restart({"job_id": "x"})
+    fields = set(restart.PublicationRestartFacts.__dataclass_fields__)
+    forbidden = ("time", "clock", "now", "deadline", "timeout", "elapsed", "expir", "lease", "ttl", "age")
+    assert not [
+        name for name in fields
+        if any(part.startswith(word) for part in name.split("_") for word in forbidden)
+    ]

@@ -241,6 +241,7 @@ class Settings(BaseSettings):
     near_tee_catalog_refresh_enabled: bool = True
     proactivity_level: int = 3  # 1-5 scale
     morning_briefing_hour: int = 8
+    research_dossier_daily_hour: int = Field(default=8, ge=0, le=23)
     evening_review_hour: int = 21
     memory_consolidation_interval_min: int = 30
     goal_check_interval_hours: int = 4

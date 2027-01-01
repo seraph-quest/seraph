@@ -22,6 +22,8 @@ from src.runtime_plugins.ownership import SCHEDULER_DOMAIN
 from src.scheduler import engine as scheduler_engine
 from src.scheduler.jobs.research_dossier_daily import (
     RESEARCH_DOSSIER_DAILY_JOB_ID,
+    register_dossier_schedule_grant,
+    reset_dossier_schedule_grants,
     run_research_dossier_daily,
 )
 from src.workflows.blueprint_engine import DeliveryPolicyKind
@@ -263,50 +265,83 @@ async def test_scheduler_job_fail_safe_unpaired_and_telegram_idempotency(
     assert RESEARCH_DOSSIER_DAILY_JOB_ID in SCHEDULER_GATED_JOBS
     assert job_domain(RESEARCH_DOSSIER_DAILY_JOB_ID) == SCHEDULER_DOMAIN
 
-    # 1. Unpaired Telegram must succeed cleanly and report skipped_not_paired
-    unpaired_adapter = _StubTelegramAdapter(paired=False)
-    unpaired_res = await run_research_dossier_daily(
+    # Without an opted-in per-owner grant, scheduled runs fail closed (never run with None owner).
+    reset_dossier_schedule_grants()
+    skipped_res = await run_research_dossier_daily(
         workspace_dir=tmp_path,
         dossier_date="2026-12-21",
-        telegram_adapter=unpaired_adapter,
+        telegram_adapter=_StubTelegramAdapter(paired=False),
     )
-    assert unpaired_res["allow_model_inference"] is False
-    assert unpaired_res["dossier_date"] == "2026-12-21"
-    assert unpaired_res["dossier_id"] is not None
-    assert unpaired_res["telegram_status"] == TelegramDossierDeliveryStatus.SKIPPED_NOT_PAIRED.value
-    assert len(unpaired_adapter.calls) == 1
+    assert skipped_res["status"] == "skipped"
+    assert skipped_res["dossier_id"] is None
+    assert skipped_res["delegated_grant_used"] is False
 
-    # 2. Paired Telegram sends ONCE for 2026-12-22, and skips duplicates on re-run
-    paired_adapter = _StubTelegramAdapter(paired=True)
-    first_res = await run_research_dossier_daily(
-        workspace_dir=tmp_path,
-        dossier_date="2026-12-22",
-        telegram_adapter=paired_adapter,
+    # Seed a live operator session and opt in to the scheduled dossier grant.
+    async with get_session() as session:
+        identity = OperatorIdentity()
+        session.add(identity)
+        await session.flush()
+        op_session = OperatorSession(
+            operator_identity_id=identity.id,
+            principal_id="op-dossier-sched",
+            token_hash=hashlib.sha256(b"dossier-sched-token").hexdigest(),
+            idle_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
+            absolute_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
+        )
+        session.add(op_session)
+        await session.flush()
+        op_session_id = str(op_session.id)
+    register_dossier_schedule_grant(
+        owner_principal_id="op-dossier-sched",
+        operator_session_id=op_session_id,
     )
-    assert first_res["allow_model_inference"] is False
-    assert first_res["telegram_status"] == TelegramDossierDeliveryStatus.SENT.value
-    assert len(paired_adapter.calls) == 1
-    assert paired_adapter.calls[0]["idempotency_key"] == "research-dossier-daily:2026-12-22"
+    try:
+        # 1. Unpaired Telegram must succeed cleanly and report skipped_not_paired
+        unpaired_adapter = _StubTelegramAdapter(paired=False)
+        unpaired_res = await run_research_dossier_daily(
+            workspace_dir=tmp_path,
+            dossier_date="2026-12-21",
+            telegram_adapter=unpaired_adapter,
+        )
+        assert unpaired_res["allow_model_inference"] is False
+        assert unpaired_res["dossier_date"] == "2026-12-21"
+        assert unpaired_res["dossier_id"] is not None
+        assert unpaired_res["telegram_status"] == TelegramDossierDeliveryStatus.SKIPPED_NOT_PAIRED.value
+        assert len(unpaired_adapter.calls) == 1
 
-    second_res = await run_research_dossier_daily(
-        workspace_dir=tmp_path,
-        dossier_date="2026-12-22",
-        telegram_adapter=paired_adapter,
-    )
-    assert second_res["telegram_status"] == TelegramDossierDeliveryStatus.SKIPPED_ALREADY_SENT.value
-    assert second_res["telegram_reason"] == "already_sent_for_date"
-    # Transport was NOT called a second time for the same date
-    assert len(paired_adapter.calls) == 1
+        # 2. Paired Telegram sends ONCE for 2026-12-22, and skips duplicates on re-run
+        paired_adapter = _StubTelegramAdapter(paired=True)
+        first_res = await run_research_dossier_daily(
+            workspace_dir=tmp_path,
+            dossier_date="2026-12-22",
+            telegram_adapter=paired_adapter,
+        )
+        assert first_res["allow_model_inference"] is False
+        assert first_res["telegram_status"] == TelegramDossierDeliveryStatus.SENT.value
+        assert len(paired_adapter.calls) == 1
+        assert paired_adapter.calls[0]["idempotency_key"] == "research-dossier-daily:2026-12-22"
 
-    # 3. A new date sends a fresh notification with its own idempotency key
-    next_day_res = await run_research_dossier_daily(
-        workspace_dir=tmp_path,
-        dossier_date="2026-12-23",
-        telegram_adapter=paired_adapter,
-    )
-    assert next_day_res["telegram_status"] == TelegramDossierDeliveryStatus.SENT.value
-    assert len(paired_adapter.calls) == 2
-    assert paired_adapter.calls[1]["idempotency_key"] == "research-dossier-daily:2026-12-23"
+        second_res = await run_research_dossier_daily(
+            workspace_dir=tmp_path,
+            dossier_date="2026-12-22",
+            telegram_adapter=paired_adapter,
+        )
+        assert second_res["telegram_status"] == TelegramDossierDeliveryStatus.SKIPPED_ALREADY_SENT.value
+        assert second_res["telegram_reason"] == "already_sent_for_date"
+        # Transport was NOT called a second time for the same date
+        assert len(paired_adapter.calls) == 1
+
+        # 3. A new date sends a fresh notification with its own idempotency key
+        next_day_res = await run_research_dossier_daily(
+            workspace_dir=tmp_path,
+            dossier_date="2026-12-23",
+            telegram_adapter=paired_adapter,
+        )
+        assert next_day_res["telegram_status"] == TelegramDossierDeliveryStatus.SENT.value
+        assert len(paired_adapter.calls) == 2
+        assert paired_adapter.calls[1]["idempotency_key"] == "research-dossier-daily:2026-12-23"
+    finally:
+        reset_dossier_schedule_grants()
 
 
 async def test_concurrent_telegram_sends_same_date_dispatch_only_once(

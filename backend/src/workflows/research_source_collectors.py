@@ -44,7 +44,7 @@ _MAX_FEED_ITEMS = 50
 _MAX_TEXT_FIELD_CHARS = 500
 _MAX_HTML_TAG_TEXT_CHARS = 2048
 _DEFAULT_HTTP_TIMEOUT_SECONDS = 10.0
-_CONNECTOR_ALLOWED_READERS = frozenset({"github", "gmail", "calendar", "slack", "m365"})
+_CONNECTOR_ALLOWED_READERS = frozenset({"github", "gmail", "calendar", "slack", "m365", "repos"})
 _NATIVE_SDK_READ_CAPABILITIES: Mapping[str, frozenset[str]] = {
     "slack": frozenset({"slack.channels.list", "slack.messages.read"}),
     "m365": frozenset({"m365.mail.read", "m365.calendar.read"}),
@@ -67,6 +67,48 @@ class ResearchSourceStatus(StrEnum):
     UNCONFIGURED = "unconfigured"
     DEGRADED = "degraded"
     BLOCKED = "blocked"
+
+
+class BrowserLaneSnapshotStatus(StrEnum):
+    """Honest outcome status for a governed opt-in Browser Lane snapshot attempt."""
+
+    COLLECTED = "collected"
+    EMPTY = "empty"
+    DISABLED = "disabled"
+    UNCONFIGURED = "unconfigured"
+    POLICY_BLOCKED = "policy_blocked"
+    DEGRADED = "degraded"
+
+
+class BrowserLaneSnapshotRequest(BaseModel):
+    """Validated opt-in request for a governed Browser Lane snapshot."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(min_length=1, max_length=2048)
+    enabled: bool = False
+    consent_granted: bool = False
+    max_bytes: int = Field(default=65536, ge=1024, le=_MAX_HTTPS_RESPONSE_BYTES)
+
+
+class BrowserLaneSnapshotReceipt(BaseModel):
+    """Typed receipt emitted for a Browser Lane snapshot hook attempt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: BrowserLaneSnapshotStatus
+    url: str = Field(min_length=1, max_length=256)
+    item_count: int = Field(ge=0)
+    detail: str = Field(default="", max_length=500)
+    collected_at: str
+
+
+@dataclass(frozen=True)
+class BrowserLaneSnapshotResult:
+    """Normalized items paired with a governed Browser Lane snapshot receipt."""
+
+    items: list[dict[str, Any]]
+    receipt: BrowserLaneSnapshotReceipt
 
 
 class SourceCollectionReceipt(BaseModel):
@@ -641,6 +683,9 @@ async def _read_local_connectors_async(
         status = ResearchSourceStatus.COLLECTED if items else ResearchSourceStatus.EMPTY
         return status, items, f"github:{len(items)}_item(s)"
 
+    if connector_name == "repos":
+        return await _read_repos_composite_async(principal, input_values, limit)
+
     if connector_name in {"gmail", "calendar"}:
         return await _read_google_connector_bindings(connector_name, principal, limit)
 
@@ -648,6 +693,153 @@ async def _read_local_connectors_async(
         return await _read_native_sdk_connector_evidence(connector_name, principal, limit)
 
     return ResearchSourceStatus.UNCONFIGURED, [], f"unsupported_connector:{connector_name}"
+
+
+async def _read_repos_composite_async(
+    principal: Any,
+    input_values: Mapping[str, Any],
+    limit: int,
+) -> tuple[ResearchSourceStatus, list[dict[str, Any]], str]:
+    """Composite read-only Git/PR collector over local GitHub & Forgejo DB records.
+
+    Makes zero external network calls and spawns zero ``gh`` subprocesses.
+    Never fabricates PR/commit records when a source is unconfigured,
+    disconnected, or missing read consent.
+    """
+    from sqlmodel import col, select
+
+    from src.db import engine as db_engine
+    from src.db.models import (
+        ForgejoConnection,
+        GitHubActivityItem,
+        GitHubActivitySource,
+        GitHubFollowthroughConnection,
+        OperatorIdentity,
+        OperatorSession,
+    )
+    from src.integrations.forgejo_controls import read_consent_active
+
+    principal_id = str(getattr(principal, "principal_id", "") or "").strip()
+    operator_session_id = str(getattr(principal, "operator_session_id", "") or "").strip()
+    if not principal_id:
+        return ResearchSourceStatus.UNCONFIGURED, [], "repos:no_operator_context"
+
+    raw_repos = input_values.get("repos")
+    repo_filters = (
+        {str(r).strip().lower() for r in raw_repos if isinstance(r, str) and r.strip()}
+        if isinstance(raw_repos, list)
+        else set()
+    )
+
+    items: list[dict[str, Any]] = []
+    source_notes: list[str] = []
+    degraded = False
+    configured_any = False
+
+    async with db_engine.get_session() as db:
+        # 1. Resolve operator identity for GitHubActivitySource (local DB read only).
+        identity_id: str | None = None
+        if operator_session_id:
+            sess = await db.get(OperatorSession, operator_session_id)
+            if (
+                sess is not None
+                and sess.principal_id == principal_id
+                and sess.revoked_at is None
+                and not bool(sess.is_bearer_tombstone)
+                and sess.operator_identity_id
+            ):
+                ident = await db.get(OperatorIdentity, sess.operator_identity_id)
+                if ident is not None and ident.revoked_at is None:
+                    identity_id = str(ident.id)
+
+        if identity_id:
+            gh_source = (
+                await db.execute(
+                    select(GitHubActivitySource)
+                    .where(col(GitHubActivitySource.owner_identity_id) == identity_id)
+                    .limit(1)
+                )
+            ).scalars().first()
+            if gh_source is not None:
+                configured_any = True
+                if gh_source.state != "active" or gh_source.revoked_at is not None:
+                    degraded = True
+                    source_notes.append(f"github:{gh_source.state}")
+                else:
+                    gh_rows = (
+                        await db.execute(
+                            select(GitHubActivityItem)
+                            .where(col(GitHubActivityItem.owner_identity_id) == identity_id)
+                            .order_by(col(GitHubActivityItem.occurred_at).desc(), col(GitHubActivityItem.id).asc())
+                            .limit(limit)
+                        )
+                    ).scalars().all()
+                    matched_gh = 0
+                    for row in gh_rows:
+                        repo_slug = str(row.repository or "")
+                        if repo_filters and repo_slug.lower() not in repo_filters:
+                            continue
+                        items.append(
+                            {
+                                "id": f"github:{row.id}",
+                                "title": f"[{row.kind}] {repo_slug}: {_truncate(row.title, 200)}",
+                                "url": row.html_url,
+                                "provider": "github",
+                                "repository": repo_slug,
+                                "kind": str(row.kind),
+                                "number": row.number,
+                                "occurred_at": row.occurred_at.isoformat() if row.occurred_at is not None else None,
+                            }
+                        )
+                        matched_gh += 1
+                    source_notes.append(f"github:{matched_gh}_item(s)")
+
+        # Check GitHubFollowthroughConnection metadata if no GitHubActivitySource items were configured.
+        if not any(note.startswith("github:") for note in source_notes):
+            ft_rows = (
+                await db.execute(
+                    select(GitHubFollowthroughConnection)
+                    .where(col(GitHubFollowthroughConnection.owner_principal_id) == principal_id)
+                )
+            ).scalars().all()
+            if ft_rows:
+                configured_any = True
+                active_ft = [
+                    r for r in ft_rows
+                    if r.mode == "enabled" and r.consent_revoked_at is None
+                ]
+                if active_ft:
+                    source_notes.append(f"github_followthrough:{len(active_ft)}_repo(s)_configured")
+                else:
+                    degraded = True
+                    source_notes.append("github_followthrough:consent_revoked_or_disabled")
+
+        # 2. Check ForgejoConnection (fixed-site read-only status; no local PR cache table).
+        fj_row = (
+            await db.execute(
+                select(ForgejoConnection)
+                .where(col(ForgejoConnection.owner_principal_id) == principal_id)
+                .limit(1)
+            )
+        ).scalars().first()
+        if fj_row is not None:
+            configured_any = True
+            if fj_row.state != "active":
+                degraded = True
+                source_notes.append(f"forgejo:{fj_row.state}")
+            elif not read_consent_active(fj_row):
+                degraded = True
+                source_notes.append("forgejo:read_consent_required")
+            else:
+                source_notes.append("forgejo:connected_no_local_snapshot")
+
+    if not configured_any:
+        return ResearchSourceStatus.UNCONFIGURED, [], "repos:no_git_source_configured"
+    if items:
+        return ResearchSourceStatus.COLLECTED, items[:limit], "; ".join(source_notes)
+    if degraded:
+        return ResearchSourceStatus.DEGRADED, [], "; ".join(source_notes)
+    return ResearchSourceStatus.EMPTY, [], "; ".join(source_notes)
 
 
 async def _read_native_sdk_connector_evidence(
@@ -930,6 +1122,8 @@ class ResearchSourceCollector:
         mcp_caller: Callable[[str, str, dict[str, Any]], Any] | None = None,
         http_fetcher: Callable[[str], Any] | None = None,
         connector_reader: Callable[[str, Mapping[str, Any]], Any] | None = None,
+        repo_reader: Callable[[Sequence[str], Mapping[str, Any]], Any] | None = None,
+        browser_snapshot_hook: Callable[[str, Mapping[str, Any]], Any] | None = None,
         allowed_connectors: frozenset[str] | None = None,
         timeout_seconds: float = _DEFAULT_HTTP_TIMEOUT_SECONDS,
         max_response_bytes: int = _MAX_HTTPS_RESPONSE_BYTES,
@@ -937,6 +1131,8 @@ class ResearchSourceCollector:
         self._mcp_caller = mcp_caller
         self._http_fetcher = http_fetcher
         self._connector_reader = connector_reader
+        self._repo_reader = repo_reader
+        self._browser_snapshot_hook = browser_snapshot_hook
         self._allowed_connectors = (
             frozenset(c.strip().lower() for c in allowed_connectors if c.strip())
             if allowed_connectors is not None
@@ -944,6 +1140,98 @@ class ResearchSourceCollector:
         )
         self._timeout_seconds = max(0.5, min(float(timeout_seconds), 60.0))
         self._max_response_bytes = max(1024, min(int(max_response_bytes), _MAX_HTTPS_RESPONSE_BYTES))
+
+    async def collect_browser_lane_snapshot_async(
+        self,
+        req: BrowserLaneSnapshotRequest,
+        *,
+        context: Mapping[str, Any] | None = None,
+    ) -> BrowserLaneSnapshotResult:
+        """Execute a strictly opt-in, policy-gated Browser Lane snapshot hook.
+
+        Disabled by default; requires both ``enabled=True`` and ``consent_granted=True``,
+        enforces public HTTPS URL & site-policy checks, and returns honest typed
+        status when the lane or hook is unavailable.
+        """
+        safe_url = _sanitize_url_for_receipt(req.url)
+        if not req.enabled:
+            return BrowserLaneSnapshotResult(
+                items=[],
+                receipt=BrowserLaneSnapshotReceipt(
+                    status=BrowserLaneSnapshotStatus.DISABLED,
+                    url=safe_url,
+                    item_count=0,
+                    detail="browser_lane_disabled",
+                    collected_at=_utc_now_iso(),
+                ),
+            )
+        if not req.consent_granted:
+            return BrowserLaneSnapshotResult(
+                items=[],
+                receipt=BrowserLaneSnapshotReceipt(
+                    status=BrowserLaneSnapshotStatus.POLICY_BLOCKED,
+                    url=safe_url,
+                    item_count=0,
+                    detail="browser_lane_consent_required",
+                    collected_at=_utc_now_iso(),
+                ),
+            )
+        try:
+            validated_url = _validate_https_url(req.url)
+        except _BlockedSourceError as exc:
+            return BrowserLaneSnapshotResult(
+                items=[],
+                receipt=BrowserLaneSnapshotReceipt(
+                    status=BrowserLaneSnapshotStatus.POLICY_BLOCKED,
+                    url=safe_url,
+                    item_count=0,
+                    detail=str(exc),
+                    collected_at=_utc_now_iso(),
+                ),
+            )
+
+        if self._browser_snapshot_hook is None:
+            return BrowserLaneSnapshotResult(
+                items=[],
+                receipt=BrowserLaneSnapshotReceipt(
+                    status=BrowserLaneSnapshotStatus.UNCONFIGURED,
+                    url=safe_url,
+                    item_count=0,
+                    detail="browser_lane_unavailable",
+                    collected_at=_utc_now_iso(),
+                ),
+            )
+
+        hook_context: dict[str, Any] = dict(context or {})
+        hook_context.setdefault("max_bytes", req.max_bytes)
+        try:
+            raw_output = await _resolve_maybe_awaitable_async(
+                self._browser_snapshot_hook(validated_url, hook_context)
+            )
+        except Exception as exc:
+            return BrowserLaneSnapshotResult(
+                items=[],
+                receipt=BrowserLaneSnapshotReceipt(
+                    status=BrowserLaneSnapshotStatus.DEGRADED,
+                    url=safe_url,
+                    item_count=0,
+                    detail=f"browser_lane_error:{type(exc).__name__}",
+                    collected_at=_utc_now_iso(),
+                ),
+            )
+
+        items = _normalize_items_payload(raw_output)
+        status = BrowserLaneSnapshotStatus.COLLECTED if items else BrowserLaneSnapshotStatus.EMPTY
+        return BrowserLaneSnapshotResult(
+            items=items,
+            receipt=BrowserLaneSnapshotReceipt(
+                status=status,
+                url=safe_url,
+                item_count=len(items),
+                detail=f"browser_lane:{len(items)}_item(s)",
+                collected_at=_utc_now_iso(),
+            ),
+        )
 
     def _receipt(
         self,
@@ -1447,7 +1735,39 @@ class ResearchSourceCollector:
         details: list[str] = []
 
         for connector_name in connectors:
-            if self._connector_reader is not None:
+            if connector_name == "repos" and self._repo_reader is not None:
+                if (
+                    self._allowed_connectors is not None
+                    and connector_name not in self._allowed_connectors
+                ):
+                    statuses.append(ResearchSourceStatus.BLOCKED)
+                    details.append("repos:connector_not_in_delegated_grant")
+                    continue
+                raw_repos = instance.input_values.get("repos")
+                repo_list = (
+                    [str(r).strip() for r in raw_repos if isinstance(r, str) and r.strip()]
+                    if isinstance(raw_repos, list)
+                    else []
+                )
+                try:
+                    raw = await _resolve_maybe_awaitable_async(
+                        self._repo_reader(repo_list, instance.input_values)
+                    )
+                except Exception as exc:
+                    statuses.append(ResearchSourceStatus.DEGRADED)
+                    details.append(f"repos:{type(exc).__name__}")
+                    continue
+                if raw is None:
+                    statuses.append(ResearchSourceStatus.UNCONFIGURED)
+                    details.append("repos:unconfigured")
+                    continue
+                items = _normalize_items_payload(raw)
+                statuses.append(ResearchSourceStatus.COLLECTED if items else ResearchSourceStatus.EMPTY)
+                details.append(f"repos:{len(items)}_item(s)")
+                remaining = _MAX_FEED_ITEMS - len(all_items)
+                if remaining > 0:
+                    all_items.extend(items[:remaining])
+            elif self._connector_reader is not None:
                 try:
                     raw = await _resolve_maybe_awaitable_async(
                         self._connector_reader(connector_name, instance.input_values)
@@ -1514,10 +1834,26 @@ class ResearchSourceCollector:
         )
 
 
+async def collect_browser_lane_snapshot(
+    req: BrowserLaneSnapshotRequest,
+    *,
+    browser_snapshot_hook: Callable[[str, Mapping[str, Any]], Any] | None = None,
+    context: Mapping[str, Any] | None = None,
+) -> BrowserLaneSnapshotResult:
+    """Convenience wrapper for a single governed opt-in Browser Lane snapshot."""
+    collector = ResearchSourceCollector(browser_snapshot_hook=browser_snapshot_hook)
+    return await collector.collect_browser_lane_snapshot_async(req, context=context)
+
+
 __all__ = [
+    "BrowserLaneSnapshotReceipt",
+    "BrowserLaneSnapshotRequest",
+    "BrowserLaneSnapshotResult",
+    "BrowserLaneSnapshotStatus",
     "FetchedHttpResponse",
     "ResearchSourceCollector",
     "ResearchSourceStatus",
     "SourceCollectionReceipt",
     "SourceCollectionResult",
+    "collect_browser_lane_snapshot",
 ]

@@ -903,7 +903,7 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                         is_onboarding=is_onboarding,
                         session_id=session.id,
                         request_id=llm_request_id,
-                        **({"ui_context": request.ui_context} if request.ui_context is not None else {}),
+                        ui_context=request.ui_context,
                     ),
                     timeout=direct_chat_turn_timeout(),
                 )

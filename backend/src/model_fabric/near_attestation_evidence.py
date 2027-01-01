@@ -20,6 +20,7 @@ from .near_attestation_policy import (
     OUTDATED_TCB_REFUSAL_MESSAGE,
     AttestedNearRecipient,
     NearAttestationDenied,
+    PayloadSensitivityAttestation,
     TcbVerificationStatus,
     VerifiedGpuVerdict,
     VerifiedTdxReport,
@@ -291,6 +292,7 @@ async def resolve_attested_near_recipient(
     slot_name: str | None = None,
     profile_hash: str | None = None,
     use_cache: bool = False,
+    payload_inspection: PayloadSensitivityAttestation | None = None,
 ) -> AttestedNearRecipient:
     """Fetch only attestation reports and bind verified fields to actual peer identities.
 
@@ -332,6 +334,7 @@ async def resolve_attested_near_recipient(
         payload=payload,
         secret_markers=secret_markers,
         runtime_path=runtime_path,
+        payload_inspection=payload_inspection,
     )
 
     model_nonce = secrets.token_bytes(32)
@@ -355,6 +358,7 @@ async def resolve_attested_near_recipient(
         payload=payload,
         secret_markers=secret_markers,
         runtime_path=runtime_path,
+        payload_inspection=payload_inspection,
     )
     combined_tcb = combine_tcb_evaluations(gateway_tcb, model_tcb)
     assert_attested_near_preflight_authority(deadline_at=deadline_at)

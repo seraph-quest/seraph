@@ -1305,7 +1305,7 @@ async def websocket_chat(websocket: WebSocket):
                                     runtime_path=direct_runtime_path,
                                     is_onboarding=direct_is_onboarding,
                                     session_id=session.id,
-                                    **({"ui_context": ws_msg.ui_context} if ws_msg.ui_context is not None else {}),
+                                    ui_context=ws_msg.ui_context,
                                 )) as direct_stream:
                                     async for delta in direct_stream:
                                         if attested_terminal is not None:

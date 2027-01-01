@@ -354,7 +354,8 @@ OWNERS: tuple[Owner, ...] = (
             "screenshot_folder_ingest", "screenshot_folder_analysis", "screenshot_observation_digest",
             "inference_ledger_verification", "nightly_judgment_rule_drafting", "connector_triage_ingest",
             "standing_goal_driver", "research_dossier_daily",
-            "entity_wiki_daily_rollup", "entity_wiki_weekly_rollup")},
+            "entity_wiki_daily_rollup", "entity_wiki_weekly_rollup",
+            "entity_wiki_daily_extract_proposals")},
     }),
     *_owned("seraph.dispatch.v1", "seraph-lifecycle", {
         f"{_JOB}work_board_dispatch]": "scheduler_job",

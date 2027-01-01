@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from src.approval.runtime import reset_runtime_context, set_runtime_context
 from src.auth.cancellation import RuntimeRevokedError, assert_runtime_not_revoked
 from src.auth.service import bind_operator_principal, is_memory_operator
-from src.db.models import MemoryKind, MemoryStatus
+from src.db.models import MemoryEntityType, MemoryKind, MemoryStatus
 from src.extensions.capability_execution import CapabilityJournalError
 from src.memory.benchmark import build_guardian_memory_benchmark_report
 from src.memory.control import (
@@ -227,6 +227,38 @@ async def post_fact_proposal_review(http_request: Request, proposal_id: str, req
         return await review_fact_proposal(http_request.state.operator, proposal_id, action=request.action,
                                           expected_revision=request.expected_revision,
                                           expected_preview_digest=request.expected_preview_digest)
+
+
+class OwnerEntityAnchorRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    canonical_name: str = Field(min_length=1, max_length=160)
+    entity_type: MemoryEntityType = MemoryEntityType.person
+
+
+@router.post("/memory/entities", status_code=201)
+async def post_owner_entity(http_request: Request, request: OwnerEntityAnchorRequest):
+    """Create or replay an owner-isolated entity anchor (#1313)."""
+    authenticated_memory_context(http_request)
+    from src.memory.facts import ensure_owner_entity
+    async with _fact_errors():
+        return await ensure_owner_entity(
+            http_request.state.operator,
+            canonical_name=request.canonical_name,
+            entity_type=request.entity_type,
+        )
+
+
+@router.get("/memory/entities")
+async def get_owner_entities(
+    http_request: Request,
+    limit: int = Query(default=50, ge=1, le=50),
+):
+    """List explicit owner-anchored entities for the authenticated operator (#1313)."""
+    authenticated_memory_context(http_request)
+    from src.memory.facts import list_owner_entities
+    async with _fact_errors():
+        return await list_owner_entities(http_request.state.operator, limit=limit)
 
 
 @router.get("/memory/entities/{entity_id}/facts")
@@ -444,6 +476,44 @@ async def post_wiki_rollup_generate(
         return rollup.to_dict()
 
 
+class WikiAutoExtractConsentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: StrictBool
+    default_entity_id: str | None = Field(default=None, min_length=1, max_length=64)
+    include_memory: StrictBool | None = None
+    include_connector_items: StrictBool | None = None
+
+
+@router.get("/memory/wiki/auto-extract/consent")
+async def get_wiki_auto_extract_consent(http_request: Request):
+    """Read per-owner opt-in consent and watermark state for zero-LLM daily extraction (#1313)."""
+    authenticated_memory_context(http_request)
+    from src.memory.entity_wiki_extraction import get_extraction_consent
+    async with _fact_errors():
+        return await get_extraction_consent(http_request.state.operator)
+
+
+@router.put("/memory/wiki/auto-extract/consent")
+async def put_wiki_auto_extract_consent(
+    http_request: Request,
+    request: WikiAutoExtractConsentRequest,
+):
+    """Update per-owner opt-in consent for zero-LLM daily proposal-only extraction (#1313)."""
+    authenticated_memory_context(http_request)
+    from src.memory.entity_wiki_extraction import set_extraction_consent
+    update_default_entity = "default_entity_id" in request.model_fields_set
+    async with _fact_errors():
+        return await set_extraction_consent(
+            http_request.state.operator,
+            enabled=request.enabled,
+            default_entity_id=request.default_entity_id,
+            update_default_entity=update_default_entity,
+            include_memory=request.include_memory,
+            include_connector_items=request.include_connector_items,
+        )
+
+
 @router.post("/memory/wiki/extract-proposals", status_code=201)
 async def post_wiki_extract_proposals(
     http_request: Request,
@@ -471,6 +541,7 @@ async def post_wiki_extract_proposals(
         FactReviewError,
         FactSourceKind,
         _decrypt_connector_evidence_in_session,
+        _entity_for_owner,
         _memory_owner,
         _owner,
         _principal_belongs_to_owner,
@@ -505,6 +576,12 @@ async def post_wiki_extract_proposals(
             await _writer(db)
             owner = await _owner(db, http_request.state.operator)
             actor = http_request.state.operator.principal.principal_id
+            # Fail closed on unowned/missing entities before scanning sources (no 201-vs-404 oracle).
+            await _entity_for_owner(db, owner, request.entity_id)
+            if request.object_entity_id is not None:
+                await _entity_for_owner(
+                    db, owner, request.object_entity_id, "fact_object_entity_unavailable"
+                )
 
             candidates = []
             if source_kind is FactSourceKind.MEMORY:

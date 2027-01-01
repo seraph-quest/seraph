@@ -42,13 +42,14 @@ from sqlalchemy.orm import Session as OrmSession
 from sqlmodel import col
 
 from src.db.engine import get_session
-from src.db.fact_models import MemoryFact, MemoryFactProposal, MemoryFactSource
+from src.db.fact_models import MemoryEntityAnchor, MemoryFact, MemoryFactProposal, MemoryFactSource
 from src.db.models import (
     AuditEvent,
     ConnectorConnection,
     ConnectorEvidence,
     Memory,
     MemoryEntity,
+    MemoryEntityType,
     MemoryStatus,
     MemoryTombstone,
     Message,
@@ -367,11 +368,223 @@ async def _check_source(db, owner_identity_id: str, source_kind: str, source_ref
     raise FactReviewError("fact_source_excerpt_invalid", 422)
 
 
-async def _entity(db, entity_id: str | None, code: str = "fact_entity_unavailable") -> MemoryEntity:
+async def _is_entity_anchored_for_owner(
+    db: AsyncSession,
+    owner_identity_id: str,
+    entity_id: str,
+) -> bool:
+    """Return True only if ``owner_identity_id`` owns an anchor, fact, or proposal on ``entity_id``."""
+    if (
+        await db.scalar(
+            select(col(MemoryEntityAnchor.id))
+            .where(
+                col(MemoryEntityAnchor.owner_identity_id) == owner_identity_id,
+                col(MemoryEntityAnchor.entity_id) == entity_id,
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        return True
+    if (
+        await db.scalar(
+            select(col(MemoryFact.fact_id))
+            .where(
+                col(MemoryFact.owner_identity_id) == owner_identity_id,
+                or_(
+                    col(MemoryFact.entity_id) == entity_id,
+                    col(MemoryFact.object_entity_id) == entity_id,
+                ),
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        return True
+    return (
+        await db.scalar(
+            select(col(MemoryFactProposal.proposal_id))
+            .where(
+                col(MemoryFactProposal.owner_identity_id) == owner_identity_id,
+                or_(
+                    col(MemoryFactProposal.entity_id) == entity_id,
+                    col(MemoryFactProposal.object_entity_id) == entity_id,
+                ),
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+async def _entity_for_owner(
+    db: AsyncSession,
+    owner_identity_id: str,
+    entity_id: str | None,
+    code: str = "fact_entity_unavailable",
+) -> MemoryEntity:
+    """Resolve an entity strictly anchored to ``owner_identity_id``; identical 404 otherwise."""
     entity = await db.get(MemoryEntity, entity_id) if entity_id else None
-    if entity is None:
+    if entity is None or not await _is_entity_anchored_for_owner(db, owner_identity_id, entity.id):
+        # The entity table is shared; never confirm that an unowned or foreign entity exists.
         raise FactReviewError(code, 404)
     return entity
+
+
+_ENTITY_NAME_MAX = 160
+
+
+def _owner_scoped_entity_key(
+    owner_identity_id: str,
+    entity_type: MemoryEntityType,
+    display_name: str,
+) -> str:
+    owner_tag = hashlib.sha256(f"entity-anchor:{owner_identity_id}".encode("utf-8")).hexdigest()[:24]
+    claim_part = hashlib.sha256(f"{entity_type.value}:{value_key(display_name)}".encode("utf-8")).hexdigest()
+    return f"owner:{owner_tag}:{claim_part}"
+
+
+def _coerce_entity_type(entity_type: MemoryEntityType | str) -> MemoryEntityType:
+    if isinstance(entity_type, MemoryEntityType):
+        return entity_type
+    try:
+        return MemoryEntityType(str(entity_type or "").strip().lower())
+    except ValueError as exc:
+        raise FactReviewError("fact_entity_type_invalid", 422) from exc
+
+
+async def ensure_owner_entity_in_session(
+    db: AsyncSession,
+    owner_identity_id: str,
+    actor: str,
+    *,
+    canonical_name: str,
+    entity_type: MemoryEntityType | str = MemoryEntityType.person,
+) -> dict[str, Any]:
+    """Create or replay an owner-isolated ``MemoryEntity`` and its ``MemoryEntityAnchor``.
+
+    Uses an owner-scoped ``canonical_key`` so two owners creating the same name
+    receive distinct entity rows with zero shared-row correlation or alias bleed.
+    """
+    clean_name = normalize_value(canonical_name)
+    if not clean_name or len(clean_name) > _ENTITY_NAME_MAX:
+        raise FactReviewError("fact_entity_name_invalid", 422)
+    resolved_type = _coerce_entity_type(entity_type)
+    scoped_key = _owner_scoped_entity_key(owner_identity_id, resolved_type, clean_name)
+
+    existing = await db.scalar(
+        select(MemoryEntityAnchor).where(
+            col(MemoryEntityAnchor.owner_identity_id) == owner_identity_id,
+            col(MemoryEntityAnchor.entity_type) == resolved_type.value,
+            col(MemoryEntityAnchor.canonical_key) == scoped_key,
+        )
+    )
+    if existing is not None:
+        return {
+            "entity_id": existing.entity_id,
+            "entity_type": existing.entity_type,
+            "display_name": existing.display_name,
+            "replayed": True,
+        }
+
+    now = get_clock().now(timezone.utc)
+    try:
+        async with db.begin_nested():
+            entity = MemoryEntity(
+                canonical_key=scoped_key,
+                canonical_name=clean_name,
+                entity_type=resolved_type,
+                aliases_json="[]",
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(entity)
+            await db.flush()
+            anchor = MemoryEntityAnchor(
+                owner_identity_id=owner_identity_id,
+                entity_id=entity.id,
+                entity_type=resolved_type.value,
+                canonical_key=scoped_key,
+                display_name=clean_name,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(anchor)
+            await db.flush()
+    except IntegrityError as exc:
+        replayed = await db.scalar(
+            select(MemoryEntityAnchor).where(
+                col(MemoryEntityAnchor.owner_identity_id) == owner_identity_id,
+                col(MemoryEntityAnchor.entity_type) == resolved_type.value,
+                col(MemoryEntityAnchor.canonical_key) == scoped_key,
+            )
+        )
+        if replayed is not None:
+            return {
+                "entity_id": replayed.entity_id,
+                "entity_type": replayed.entity_type,
+                "display_name": replayed.display_name,
+                "replayed": True,
+            }
+        raise FactReviewError("fact_entity_conflict") from exc
+
+    _audit(
+        db,
+        actor=actor,
+        event_type="memory_entity_anchored",
+        summary="Owner entity anchored",
+        details={"entity_id": entity.id, "entity_type": resolved_type.value},
+    )
+    return {
+        "entity_id": entity.id,
+        "entity_type": resolved_type.value,
+        "display_name": clean_name,
+        "replayed": False,
+    }
+
+
+async def ensure_owner_entity(
+    operator,
+    *,
+    canonical_name: str,
+    entity_type: MemoryEntityType | str = MemoryEntityType.person,
+) -> dict[str, Any]:
+    """Create or replay an owner-isolated entity record for the authenticated operator."""
+    async with get_session() as db:
+        await _writer(db)
+        owner = await _owner(db, operator)
+        return await ensure_owner_entity_in_session(
+            db,
+            owner,
+            operator.principal.principal_id,
+            canonical_name=canonical_name,
+            entity_type=entity_type,
+        )
+
+
+async def list_owner_entities(operator, *, limit: int = PAGE_MAX) -> dict[str, Any]:
+    """List explicit owner-anchored entities for the authenticated operator."""
+    bounded = _page_limit(limit)
+    async with get_session() as db:
+        owner = await _owner(db, operator)
+        rows = (
+            await db.scalars(
+                select(MemoryEntityAnchor)
+                .where(col(MemoryEntityAnchor.owner_identity_id) == owner)
+                .order_by(col(MemoryEntityAnchor.created_at), col(MemoryEntityAnchor.entity_id))
+                .limit(bounded)
+            )
+        ).all()
+        return {
+            "entities": [
+                {
+                    "entity_id": row.entity_id,
+                    "entity_type": row.entity_type,
+                    "display_name": row.display_name,
+                }
+                for row in rows
+            ]
+        }
 
 
 async def _active_fact(db, owner: str, fact_id: str | None) -> MemoryFact | None:
@@ -429,11 +642,11 @@ async def propose_fact_in_session(db, owner_identity_id: str, actor: str,
     if quoted is not None:
         # Store what the message says, not the extractor's casing or spacing.
         excerpt = quoted
-    await _entity(db, candidate.entity_id)
+    await _entity_for_owner(db, owner_identity_id, candidate.entity_id)
     if candidate.object_entity_id is not None:
         if candidate.object_entity_id == candidate.entity_id:
             raise FactReviewError("fact_object_entity_invalid", 422)
-        await _entity(db, candidate.object_entity_id, "fact_object_entity_unavailable")
+        await _entity_for_owner(db, owner_identity_id, candidate.object_entity_id, "fact_object_entity_unavailable")
     if candidate.corrects_fact_id is not None:
         target = await _active_fact(db, owner_identity_id, candidate.corrects_fact_id)
         if target is None or target.entity_id != candidate.entity_id or target.predicate != candidate.predicate:
@@ -559,9 +772,9 @@ async def apply_fact_review_in_session(db, owner_identity_id: str, actor: str, p
         await db.flush()
         return _review_result(row, receipt_ref=receipt)
 
-    await _entity(db, row.entity_id)
+    await _entity_for_owner(db, owner_identity_id, row.entity_id)
     if row.object_entity_id is not None:
-        await _entity(db, row.object_entity_id, "fact_object_entity_unavailable")
+        await _entity_for_owner(db, owner_identity_id, row.object_entity_id, "fact_object_entity_unavailable")
     await _check_source(db, owner_identity_id, row.source_kind, row.source_ref, row.source_excerpt)
     target = None
     if row.corrects_fact_id is not None:
@@ -710,16 +923,7 @@ async def read_entity_facts(operator, entity_id: str, *, include_history: bool =
     after = _decode_cursor(cursor, 3)
     async with get_session() as db:
         owner = await _owner(db, operator)
-        entity = await db.get(MemoryEntity, entity_id)
-        anchored = entity is not None and (
-            await db.scalar(select(col(MemoryFact.fact_id)).where(
-                col(MemoryFact.owner_identity_id) == owner, col(MemoryFact.entity_id) == entity_id).limit(1)) is not None
-            or await db.scalar(select(col(MemoryFactProposal.proposal_id)).where(
-                col(MemoryFactProposal.owner_identity_id) == owner,
-                col(MemoryFactProposal.entity_id) == entity_id).limit(1)) is not None)
-        if entity is None or not anchored:
-            # The entity table is shared; never confirm that another owner's entity exists.
-            raise FactReviewError("fact_entity_unavailable", 404)
+        entity = await _entity_for_owner(db, owner, entity_id)
         statement = select(MemoryFact).where(col(MemoryFact.owner_identity_id) == owner, col(MemoryFact.entity_id) == entity_id)
         if not include_history:
             statement = statement.where(col(MemoryFact.status) == "active")

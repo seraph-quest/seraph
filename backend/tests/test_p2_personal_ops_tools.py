@@ -300,6 +300,18 @@ async def test_memory_search_and_propose_fact_respect_review_boundary(db):
         )
         session.add(entity)
         session.add(mem)
+        alice_session = await session.get(OperatorSession, "sess-alice")
+        assert alice_session is not None and alice_session.operator_identity_id is not None
+        from src.db.fact_models import MemoryEntityAnchor
+        session.add(
+            MemoryEntityAnchor(
+                owner_identity_id=alice_session.operator_identity_id,
+                entity_id=entity.id,
+                entity_type=entity.entity_type.value,
+                canonical_key=entity.canonical_key,
+                display_name=entity.canonical_name,
+            )
+        )
 
     tokens = _bind(_principal("operator:alice", "sess-alice"))
     try:

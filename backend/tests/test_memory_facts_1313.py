@@ -16,11 +16,12 @@ from sqlalchemy import func, select
 from sqlmodel import SQLModel
 
 from src.db.engine import get_session
-from src.db.fact_models import MemoryFact, MemoryFactProposal, MemoryFactSource
+from src.db.fact_models import MemoryEntityAnchor, MemoryFact, MemoryFactProposal, MemoryFactSource
 from src.db.models import AuditEvent, MemoryEntityType, OperatorIdentity, OperatorSession
 from src.memory.facts import (
     FactCandidate,
     FactReviewError,
+    ensure_owner_entity,
     list_fact_proposals,
     propose_fact,
     read_entity_facts,
@@ -50,16 +51,33 @@ async def fact_owners(db):
     return tuple([await authenticate_token(token, touch=False) for token in TOKENS])
 
 
-@pytest.fixture
-async def ada(db):
-    return await memory_repository.get_or_create_entity(canonical_name="Ada Lovelace",
-                                                        entity_type=MemoryEntityType.person)
+async def _anchor_for_owner(owner_identity_id: str, entity) -> None:
+    async with get_session() as session:
+        session.add(MemoryEntityAnchor(
+            owner_identity_id=owner_identity_id,
+            entity_id=entity.id,
+            entity_type=getattr(entity.entity_type, "value", str(entity.entity_type)),
+            canonical_key=entity.canonical_key,
+            display_name=entity.canonical_name,
+        ))
 
 
 @pytest.fixture
-async def engine_project(db):
-    return await memory_repository.get_or_create_entity(canonical_name="Analytical Engine",
-                                                        entity_type=MemoryEntityType.project)
+async def ada(db, fact_owners):
+    operator, _ = fact_owners
+    entity = await memory_repository.get_or_create_entity(canonical_name="Ada Lovelace",
+                                                          entity_type=MemoryEntityType.person)
+    await _anchor_for_owner(operator.operator_identity_id, entity)
+    return entity
+
+
+@pytest.fixture
+async def engine_project(db, fact_owners):
+    operator, _ = fact_owners
+    entity = await memory_repository.get_or_create_entity(canonical_name="Analytical Engine",
+                                                          entity_type=MemoryEntityType.project)
+    await _anchor_for_owner(operator.operator_identity_id, entity)
+    return entity
 
 
 def _stated(entity_id, predicate, value, request_id, **extra):
@@ -223,17 +241,22 @@ async def test_another_owner_sees_nothing_and_gets_no_existence_hint(fact_owners
 
     assert await _code(read_entity_facts(other, ada.id)) == "fact_entity_unavailable"
     assert await _code(read_entity_facts(operator, "0" * 32)) == "fact_entity_unavailable"
+    assert await _code(propose_fact(other, _stated(ada.id, "role", "Mathematician", "req-1"))) == "fact_entity_unavailable"
+    assert await _code(propose_fact(other, _stated("0" * 32, "role", "Mathematician", "req-1"))) == "fact_entity_unavailable"
     assert await _code(_accept(other, proposal)) == "fact_proposal_not_found"
     assert await _code(revise_fact_proposal(other, proposal["proposal_ref"], expected_revision=1,
                                             expected_preview_digest=proposal["preview_digest"],
                                             value_text="Poet")) == "fact_proposal_not_found"
     assert (await list_fact_proposals(other))["proposals"] == []
 
-    # The other owner's own claim on the shared entity is separate and independently reviewed.
-    theirs = await propose_fact(other, _stated(ada.id, "role", "Mathematician", "req-1"))
+    # The other owner creates their own isolated anchor (distinct entity_id, zero cross-owner leak).
+    other_ada = await ensure_owner_entity(other, canonical_name="Ada Lovelace",
+                                          entity_type=MemoryEntityType.person)
+    assert other_ada["entity_id"] != ada.id
+    theirs = await propose_fact(other, _stated(other_ada["entity_id"], "role", "Mathematician", "req-1"))
     assert theirs["proposal_ref"] != proposal["proposal_ref"]
     await _accept(other, theirs)
-    assert [fact["value_text"] for fact in (await read_entity_facts(other, ada.id))["facts"]] == ["Mathematician"]
+    assert [fact["value_text"] for fact in (await read_entity_facts(other, other_ada["entity_id"]))["facts"]] == ["Mathematician"]
     assert [fact["predicate"] for fact in (await read_entity_facts(operator, ada.id))["facts"]] == ["note"]
 
 

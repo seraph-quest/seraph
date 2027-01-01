@@ -21,7 +21,7 @@ from src.auth.service import authenticate_token, bind_operator_principal
 from src.connectors.evidence import purge_connection
 from src.connectors.sdk import EVIDENCE_KEY, vault_key
 from src.db.engine import get_session
-from src.db.fact_models import MemoryFact, MemoryFactProposal, MemoryFactSource
+from src.db.fact_models import MemoryEntityAnchor, MemoryFact, MemoryFactProposal, MemoryFactSource
 from src.db.models import (
     ApprovalRequest,
     AuditEvent,
@@ -211,6 +211,15 @@ async def test_memory_and_connector_sources_deterministic_extraction_and_atomic_
         canonical_name="seraph-quest/seraph",
         entity_type=MemoryEntityType.project,
     )
+    async with get_session() as db:
+        for ent in (ada, seraph_repo):
+            db.add(MemoryEntityAnchor(
+                owner_identity_id=owner.operator_identity_id,
+                entity_id=ent.id,
+                entity_type=getattr(ent.entity_type, "value", str(ent.entity_type)),
+                canonical_key=ent.canonical_key,
+                display_name=ent.canonical_name,
+            ))
 
     # Seed owned Memory row and extract deterministic candidates (zero LLM calls).
     async with get_session() as db:
@@ -318,6 +327,14 @@ async def test_memory_tombstone_insertion_atomically_retracts_derived_fact(s5_ow
         entity_type=MemoryEntityType.person,
     )
     async with get_session() as db:
+        db.add(MemoryEntityAnchor(
+            owner_identity_id=owner.operator_identity_id,
+            entity_id=entity.id,
+            entity_type=getattr(entity.entity_type, "value", str(entity.entity_type)),
+            canonical_key=entity.canonical_key,
+            display_name=entity.canonical_name,
+        ))
+    async with get_session() as db:
         mem = Memory(
             content="Grace Hopper serves as Compiler Pioneer.",
             kind=MemoryKind.fact,
@@ -376,6 +393,15 @@ async def test_entity_wiki_categories_markdown_graph_and_reviewed_mutations(s5_o
         canonical_name="Decision: Two-Tier Python Rust",
         entity_type=MemoryEntityType.obligation,
     )
+    async with get_session() as db:
+        for ent in (alice, apollo, repo, decision):
+            db.add(MemoryEntityAnchor(
+                owner_identity_id=owner.operator_identity_id,
+                entity_id=ent.id,
+                entity_type=getattr(ent.entity_type, "value", str(ent.entity_type)),
+                canonical_key=ent.canonical_key,
+                display_name=ent.canonical_name,
+            ))
 
     role_fact = await _accept_fact(
         owner,
@@ -979,6 +1005,15 @@ async def test_entity_wiki_withholds_shared_canonical_name_and_excludes_rejected
         canonical_name="TopSecretCodenameX99",
         entity_type=MemoryEntityType.project,
     )
+    async with get_session() as db:
+        for oid in (owner_a.operator_identity_id, owner_b.operator_identity_id):
+            db.add(MemoryEntityAnchor(
+                owner_identity_id=oid,
+                entity_id=secret_entity.id,
+                entity_type=getattr(secret_entity.entity_type, "value", str(secret_entity.entity_type)),
+                canonical_key=secret_entity.canonical_key,
+                display_name=secret_entity.canonical_name,
+            ))
     await _accept_fact(
         owner_a,
         await propose_fact(
@@ -1055,6 +1090,14 @@ async def test_savepoint_rollback_and_reverted_status_do_not_retract_live_facts(
         canonical_name="Alan Turing",
         entity_type=MemoryEntityType.person,
     )
+    async with get_session() as db:
+        db.add(MemoryEntityAnchor(
+            owner_identity_id=owner.operator_identity_id,
+            entity_id=entity.id,
+            entity_type=getattr(entity.entity_type, "value", str(entity.entity_type)),
+            canonical_key=entity.canonical_key,
+            display_name=entity.canonical_name,
+        ))
     async with get_session() as db:
         mem = Memory(
             content="Alan serves as Lead Cryptanalyst.",
@@ -1139,6 +1182,14 @@ async def test_upsert_cascade_and_routine_update_skips_cascade_scan(s5_owners, m
         canonical_name="Katherine Johnson",
         entity_type=MemoryEntityType.person,
     )
+    async with get_session() as db:
+        db.add(MemoryEntityAnchor(
+            owner_identity_id=owner.operator_identity_id,
+            entity_id=entity.id,
+            entity_type=getattr(entity.entity_type, "value", str(entity.entity_type)),
+            canonical_key=entity.canonical_key,
+            display_name=entity.canonical_name,
+        ))
     async with get_session() as db:
         mem = Memory(
             content="Katherine works as Orbital Mathematician.",

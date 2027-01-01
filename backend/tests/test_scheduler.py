@@ -150,6 +150,7 @@ class TestSchedulerEngine:
                     "standing_goal_driver",
                     "research_dossier_daily",
                     "entity_wiki_daily_rollup",
+                    "entity_wiki_daily_extract_proposals",
                     "entity_wiki_weekly_rollup",
                     "work_board_dispatch",
                     "guardian_opportunity_assessment",
@@ -177,6 +178,10 @@ class TestSchedulerEngine:
                 assert entity_wiki_daily is not None
                 assert entity_wiki_daily.coalesce is True and entity_wiki_daily.max_instances == 1
                 assert entity_wiki_daily.misfire_grace_time == 300
+                entity_wiki_extract = scheduler.get_job("entity_wiki_daily_extract_proposals")
+                assert entity_wiki_extract is not None
+                assert entity_wiki_extract.coalesce is True and entity_wiki_extract.max_instances == 1
+                assert entity_wiki_extract.misfire_grace_time == 300
                 entity_wiki_weekly = scheduler.get_job("entity_wiki_weekly_rollup")
                 assert entity_wiki_weekly is not None
                 assert entity_wiki_weekly.coalesce is True and entity_wiki_weekly.max_instances == 1

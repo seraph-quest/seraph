@@ -99,6 +99,14 @@ async fn check_bridge_health(bridge_url: &Url) -> bool {
     }
 }
 
+/// Bounded loopback-only `/health` probe for the local `mcp-bridge` (no redirects, no proxy, zero secrets).
+pub async fn probe_bridge_health(bridge_url: &str) -> bool {
+    match validate_loopback_bridge_url(bridge_url) {
+        Ok(url) => check_bridge_health(&url).await,
+        Err(_) => false,
+    }
+}
+
 /// Handle `edge.probe_capabilities` without leaking secrets, env vars, or host paths.
 pub async fn handle_edge_probe_capabilities(cfg: &EdgeRpcConfig) -> DesktopRpcResponse {
     let edge_servers = cfg
@@ -107,10 +115,7 @@ pub async fn handle_edge_probe_capabilities(cfg: &EdgeRpcConfig) -> DesktopRpcRe
         .map(enabled_edge_mcp_server_names)
         .unwrap_or_default();
 
-    let bridge_reachable = match validate_loopback_bridge_url(&cfg.bridge_url) {
-        Ok(url) => check_bridge_health(&url).await,
-        Err(_) => false,
-    };
+    let bridge_reachable = probe_bridge_health(&cfg.bridge_url).await;
 
     let announcements = build_edge_capability_announcements(
         &edge_servers,
@@ -471,6 +476,25 @@ mcp_servers:
             DesktopRpcResponse::Ok { .. } => panic!("expected bridge_url_forbidden"),
         }
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_bridge_health_requires_loopback_and_reports_live_status() {
+        assert!(!probe_bridge_health("http://192.168.1.99:7223").await);
+        assert!(!probe_bridge_health("http://localhost:7223").await);
+
+        let app = Router::new().route(
+            "/health",
+            get(|| async { (StatusCode::OK, Json(json!({"status": "ok"}))) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        assert!(probe_bridge_health(&format!("http://{addr}")).await);
         server.abort();
     }
 }

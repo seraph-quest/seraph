@@ -1711,6 +1711,7 @@ class ApprovalRepository:
                         "risk_level": request.risk_level,
                         "status": request.status,
                         "fingerprint": request.fingerprint,
+                        "decision_digest": approval_decision_digest(request),
                         "summary": request.summary,
                         "conversation_id": conversation_id,
                         "thread_id": thread_id,

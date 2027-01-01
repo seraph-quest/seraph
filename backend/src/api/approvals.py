@@ -1,5 +1,7 @@
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
+from enum import StrEnum
+import hmac
 import json
 import re
 
@@ -57,6 +59,7 @@ _SAFE_PENDING_FIELDS = frozenset(
         "risk_level",
         "status",
         "fingerprint",
+        "decision_digest",
         "summary",
         "conversation_id",
         "thread_id",
@@ -289,7 +292,16 @@ async def list_pending_approvals(
     limit: int = Query(default=20, ge=1, le=100),
 ):
     """List pending approval requests."""
+    from src.auth.coach_phone import CoachPhoneOperator, require_current_coach_phone_owner
+    from src.db.engine import get_session
+
     operator = _require_approval_operator(request)
+    if isinstance(operator, CoachPhoneOperator):
+        try:
+            async with get_session() as db:
+                await require_current_coach_phone_owner(db, operator)
+        except AuthFailure as exc:
+            raise HTTPException(status_code=401, detail={"code": exc.code}) from None
     approvals = await approval_repository.list_pending(
         session_id=session_id,
         approval_id=approval_id,
@@ -736,6 +748,145 @@ async def deny_request(approval_id: str, request: Request):
         "correlation_id": getattr(request, "correlation_id", None),
         "causation_id": getattr(request, "causation_id", None),
         "attachment_refs": _approval_attachment_refs(request),
+    }
+
+
+class ApprovalDecision(StrEnum):
+    APPROVE = "approve"
+    DENY = "deny"
+
+
+class ApprovalDecideRequest(BaseModel):
+    """Exact-digest approval decision contract (safe for scoped phone 1-tap approvals).
+
+    Intentionally excludes ``activate_session_grant``: SESSION_LOW_RISK can never be
+    activated through ``/decide`` or from a paired phone.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    decision: ApprovalDecision = Field(strict=False)
+    expected_digest: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    payload_digest: str | None = Field(default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+
+
+# Closed allowlist of tools eligible for phone 1-tap ``approve`` (phone may
+# still ``deny`` any owned pending approval). All shell/process/patch/git/
+# vault/settings/policy/memory/unknown tools stay cockpit-only.
+_PHONE_APPROVE_ALLOWED_TOOLS = frozenset({
+    "node_invoke",
+})
+
+
+def _is_phone_approve_forbidden(pending, details: dict) -> bool:
+    """Fail-closed gate keeping non-allowlisted approvals cockpit-only for ``approve``."""
+    tool_name = str(getattr(pending, "tool_name", "") or "").strip().lower()
+    if tool_name not in _PHONE_APPROVE_ALLOWED_TOOLS:
+        return True
+    # When node_invoke carries an inner tool hint, fail closed on sensitive names too.
+    inner_tool = str(details.get("tool_name") or "").strip().lower()
+    if inner_tool in {"execute_code", "run_command", "start_process", "apply_workspace_patch", "engineering.repo-publication.v1"}:
+        return True
+    return False
+
+
+@router.post("/approvals/{approval_id}/decide")
+async def decide_approval(approval_id: str, body: ApprovalDecideRequest, request: Request):
+    """Approve or deny a pending approval bound to its exact ``decision_digest``."""
+    from src.auth.coach_phone import CoachPhoneOperator, require_current_coach_phone_owner
+    from src.db.engine import get_session
+    from src.work_board.repository import _begin_sqlite_immediate
+
+    operator = _require_approval_operator(request)
+    is_phone = isinstance(operator, CoachPhoneOperator)
+    if is_phone:
+        try:
+            async with get_session() as db:
+                await require_current_coach_phone_owner(db, operator)
+        except AuthFailure as exc:
+            raise HTTPException(status_code=401, detail={"code": exc.code}) from None
+
+    context_manager.update_last_interaction()
+    pending = await approval_repository.get(approval_id)
+    if pending is None:
+        raise HTTPException(status_code=404, detail="Approval request not found")
+    details = _require_approval_owner(request, pending, operator)
+    if pending.tool_name == "browser.forgejo-forms.v1":
+        raise HTTPException(status_code=409, detail={"code": "forgejo_protected_literal_form_review_required"})
+    if is_phone and body.decision is ApprovalDecision.APPROVE and _is_phone_approve_forbidden(pending, details):
+        raise HTTPException(status_code=403, detail={"code": "coach_phone_approval_cockpit_required"})
+    if not hmac.compare_digest(approval_decision_digest(pending), body.expected_digest):
+        raise HTTPException(status_code=409, detail={"code": "approval_digest_mismatch"})
+
+    require_exact_payload = (
+        pending.tool_name in EXACT_PAYLOAD_APPROVAL_TOOLS
+        or details.get("require_exact_payload_digest") is True
+    )
+    repo_decision = "approved" if body.decision is ApprovalDecision.APPROVE else "denied"
+    expected_payload_digest = (
+        body.payload_digest
+        if (require_exact_payload and repo_decision == "approved")
+        else None
+    )
+
+    try:
+        if is_phone:
+            async with get_session() as db:
+                await _begin_sqlite_immediate(db)
+                try:
+                    await require_current_coach_phone_owner(db, operator)
+                except AuthFailure as exc:
+                    raise HTTPException(status_code=401, detail={"code": exc.code}) from None
+                resolved = await approval_repository.resolve_exact_in_session(
+                    db,
+                    approval_id,
+                    repo_decision,
+                    expected_digest=body.expected_digest,
+                    expected_payload_digest=expected_payload_digest,
+                )
+                if resolved is not None:
+                    db.expunge(resolved)
+        else:
+            resolved = await approval_repository.resolve_exact(
+                approval_id,
+                repo_decision,
+                expected_digest=body.expected_digest,
+                owner_principal_id=operator.principal.principal_id,
+                operator_session_id=operator.session_id,
+                expected_payload_digest=expected_payload_digest,
+            )
+    except ValueError as exc:
+        code = str(exc) if str(exc).startswith("connector_send_") else "approval_binding_changed"
+        raise HTTPException(status_code=409, detail={"code": code}) from exc
+    if resolved is None:
+        raise HTTPException(status_code=404, detail="Approval request not found")
+    if resolved.status != repo_decision:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "approval_expired", "status": resolved.status},
+        )
+
+    channel = "coach_phone" if is_phone else "web"
+    await audit_repository.log_event(
+        session_id=resolved.session_id,
+        actor="user",
+        event_type="approval_approved" if repo_decision == "approved" else "approval_denied",
+        tool_name=resolved.tool_name,
+        risk_level=resolved.risk_level,
+        policy_mode=get_current_tool_policy_mode(),
+        summary=f"{'Approved' if repo_decision == 'approved' else 'Denied'} exact-digest action for {resolved.tool_name}",
+        details={"channel": channel, "exact_digest": True},
+    )
+    return {
+        "status": resolved.status,
+        "id": resolved.id,
+        "approval_id": resolved.id,
+        "decision_digest": body.expected_digest,
+        "channel": channel,
+        "conversation_id": getattr(resolved, "conversation_id", None) or resolved.session_id,
+        "thread_id": getattr(resolved, "thread_id", None) or resolved.session_id,
+        "owner_principal_id": getattr(resolved, "owner_principal_id", None),
+        "operator_session_id": getattr(resolved, "operator_session_id", None),
     }
 
 

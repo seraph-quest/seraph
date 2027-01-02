@@ -389,7 +389,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "runtime_plugins/step_executor.py",
-        693,
+        705,
         "StepExecutor._step_stream",
         "agent.model.generate",
         "canonical_adapter",
@@ -398,7 +398,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "runtime_plugins/step_executor.py",
-        1129,
+        1141,
         "StepExecutor._final_answer_message",
         "agent.model.generate",
         "canonical_adapter",

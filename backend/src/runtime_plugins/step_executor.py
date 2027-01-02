@@ -485,6 +485,7 @@ You have been provided with these additional arguments, that you can access dire
         call_locks = [threading.Lock() for _ in reserved]
         call_states = [_ParallelCallState.PENDING for _ in reserved]
         abort_event = threading.Event()
+        deadline_hit = threading.Event()
         sensitive = self.sensitive
 
         def _cancel_pending(idx: int) -> bool:
@@ -499,7 +500,12 @@ You have been provided with these additional arguments, that you can access dire
                 if call_states[idx] is not _ParallelCallState.PENDING:
                     return _SKIPPED_BEFORE_START
                 rem = self._remaining_deadline_seconds()
-                if abort_event.is_set() or (rem is not None and rem <= 0):
+                if rem is not None and rem <= 0:
+                    deadline_hit.set()
+                    abort_event.set()
+                    call_states[idx] = _ParallelCallState.CANCELLED
+                    return _SKIPPED_BEFORE_START
+                if abort_event.is_set():
                     call_states[idx] = _ParallelCallState.CANCELLED
                     return _SKIPPED_BEFORE_START
                 call_states[idx] = _ParallelCallState.STARTED
@@ -575,6 +581,11 @@ You have been provided with these additional arguments, that you can access dire
                             value = fut.result()
                             if value is _SKIPPED_BEFORE_START:
                                 results[idx] = (_SKIPPED_BEFORE_START, None, False)
+                                if deadline_hit.is_set() and fatal_error is None:
+                                    fatal_error = TimeoutError("agent_turn_deadline_expired")
+                                    for other in pending:
+                                        other.cancel()
+                                        _cancel_pending(future_to_index[other])
                             else:
                                 results[idx] = (value, None, True)
                         except BaseException as exc:  # noqa: BLE001 - classified below
@@ -667,13 +678,14 @@ You have been provided with these additional arguments, that you can access dire
                 if completed and item_exc is None:
                     tool_output = self._format_tool_output(tool_call, value)
                     outcomes_recorded.append((tool_call, tool_output, None))
-            for idx, (_step_index, _call_index, _context, tool_call) in enumerate(reserved):
-                _value, item_exc, completed = results[idx]
-                if completed and item_exc is not None:
-                    if first_error is None:
-                        first_error = item_exc
-                        outcomes_recorded.append((tool_call, None, item_exc))
-                        break
+            if fatal_error is None:
+                for idx, (_step_index, _call_index, _context, tool_call) in enumerate(reserved):
+                    _value, item_exc, completed = results[idx]
+                    if completed and item_exc is not None:
+                        if first_error is None:
+                            first_error = item_exc
+                            outcomes_recorded.append((tool_call, None, item_exc))
+                            break
 
         return outcomes_recorded, (fatal_error if fatal_error is not None else first_error)
 

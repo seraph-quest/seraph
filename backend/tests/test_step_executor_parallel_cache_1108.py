@@ -894,6 +894,120 @@ def test_parallel_batch_concurrency_cap_and_abort_receipts(monkeypatch: pytest.M
     assert [(o[1], o[3]) for o in turn_sub.outcomes] == [(0, "no_effect"), (1, "no_effect")]
 
 
+def test_parallel_batch_fatal_interrupt_beats_earlier_tool_error_and_worker_deadline_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from src.approval.exceptions import ApprovalRequired
+
+    monkeypatch.setitem(
+        TOOL_METADATA,
+        "ro_probe",
+        {
+            "description": "ro test probe",
+            "policy_modes": ["safe", "balanced", "full"],
+            "execution_boundaries": ["local_compute"],
+            "read_only": True,
+        },
+    )
+
+    # 1. [R0 -> AgentToolExecutionError, R1 -> ApprovalRequired]: ApprovalRequired MUST propagate,
+    #    never swallowed by R0's AgentToolExecutionError, while R0 keeps its failed receipt.
+    err_raised = threading.Event()
+
+    class _ErrorAndPauseProbe(Tool):
+        name = "ro_probe"
+        description = "error and pause"
+        inputs = {"label": {"type": "string", "description": "label"}}
+        output_type = "string"
+
+        def forward(self, label: str) -> str:
+            if label == "err":
+                err_raised.set()
+                raise RuntimeError("ordinary failure")
+            assert err_raised.wait(timeout=5.0)
+            raise ApprovalRequired(
+                approval_id="apr-win",
+                tool_name="ro_probe",
+                risk_level="high",
+                summary="Approve",
+                session_id="s-1",
+            )
+
+    turn_ap = _FakeTurn()
+    exec_ap = StepExecutor(turn_ap, _make_agent([_ErrorAndPauseProbe()]))
+    exec_ap._step = 1
+    step_ap = ActionStep(step_number=1, timing=Timing(start_time=0.0))
+    # Guarantee wait_futures sees R0's failure BEFORE R1's ApprovalRequired via a two-phase hook.
+    from concurrent.futures import ALL_COMPLETED, wait as cf_wait
+    wait_calls = 0
+
+    def _ordered_wait(fs, timeout=None, return_when=None):
+        nonlocal wait_calls
+        wait_calls += 1
+        ordered = list(fs)
+        if wait_calls == 1:
+            done, _ = cf_wait(ordered, timeout=timeout or 5.0, return_when=ALL_COMPLETED)
+            r0_done = {f for f in done if type(f.exception()).__name__ == "AgentToolExecutionError"}
+            assert r0_done
+            return r0_done, done - r0_done
+        return cf_wait(ordered, timeout=timeout or 5.0, return_when=return_when)
+
+    with (
+        patch("src.runtime_plugins.step_executor.wait_futures", side_effect=_ordered_wait),
+        pytest.raises(ApprovalRequired) as apr_exc,
+    ):
+        list(
+            exec_ap._process_tool_calls(
+                _msg_with_calls(
+                    ("c0", "ro_probe", {"label": "err"}),
+                    ("c1", "ro_probe", {"label": "pause"}),
+                ),
+                step_ap,
+            )
+        )
+    assert apr_exc.value.approval_id == "apr-win"
+    assert [(o[1], o[3]) for o in turn_ap.outcomes] == [(0, "failed"), (1, "no_effect")]
+
+    # 2. Worker-detected rem <= 0 propagates TimeoutError, records DEADLINE_EXPIRED, and never runs trailing W1.
+    events: list[str] = []
+    lock = threading.Lock()
+    ro_tool = _BarrierReadTool(events=events, lock=lock)
+    mut_tool = _WriteTool(events=events, lock=lock)
+    turn_wd = _FakeTurn(deadline=datetime.now(timezone.utc) + timedelta(seconds=60))
+    exec_wd = StepExecutor(turn_wd, _make_agent([ro_tool, mut_tool]))
+    exec_wd._step = 1
+    step_wd = ActionStep(step_number=1, timing=Timing(start_time=0.0))
+
+    # First call (pre-submit check on main thread) returns positive headroom;
+    # subsequent calls (inside workers before transition to STARTED) return <= 0.
+    remaining_values = iter([10.0, 0.0, 0.0, 0.0])
+
+    def _shrinking_deadline():
+        return next(remaining_values, 0.0)
+
+    with (
+        patch.object(exec_wd, "_remaining_deadline_seconds", side_effect=_shrinking_deadline),
+        pytest.raises(TimeoutError, match="agent_turn_deadline_expired"),
+    ):
+        list(
+            exec_wd._process_tool_calls(
+                _msg_with_calls(
+                    ("c0", "ro_probe", {"label": "a"}),
+                    ("c1", "ro_probe", {"label": "b"}),
+                    ("c2", "mut_probe", {"label": "never"}),
+                ),
+                step_wd,
+            )
+        )
+    assert events == []
+    # Both reserved parallel intents get DEADLINE_EXPIRED no_effect receipts; trailing W1 is never reserved/run.
+    assert [o[3] for o in turn_wd.outcomes] == ["no_effect", "no_effect"]
+    assert all(
+        o[4]["skipped_reason"] == SkippedCallReason.DEADLINE_EXPIRED.value
+        for o in turn_wd.outcomes
+    )
+
+
 def test_structured_error_observation_hardened_redaction():
     turn = _FakeTurn()
     executor = StepExecutor(turn, _make_agent([]))

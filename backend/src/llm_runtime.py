@@ -2962,6 +2962,18 @@ def _near_tee_context(request_context: Any | None) -> bool:
     return tuple(getattr(request_context, "allowed_provider_kinds", ()) or ()) == (NEAR_TEE_PROVIDER_KIND,)
 
 
+_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
+def _normalize_cache_prefix_digest(value: object) -> str | None:
+    """Accept only an exact 64-char lowercase SHA-256 hex digest for observability metadata."""
+    if not isinstance(value, str):
+        return None
+    if len(value) != 64 or not all(ch in _HEX_DIGITS for ch in value):
+        return None
+    return value
+
+
 def _near_tee_completion_sync(
     *,
     messages: list[dict[str, Any]],
@@ -2982,6 +2994,7 @@ def _near_tee_completion_sync(
     verify_gateway: Callable[[bytes, bytes, float], Any] | None = None,
     verify_model: Callable[[bytes, bytes, float], Any] | None = None,
     prepare_sdk: Any | None = None,
+    cache_prefix_digest: str | None = None,
 ) -> Any:
     """ADR-035 NEAR TEE text slot through the existing governed sync path.
 
@@ -3295,6 +3308,9 @@ def _near_tee_completion_sync(
             success_details["amber_disclosure"] = outcome.amber_disclosure
         if outcome.verification_state is not None:
             success_details["verification_state"] = outcome.verification_state.value
+        safe_prefix_digest = _normalize_cache_prefix_digest(cache_prefix_digest)
+        if safe_prefix_digest is not None:
+            success_details["cache_prefix_digest"] = safe_prefix_digest
         _log_llm_runtime_event_sync(event_type="llm_primary_success",
             summary=f"NEAR TEE completion succeeded via {call.body['model']}",
             details=success_details,
@@ -3602,6 +3618,7 @@ def _own_server_completion_sync(
     stream: bool = False,
     on_delta=None,
     before_provider_contact=None,
+    cache_prefix_digest: str | None = None,
 ) -> Any:
     """ADR-040 own-server text slot through the existing governed sync path.
 
@@ -3703,11 +3720,20 @@ def _own_server_completion_sync(
     receipt_session.attempt_finished(outcome="succeeded", error_code=None, decision=call.decision)
     _finalize_route_receipt_sync(receipt_session, outcome="succeeded", request_id=request_id)
     if _can_log_request(request_id):
+        success_details: dict[str, Any] = {
+            "runtime_path": runtime_path,
+            "runtime_profile": call.decision.selected.profile.id,
+            "primary_model": str(call.body["model"]),
+            "response_model": outcome.response_model,
+            "used_fallback": False,
+            "provider": "own_server",
+        }
+        safe_prefix_digest = _normalize_cache_prefix_digest(cache_prefix_digest)
+        if safe_prefix_digest is not None:
+            success_details["cache_prefix_digest"] = safe_prefix_digest
         _log_llm_runtime_event_sync(event_type="llm_primary_success",
             summary=f"Own-server completion succeeded via {call.body['model']}",
-            details={"runtime_path": runtime_path, "runtime_profile": call.decision.selected.profile.id,
-                "primary_model": str(call.body["model"]), "response_model": outcome.response_model,
-                "used_fallback": False, "provider": "own_server"},
+            details=success_details,
             request_id=request_id)
     if agent:
         payload = dict(outcome.message or {"role": "assistant", "content": outcome.text})
@@ -4400,6 +4426,9 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
     ):
         assert_runtime_not_revoked()
         request_context = kwargs.pop("request_context", None)
+        # Observability-only prompt-cache prefix digest; popped before payload/body construction
+        # so it never alters routing, trust digests, or provider wire payloads.
+        cache_prefix_digest = _normalize_cache_prefix_digest(kwargs.pop("cache_prefix_digest", None))
         primary_model = self.model_id
         reject_legacy_external_agent_model(primary_model)
         runtime_path = self._runtime_path or "agent_generate"
@@ -4517,6 +4546,7 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                 agent=True,
                 stream=bool(stream_cb is not None and has_streaming_cap),
                 on_delta=stream_cb if has_streaming_cap else None,
+                cache_prefix_digest=cache_prefix_digest,
             )
         if _near_tee_context(request_context):
             # ADR-035 PR3c: the chat agent's tool turns use the NEAR TEE text
@@ -4537,6 +4567,7 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                 stop=list(stop_sequences) if stop_sequences else None,
                 response_format=_transport_json_value(response_format) if response_format is not None else None,
                 agent=True,
+                cache_prefix_digest=cache_prefix_digest,
             )
         # #1184: consented code egress goes only to its exact NEAR TEE
         # request; no other provider target may carry it.
@@ -4578,23 +4609,26 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
         rerouted_due_to_policy = rerouted and not primary_unhealthy
 
         if _can_log_request(request_id):
+            routing_details = _build_routing_decision_details(
+                runtime_path=runtime_path,
+                runtime_profile=self._runtime_profile,
+                primary_model=primary_model,
+                primary_api_base=self.api_base,
+                primary_api_key=self.api_key,
+                primary_profile=self._runtime_profile,
+                ordered_targets=ordered_targets,
+                rerouted=rerouted,
+                rerouted_due_to_policy=rerouted_due_to_policy,
+            )
+            if cache_prefix_digest is not None:
+                routing_details["cache_prefix_digest"] = cache_prefix_digest
             _log_llm_runtime_event_sync(
                 event_type="llm_routing_decision",
                 summary=(
                     f"Agent model routing selected "
                     f"{selected_target['model_id']}"
                 ),
-                details=_build_routing_decision_details(
-                    runtime_path=runtime_path,
-                    runtime_profile=self._runtime_profile,
-                    primary_model=primary_model,
-                    primary_api_base=self.api_base,
-                    primary_api_key=self.api_key,
-                    primary_profile=self._runtime_profile,
-                    ordered_targets=ordered_targets,
-                    rerouted=rerouted,
-                    rerouted_due_to_policy=rerouted_due_to_policy,
-                ),
+                details=routing_details,
                 request_id=request_id,
             )
 
@@ -4738,6 +4772,8 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                             "primary_model": primary_model,
                             "used_fallback": False,
                         }
+                        if cache_prefix_digest is not None:
+                            details["cache_prefix_digest"] = cache_prefix_digest
                         if attempted_fallback_models:
                             details["attempted_fallback_models"] = attempted_fallback_models
                             details["fallback_attempts"] = len(attempted_fallback_models)

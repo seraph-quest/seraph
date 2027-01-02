@@ -74,6 +74,7 @@ class StructuredContextWindow(BaseModel):
     graph: SessionContextGraph = Field(default_factory=SessionContextGraph)
     folded_spans: list[FoldedSpan] = Field(default_factory=list)
     rendered_text: str = ""
+    prefix_digest: str = ""
 
 
 @lru_cache(maxsize=1)
@@ -262,6 +263,7 @@ def build_structured_context_window(
     session_id: str = "",
     *,
     use_llm_summary: bool = False,
+    compaction_step: int | None = None,
 ) -> StructuredContextWindow:
     """Build a structured, token-accounted context window with native Self-Context.
 
@@ -269,10 +271,22 @@ def build_structured_context_window(
     calls: older turns beyond the active window are losslessly folded into
     `FoldedSpan` blocks referencing exact turn indices and message IDs in the
     append-only session log, alongside the extracted `SessionContextGraph`.
+
+    When `compaction_step` is > 1, the recent-window boundary aligns down to a
+    multiple of `compaction_step` above `keep_first` so folded spans and the
+    leading `prefix_digest` remain byte-stable across intermediate turns.
     """
     effective_budget = token_budget if token_budget is not None else settings.context_window_token_budget
-    effective_keep_recent = keep_recent if keep_recent is not None else settings.context_window_keep_recent
-    effective_keep_first = keep_first if keep_first is not None else settings.context_window_keep_first
+    effective_keep_recent = max(0, int(keep_recent if keep_recent is not None else settings.context_window_keep_recent))
+    effective_keep_first = max(0, int(keep_first if keep_first is not None else settings.context_window_keep_first))
+
+    if compaction_step is not None and compaction_step > 1 and messages:
+        total = len(messages)
+        raw_recent_start = max(effective_keep_first, total - effective_keep_recent)
+        foldable_count = max(0, raw_recent_start - effective_keep_first)
+        aligned_foldable = (foldable_count // compaction_step) * compaction_step
+        aligned_recent_start = effective_keep_first + aligned_foldable
+        effective_keep_recent = max(effective_keep_recent, total - aligned_recent_start)
 
     state = build_session_context_state(
         messages,
@@ -296,6 +310,7 @@ def build_structured_context_window(
             graph=state.graph,
             folded_spans=[],
             rendered_text="",
+            prefix_digest=hashlib.sha256(b"").hexdigest(),
         )
 
     blocks: list[ContextTurnBlock] = []
@@ -314,6 +329,8 @@ def build_structured_context_window(
             blocks.append(_turn_block_from_message(msg, idx))
         rendered_text = _format_messages(messages)
         estimated_tokens = _count_tokens(rendered_text)
+        pinned_prefix_rendered = _format_messages(messages[:effective_keep_first]) if effective_keep_first > 0 else ""
+        prefix_digest = hashlib.sha256(pinned_prefix_rendered.encode("utf-8")).hexdigest()
         logger.info(
             "Context window: %d messages, all kept (within %d token budget)",
             len(messages),
@@ -332,35 +349,76 @@ def build_structured_context_window(
             graph=state.graph,
             folded_spans=[],
             rendered_text=rendered_text,
+            prefix_digest=prefix_digest,
         )
 
-    span = state.folded_spans[0]
-    first_slice = messages[: span.start_turn_index]
-    middle_slice = messages[span.start_turn_index : span.end_turn_index]
-    recent_slice = messages[span.end_turn_index :]
-
-    parts: list[str] = []
+    sorted_spans = sorted(
+        state.folded_spans,
+        key=lambda s: (s.start_turn_index, s.end_turn_index, s.span_id),
+    )
+    first_end = sorted_spans[0].start_turn_index
+    last_end = sorted_spans[-1].end_turn_index
+    first_slice = messages[:first_end]
+    recent_slice = messages[last_end:]
+    folded_turn_count = sum(s.turn_count for s in sorted_spans)
 
     for idx, msg in enumerate(first_slice):
         blocks.append(_turn_block_from_message(msg, idx))
     first_rendered = _format_messages(first_slice) if first_slice else ""
     recent_rendered = _format_messages(recent_slice) if recent_slice else ""
 
-    if use_llm_summary:
-        range_key = f"{span.start_turn_index}-{span.end_turn_index}"
-        summary_text = _summarize_middle(middle_slice, session_id, range_key)
-        folded_rendered = f"[Summary of {len(middle_slice)} earlier messages (span {span.span_id}): {summary_text}]"
-    else:
-        summary_text = span.summary
-        folded_rendered = f"[Folded span {span.span_id} ({span.turn_count} turns): {summary_text}]"
+    folded_entries: list[tuple[FoldedSpan, str, str]] = []
+    gap_rendered_parts: list[str] = []
+    gap_blocks: list[ContextTurnBlock] = []
+    cursor = first_end
+    for span in sorted_spans:
+        # Preserve any active turns sitting in a gap between non-contiguous folded spans.
+        if span.start_turn_index > cursor:
+            gap_slice = messages[cursor : span.start_turn_index]
+            gap_rendered_parts.append(_format_messages(gap_slice))
+            for offset, msg in enumerate(gap_slice):
+                gap_blocks.append(_turn_block_from_message(msg, cursor + offset))
+        middle_slice = messages[span.start_turn_index : span.end_turn_index]
+        if use_llm_summary:
+            range_key = f"{span.start_turn_index}-{span.end_turn_index}"
+            summary_text = _summarize_middle(middle_slice, session_id, range_key)
+            folded_rendered = f"[Summary of {len(middle_slice)} earlier messages (span {span.span_id}): {summary_text}]"
+        else:
+            summary_text = span.summary
+            folded_rendered = f"[Folded span {span.span_id} ({span.turn_count} turns): {summary_text}]"
+        folded_entries.append((span, summary_text, folded_rendered))
+        cursor = max(cursor, span.end_turn_index)
 
-    base_parts = [p for p in (first_rendered, folded_rendered, recent_rendered) if p]
+    prefix_parts = [p for p in (first_rendered, *(entry[2] for entry in folded_entries)) if p]
+    static_prefix_rendered = "\n".join(prefix_parts)
+    prefix_digest = hashlib.sha256(static_prefix_rendered.encode("utf-8")).hexdigest()
+
+    base_parts = [*prefix_parts, *gap_rendered_parts, *(p for p in (recent_rendered,) if p)]
     base_tokens = _count_tokens("\n".join(base_parts))
     max_graph_tokens = min(max(0, effective_budget - base_tokens), max(0, effective_budget // 4))
     bounded_graph_summary = _bound_graph_summary(graph_summary, max_graph_tokens)
 
+    # Emit invariant prefix (pinned leading turns + deterministically ordered folded spans)
+    # BEFORE volatile context graph and recent tail so compaction preserves prefix stability.
+    parts: list[str] = []
     if first_rendered:
         parts.append(first_rendered)
+
+    for span, summary_text, folded_rendered in folded_entries:
+        blocks.append(
+            ContextTurnBlock(
+                kind=ContextBlockKind.FOLDED_SUMMARY,
+                content=summary_text,
+                token_count=_count_tokens(folded_rendered),
+                span_id=span.span_id,
+                folded_turn_count=span.turn_count,
+            )
+        )
+        parts.append(folded_rendered)
+
+    if gap_blocks:
+        blocks.extend(gap_blocks)
+        parts.extend(p for p in gap_rendered_parts if p)
 
     if bounded_graph_summary:
         blocks.append(
@@ -372,19 +430,8 @@ def build_structured_context_window(
         )
         parts.append(bounded_graph_summary)
 
-    blocks.append(
-        ContextTurnBlock(
-            kind=ContextBlockKind.FOLDED_SUMMARY,
-            content=summary_text,
-            token_count=_count_tokens(folded_rendered),
-            span_id=span.span_id,
-            folded_turn_count=span.turn_count,
-        )
-    )
-    parts.append(folded_rendered)
-
     for offset, msg in enumerate(recent_slice):
-        blocks.append(_turn_block_from_message(msg, span.end_turn_index + offset))
+        blocks.append(_turn_block_from_message(msg, last_end + offset))
     if recent_rendered:
         parts.append(recent_rendered)
 
@@ -396,7 +443,7 @@ def build_structured_context_window(
         len(first_slice) + len(recent_slice),
         len(first_slice),
         len(recent_slice),
-        len(middle_slice),
+        folded_turn_count,
         estimated_tokens,
     )
     return StructuredContextWindow(
@@ -404,14 +451,15 @@ def build_structured_context_window(
         budget=ContextWindowBudget(
             estimated_tokens=estimated_tokens,
             budget_tokens=effective_budget,
-            folded_turn_count=len(middle_slice),
-            active_turn_count=len(first_slice) + len(recent_slice),
+            folded_turn_count=folded_turn_count,
+            active_turn_count=len(first_slice) + len(gap_blocks) + len(recent_slice),
             total_turn_count=len(messages),
             within_budget=estimated_tokens <= effective_budget,
         ),
         graph=state.graph,
-        folded_spans=state.folded_spans,
+        folded_spans=sorted_spans,
         rendered_text=rendered_text,
+        prefix_digest=prefix_digest,
     )
 
 

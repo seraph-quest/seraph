@@ -37,13 +37,19 @@ existing ones: the preset's ``max_steps``, ``MAX_TOOL_CALLS`` per step,
 """
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as wait_futures
 from contextvars import Context, copy_context
+from datetime import datetime, timezone
 from enum import StrEnum
 import hashlib
 import json
 import logging
+import re
+import threading
 import time
 from typing import Any, cast
+
+from pydantic import BaseModel
 
 # smolagents ships no type information (no py.typed); each import is ignored for exactly that code,
 # as the other smolagents importers carry it as baseline errors (#1517 ratchet, this module's baseline is 0).
@@ -59,9 +65,45 @@ from smolagents.utils import (  # type: ignore[import-untyped]
 
 # smolagents.agents is reached only through Seraph's agent module (tests/test_agent_control_flow_propagation.py).
 from src.agent.tool_calling_agent import ActionOutput, RunResult, ToolOutput, populate_template
+from src.audit.formatting import sanitize_inline_secrets
+from src.native_tools.registry import is_tool_read_only
+from src.tools.policy import get_tool_approval_behavior
+from src.utils.clock import get_clock
 
 STOP_SEQUENCES = ("Observation:", "Calling tools:")
+MAX_PARALLEL_READ_ONLY_CALLS = 4
+_MAX_ERROR_MESSAGE_CHARS = 240
+_MAX_RECOVERY_HINT_CHARS = 240
+_HEX_DIGITS = frozenset("0123456789abcdef")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_CONTROL_CHAR_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+)
+_CREDENTIAL_KV_RE = re.compile(
+    r"(?i)(['\"]?)(?<![A-Za-z0-9])(api[_-]?key|token|secret|password|passwd|passphrase|credential|authorization|cookie)\1"
+    r"\s*([:=])\s*(?:'[^']*'|\"[^\"]*\"|[^\s,;}\]]+)"
+)
+_EXTRA_TOKEN_RE = re.compile(
+    r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"
+    r"|AIza[0-9A-Za-z_-]{16,}"
+    r"|github_pat_[A-Za-z0-9_]{12,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|(?<=/bot)\d{5,}:[A-Za-z0-9_-]{16,}(?=/|$)"
+)
 logger = logging.getLogger(__name__)
+
+
+class _ParallelCallState(StrEnum):
+    PENDING = "pending"
+    STARTED = "started"
+    CANCELLED = "cancelled"
+
+
+class _SkippedBeforeStart:
+    """Sentinel returned when a worker loses the start/cancel transition or sees cancellation before invoke."""
+
+
+_SKIPPED_BEFORE_START = _SkippedBeforeStart()
 
 
 class SkippedCallReason(StrEnum):
@@ -69,6 +111,92 @@ class SkippedCallReason(StrEnum):
     FINAL_ANSWER_WITH_OTHER_CALLS = "final_answer_with_other_calls"
     TOOL_ERROR = "tool_error"
     STREAM_ABORTED = "stream_aborted"
+    DEADLINE_EXPIRED = "deadline_expired"
+
+
+class ToolErrorCode(StrEnum):
+    """Typed error categories for structured self-recovering tool observations."""
+
+    UNKNOWN_TOOL = "unknown_tool"
+    INVALID_ARGUMENTS = "invalid_arguments"
+    PERMISSION_DENIED = "permission_denied"
+    TIMEOUT = "timeout"
+    NOT_FOUND = "not_found"
+    DELEGATION_FAILED = "delegation_failed"
+    EXECUTION_FAILED = "execution_failed"
+
+
+class StructuredToolErrorObservation(BaseModel):
+    """Safe, structured tool error observation emitted back to the model."""
+
+    error_code: ToolErrorCode
+    tool_name: str
+    retryable: bool
+    message: str
+    recovery_hint: str
+
+    def render(self) -> str:
+        return json.dumps(
+            {
+                "error_code": self.error_code.value,
+                "tool_name": self.tool_name,
+                "retryable": self.retryable,
+                "message": self.message,
+                "recovery_hint": self.recovery_hint,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+
+
+def _strip_control_chars(text: str) -> str:
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    cleaned = _CONTROL_CHAR_RE.sub(" ", cleaned)
+    return cleaned.strip()
+
+
+def _cap_text(text: str, limit: int) -> str:
+    if len(text) > limit:
+        return text[: max(1, limit - 3)].rstrip() + "..."
+    return text
+
+
+def _classify_tool_error(exc: BaseException, *, is_managed_agent: bool = False) -> tuple[ToolErrorCode, bool, str]:
+    if isinstance(exc, (ValueError, TypeError)):
+        return (
+            ToolErrorCode.INVALID_ARGUMENTS,
+            True,
+            "Check required argument names and types for this tool and retry.",
+        )
+    if isinstance(exc, PermissionError):
+        return (
+            ToolErrorCode.PERMISSION_DENIED,
+            False,
+            "This action is not permitted under the current policy or scope; use a permitted alternative.",
+        )
+    if isinstance(exc, TimeoutError):
+        return (
+            ToolErrorCode.TIMEOUT,
+            True,
+            "The tool call timed out; retry with a narrower request or report the timeout.",
+        )
+    if isinstance(exc, FileNotFoundError):
+        return (
+            ToolErrorCode.NOT_FOUND,
+            False,
+            "The requested resource was not found; verify the identifier or path before retrying.",
+        )
+    if is_managed_agent:
+        return (
+            ToolErrorCode.DELEGATION_FAILED,
+            True,
+            "Retry the specialist request with clearer scope or choose another specialist.",
+        )
+    return (
+        ToolErrorCode.EXECUTION_FAILED,
+        True,
+        "Inspect the error code and adjust arguments or choose another tool.",
+    )
 
 
 def _sha(value: str) -> str:
@@ -191,6 +319,376 @@ You have been provided with these additional arguments, that you can access dire
         self._finalize(final_answer_step)
         yield final_answer_step
 
+    def _generate_kwargs(self) -> dict[str, Any]:
+        digest = getattr(self.agent, "cache_prefix_digest", None)
+        if isinstance(digest, str) and len(digest) == 64 and all(ch in _HEX_DIGITS for ch in digest):
+            return {"cache_prefix_digest": digest}
+        return {}
+
+    def _redact_error_text(self, text: str, *, limit: int = _MAX_ERROR_MESSAGE_CHARS) -> str:
+        scrubbed = self.sensitive.scrub_text(text)
+        scrubbed = sanitize_inline_secrets(scrubbed)
+        scrubbed = _EXTRA_TOKEN_RE.sub("[redacted]", scrubbed)
+        scrubbed = _CREDENTIAL_KV_RE.sub(r"\1\2\1\3[redacted]", scrubbed)
+        cleaned = _strip_control_chars(scrubbed)
+        return _cap_text(cleaned, limit)
+
+    def _build_error_observation(
+        self,
+        tool_name: str,
+        *,
+        error_code: ToolErrorCode,
+        retryable: bool,
+        message: str,
+        recovery_hint: str,
+    ) -> StructuredToolErrorObservation:
+        safe_tool = self._redact_error_text(str(tool_name), limit=80) or "unknown"
+        safe_message = self._redact_error_text(message, limit=_MAX_ERROR_MESSAGE_CHARS) or error_code.value
+        safe_hint = self._redact_error_text(recovery_hint, limit=_MAX_RECOVERY_HINT_CHARS)
+        return StructuredToolErrorObservation(
+            error_code=error_code,
+            tool_name=safe_tool,
+            retryable=retryable,
+            message=safe_message,
+            recovery_hint=safe_hint,
+        )
+
+    def _remaining_deadline_seconds(self) -> float | None:
+        deadline = getattr(self.turn, "deadline", None)
+        if not isinstance(deadline, datetime):
+            return None
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=timezone.utc)
+        now = get_clock().now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        return (deadline - now).total_seconds()
+
+    def _is_parallel_read_only_eligible(self, tool_call: ToolCall) -> bool:
+        from src.tools.sensitive_arguments import static_refusal
+
+        tool_name = tool_call.name
+        agent = self.agent
+        if tool_name in {"final_answer", "delegate_task"} or tool_name in agent.managed_agents:
+            return False
+        target = agent.tools.get(tool_name)
+        if target is None:
+            return False
+        if (
+            self._refusals.get(id(tool_call.arguments)) is not None
+            or static_refusal(target) is not None
+        ):
+            return False
+        if get_tool_approval_behavior(tool_name, is_mcp=tool_name.startswith("mcp_")) == "always":
+            return False
+        return is_tool_read_only(tool_name, tool=target)
+
+    def _split_leading_read_only_prefix(
+        self,
+        queued: list[tuple[Context, ToolCall]],
+    ) -> tuple[list[tuple[Context, ToolCall]], list[tuple[Context, ToolCall]]]:
+        split_at = 0
+        for _context, tool_call in queued:
+            if not self._is_parallel_read_only_eligible(tool_call):
+                break
+            split_at += 1
+        return queued[:split_at], queued[split_at:]
+
+    def _format_tool_output(self, tool_call: ToolCall, result: Any) -> ToolOutput:
+        agent = self.agent
+        if type(result) in (AgentImage, AgentAudio):
+            observation_name = "image.png" if type(result) is AgentImage else "audio.mp3"
+            agent.state[observation_name] = result
+            observation = f"Stored '{observation_name}' in memory."
+        else:
+            observation = str(result).strip()
+        agent.logger.log(f"Observations: {observation.replace('[', '|')}", level=LogLevel.INFO)
+        return ToolOutput(
+            id=tool_call.id,
+            output=result,
+            is_final_answer=tool_call.name == "final_answer",
+            observation=observation,
+            tool_call=tool_call,
+        )
+
+    def _execute_parallel_read_only_prefix(
+        self,
+        prefix: list[tuple[Context, ToolCall]],
+    ) -> tuple[list[tuple[ToolCall, ToolOutput | None, BaseException | None]], BaseException | None]:
+        """Run a leading contiguous read-only batch concurrently, returning results in exact input order.
+
+        Call indices and ``tool_intent`` receipts are reserved sequentially on the
+        calling thread before workers start. All ``turn`` calls, ``agent.state``
+        writes, and ``tool_outcome`` receipts stay on the calling thread.
+
+        Each call transitions ``PENDING -> STARTED | CANCELLED`` under a per-call
+        lock before invoking the tool, so ``no_effect`` is recorded only when a
+        call is proven never to have started. Because Python cannot preempt hung
+        synchronous worker threads, aborting on deadline expiry, interrupt, or
+        revocation exits via ``shutdown(wait=False, cancel_futures=True)`` and
+        records ``outcome="unknown"`` for any worker that already entered
+        ``STARTED`` and has not yet returned.
+        """
+        from src.agent.tool_calling_agent import control_flow_interrupt, runtime_revocation
+        from src.tools.sensitive_arguments import active_binding
+
+        turn, agent = self.turn, self.agent
+        turn.run_sync(turn.check_live())
+
+        reserved: list[tuple[int, int, Context, ToolCall]] = []
+        for context, tool_call in prefix:
+            step_index, call_index = self._step, self._call
+            self._call += 1
+            turn.run_sync(
+                turn.tool_intent(step_index=step_index, call_index=call_index, tool_name=tool_call.name)
+            )
+            reserved.append((step_index, call_index, context, tool_call))
+
+        def _record_outcome_safe(
+            step_index: int,
+            call_index: int,
+            tool_name: str,
+            outcome: str,
+            details: dict[str, Any] | None = None,
+        ) -> None:
+            try:
+                turn.run_sync(
+                    turn.tool_outcome(
+                        step_index=step_index,
+                        call_index=call_index,
+                        tool_name=tool_name,
+                        outcome=outcome,
+                        details=details,
+                    )
+                )
+            except Exception:
+                logger.warning(
+                    "Turn %s could not record %s receipt for %s:%s (%s)",
+                    turn.job_id, outcome, step_index, call_index, tool_name, exc_info=True,
+                )
+
+        deadline_seconds = self._remaining_deadline_seconds()
+        if deadline_seconds is not None and deadline_seconds <= 0:
+            for step_index, call_index, _context, tool_call in reserved:
+                _record_outcome_safe(
+                    step_index,
+                    call_index,
+                    tool_call.name,
+                    "no_effect",
+                    {
+                        "skipped_not_started": True,
+                        "skipped_reason": SkippedCallReason.DEADLINE_EXPIRED.value,
+                    },
+                )
+            return [], TimeoutError("agent_turn_deadline_expired")
+
+        call_locks = [threading.Lock() for _ in reserved]
+        call_states = [_ParallelCallState.PENDING for _ in reserved]
+        abort_event = threading.Event()
+        deadline_hit = threading.Event()
+        sensitive = self.sensitive
+
+        def _cancel_pending(idx: int) -> bool:
+            with call_locks[idx]:
+                if call_states[idx] is _ParallelCallState.PENDING:
+                    call_states[idx] = _ParallelCallState.CANCELLED
+                    return True
+                return False
+
+        def _worker(idx: int, ctx: Context, tc: ToolCall) -> Any:
+            with call_locks[idx]:
+                if call_states[idx] is not _ParallelCallState.PENDING:
+                    return _SKIPPED_BEFORE_START
+                rem = self._remaining_deadline_seconds()
+                if rem is not None and rem <= 0:
+                    deadline_hit.set()
+                    abort_event.set()
+                    call_states[idx] = _ParallelCallState.CANCELLED
+                    return _SKIPPED_BEFORE_START
+                if abort_event.is_set():
+                    call_states[idx] = _ParallelCallState.CANCELLED
+                    return _SKIPPED_BEFORE_START
+                call_states[idx] = _ParallelCallState.STARTED
+            tool_arguments = tc.arguments or {}
+            agent.logger.log(
+                f"Calling tool: '{tc.name}' with arguments: {tool_arguments}", level=LogLevel.INFO
+            )
+
+            def _run_in_ctx() -> Any:
+                with active_binding(sensitive):
+                    return self._call_tool(tc.name, tool_arguments)
+
+            return ctx.run(_run_in_ctx)
+
+        max_workers = max(1, min(len(reserved), MAX_PARALLEL_READ_ONLY_CALLS))
+        executor = ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="seraph-ro-tool",
+        )
+        futures: list[Future[Any]] = []
+        future_to_index: dict[Future[Any], int] = {}
+        results: list[tuple[Any, BaseException | None, bool]] = [(None, None, False)] * len(reserved)
+        fatal_error: BaseException | None = None
+        all_done = False
+
+        try:
+            for idx, (_step_index, _call_index, context, tool_call) in enumerate(reserved):
+                try:
+                    fut = executor.submit(_worker, idx, context, tool_call)
+                except BaseException as exc:  # noqa: BLE001 - clean up unstarted intents and re-raise
+                    abort_event.set()
+                    fatal_error = exc
+                    for j in range(idx, len(reserved)):
+                        _cancel_pending(j)
+                    for prev_idx, prev_fut in enumerate(futures):
+                        if prev_fut.cancel():
+                            _cancel_pending(prev_idx)
+                    break
+                futures.append(fut)
+                future_to_index[fut] = idx
+
+            if fatal_error is None:
+                pending: set[Future[Any]] = set(futures)
+                deadline_at = (
+                    get_clock().monotonic() + deadline_seconds
+                    if deadline_seconds is not None
+                    else None
+                )
+                while pending:
+                    if deadline_at is not None:
+                        remaining = deadline_at - get_clock().monotonic()
+                        if remaining <= 0:
+                            abort_event.set()
+                            fatal_error = TimeoutError("agent_turn_deadline_expired")
+                            for fut in pending:
+                                fut.cancel()
+                                _cancel_pending(future_to_index[fut])
+                            break
+                        done, pending = wait_futures(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+                        if not done:
+                            abort_event.set()
+                            fatal_error = TimeoutError("agent_turn_deadline_expired")
+                            for fut in pending:
+                                fut.cancel()
+                                _cancel_pending(future_to_index[fut])
+                            break
+                    else:
+                        done, pending = wait_futures(pending, return_when=FIRST_COMPLETED)
+
+                    for fut in done:
+                        idx = future_to_index[fut]
+                        try:
+                            value = fut.result()
+                            if value is _SKIPPED_BEFORE_START:
+                                results[idx] = (_SKIPPED_BEFORE_START, None, False)
+                                if deadline_hit.is_set() and fatal_error is None:
+                                    fatal_error = TimeoutError("agent_turn_deadline_expired")
+                                    for other in pending:
+                                        other.cancel()
+                                        _cancel_pending(future_to_index[other])
+                            else:
+                                results[idx] = (value, None, True)
+                        except BaseException as exc:  # noqa: BLE001 - classified below
+                            results[idx] = (None, exc, True)
+                            if (
+                                control_flow_interrupt(exc) is not None
+                                or runtime_revocation(exc) is not None
+                                or not isinstance(exc, AgentError)
+                            ):
+                                abort_event.set()
+                                fatal_error = exc if fatal_error is None else fatal_error
+                                for other in pending:
+                                    other.cancel()
+                                    _cancel_pending(future_to_index[other])
+                    if fatal_error is not None:
+                        break
+                else:
+                    all_done = True
+        finally:
+            executor.shutdown(wait=all_done, cancel_futures=not all_done)
+
+        is_fatal_non_interrupt = (
+            fatal_error is not None
+            and not isinstance(fatal_error, AgentError)
+            and control_flow_interrupt(fatal_error) is None
+            and not isinstance(fatal_error, TimeoutError)
+        )
+        outcomes_recorded: list[tuple[ToolCall, ToolOutput | None, BaseException | None]] = []
+        first_error: BaseException | None = None
+
+        # First pass: record truthful receipts for every reserved call in input order.
+        for idx, (step_index, call_index, _context, tool_call) in enumerate(reserved):
+            value, item_exc, completed = results[idx]
+            if completed and item_exc is None:
+                # Always record succeeded for completed peers, even when another peer revoked/paused.
+                _record_outcome_safe(step_index, call_index, tool_call.name, "succeeded")
+            elif completed and item_exc is not None:
+                if control_flow_interrupt(item_exc) is not None:
+                    _record_outcome_safe(step_index, call_index, tool_call.name, "no_effect")
+                elif isinstance(item_exc, AgentError):
+                    _record_outcome_safe(step_index, call_index, tool_call.name, "failed")
+                else:
+                    _record_outcome_safe(
+                        step_index,
+                        call_index,
+                        tool_call.name,
+                        "unknown",
+                        {"in_flight_error": type(item_exc).__name__},
+                    )
+            else:
+                with call_locks[idx]:
+                    state = call_states[idx]
+                if state is _ParallelCallState.CANCELLED:
+                    reason = (
+                        SkippedCallReason.DEADLINE_EXPIRED
+                        if isinstance(fatal_error, TimeoutError)
+                        else SkippedCallReason.APPROVAL_OR_CLARIFICATION_PAUSE
+                        if fatal_error is not None and control_flow_interrupt(fatal_error) is not None
+                        else SkippedCallReason.STREAM_ABORTED
+                    )
+                    _record_outcome_safe(
+                        step_index,
+                        call_index,
+                        tool_call.name,
+                        "no_effect",
+                        {"skipped_not_started": True, "skipped_reason": reason.value},
+                    )
+                else:
+                    # Transitioned to STARTED and still running on abort/timeout/interrupt: never "failed".
+                    abort_reason = (
+                        SkippedCallReason.DEADLINE_EXPIRED.value
+                        if isinstance(fatal_error, TimeoutError)
+                        else SkippedCallReason.APPROVAL_OR_CLARIFICATION_PAUSE.value
+                        if fatal_error is not None and control_flow_interrupt(fatal_error) is not None
+                        else type(fatal_error).__name__ if fatal_error is not None else "unknown"
+                    )
+                    _record_outcome_safe(
+                        step_index,
+                        call_index,
+                        tool_call.name,
+                        "unknown",
+                        {"in_flight_at_abort": True, "abort_reason": abort_reason},
+                    )
+
+        # Second pass: build emitted outputs in exact input order, preserving completed peers
+        # before raising AgentError or control-flow interrupts so resume context stays accurate.
+        if not is_fatal_non_interrupt:
+            for idx, (_step_index, _call_index, _context, tool_call) in enumerate(reserved):
+                value, item_exc, completed = results[idx]
+                if completed and item_exc is None:
+                    tool_output = self._format_tool_output(tool_call, value)
+                    outcomes_recorded.append((tool_call, tool_output, None))
+            if fatal_error is None:
+                for idx, (_step_index, _call_index, _context, tool_call) in enumerate(reserved):
+                    _value, item_exc, completed = results[idx]
+                    if completed and item_exc is not None:
+                        if first_error is None:
+                            first_error = item_exc
+                            outcomes_recorded.append((tool_call, None, item_exc))
+                            break
+
+        return outcomes_recorded, (fatal_error if fatal_error is not None else first_error)
+
     def _step_stream(self, memory_step: ActionStep):
         """One step: boundary checks, one model call, the sequencer's decision, then the tool step."""
         turn, agent = self.turn, self.agent
@@ -204,8 +702,12 @@ You have been provided with these additional arguments, that you can access dire
             input_messages = agent.write_memory_to_messages().copy()
             memory_step.model_input_messages = input_messages
             try:
-                chat_message = agent.model.generate(input_messages, stop_sequences=list(STOP_SEQUENCES),
-                                                    tools_to_call_from=agent.tools_and_managed_agents)
+                chat_message = agent.model.generate(
+                    input_messages,
+                    stop_sequences=list(STOP_SEQUENCES),
+                    tools_to_call_from=agent.tools_and_managed_agents,
+                    **self._generate_kwargs(),
+                )
                 agent.logger.log_markdown(content=str(chat_message.content or chat_message.raw or ""),
                                           title="Output message of the LLM:", level=LogLevel.DEBUG)
                 memory_step.model_output_message = chat_message
@@ -331,29 +833,49 @@ You have been provided with these additional arguments, that you can access dire
         else:
             # Each call runs in a copy of the context taken before any of them runs.
             queued = [(copy_context(), tool_call) for tool_call in parallel_calls.values()]
+            ro_prefix, sequential_tail = self._split_leading_read_only_prefix(queued)
             error: BaseException | None = None
             completed_normally = False
             saw_final_answer = False
             try:
-                while queued:
-                    context, tool_call = queued.pop(0)
-                    try:
-                        tool_output = context.run(self._run_tool_call, tool_call)
-                    except BaseException as exc:  # noqa: BLE001 - the step's first failure, raised below
-                        error = exc
-                        break
-                    outputs[tool_output.id] = tool_output
-                    if tool_output.is_final_answer:
-                        saw_final_answer = True
-                    elif self._last_call_executed:
+                if len(ro_prefix) >= 2:
+                    queued = sequential_tail
+                    batch_results, batch_error = self._execute_parallel_read_only_prefix(ro_prefix)
+                    for tool_call, tool_output, item_error in batch_results:
+                        if item_error is not None:
+                            error = item_error
+                            break
+                        if tool_output is None:
+                            continue
+                        outputs[tool_output.id] = tool_output
                         turn.record_completed_tool(
                             tool_name=tool_call.name,
                             arguments=tool_call.arguments,
                             observation=tool_output.observation,
                         )
-                    yield tool_output
-                else:
-                    completed_normally = True
+                        yield tool_output
+                    if error is None and batch_error is not None:
+                        error = batch_error
+                if error is None:
+                    while queued:
+                        context, tool_call = queued.pop(0)
+                        try:
+                            tool_output = context.run(self._run_tool_call, tool_call)
+                        except BaseException as exc:  # noqa: BLE001 - the step's first failure, raised below
+                            error = exc
+                            break
+                        outputs[tool_output.id] = tool_output
+                        if tool_output.is_final_answer:
+                            saw_final_answer = True
+                        elif self._last_call_executed:
+                            turn.record_completed_tool(
+                                tool_name=tool_call.name,
+                                arguments=tool_call.arguments,
+                                observation=tool_output.observation,
+                            )
+                        yield tool_output
+                    else:
+                        completed_normally = True
             finally:
                 recorded_outputs = (
                     outputs if completed_normally
@@ -517,8 +1039,17 @@ You have been provided with these additional arguments, that you can access dire
         agent = self.agent
         available_tools = {**agent.tools, **agent.managed_agents}
         if tool_name not in available_tools:
-            raise AgentToolExecutionError(
-                f"Unknown tool {tool_name}, should be one of: {', '.join(available_tools)}.", agent.logger)
+            sorted_names = sorted(available_tools)
+            shown = sorted_names[:12]
+            suffix = f" (+{len(sorted_names) - 12} more)" if len(sorted_names) > 12 else ""
+            obs = self._build_error_observation(
+                tool_name,
+                error_code=ToolErrorCode.UNKNOWN_TOOL,
+                retryable=False,
+                message=f"Unknown tool '{tool_name}'.",
+                recovery_hint=f"Choose one of the available tools: {', '.join(shown)}{suffix}.",
+            )
+            raise AgentToolExecutionError(obs.render(), agent.logger)
         tool = available_tools[tool_name]
         if isinstance(arguments, dict):
             arguments = {key: agent.state.get(value, value) if isinstance(value, str) else value
@@ -532,10 +1063,24 @@ You have been provided with these additional arguments, that you can access dire
         try:
             validate_tool_arguments(tool, arguments)
         except (ValueError, TypeError) as e:
-            raise AgentToolCallError(str(e), agent.logger) from e
+            obs = self._build_error_observation(
+                tool_name,
+                error_code=ToolErrorCode.INVALID_ARGUMENTS,
+                retryable=True,
+                message=f"{type(e).__name__}: invalid arguments for tool schema.",
+                recovery_hint="Check required argument names and types for this tool and retry.",
+            )
+            raise AgentToolCallError(obs.render(), agent.logger) from e
         except Exception as e:
-            error_msg = f"Error executing tool '{tool_name}' with arguments {str(arguments)}: {type(e).__name__}: {e}"
-            raise AgentToolExecutionError(error_msg, agent.logger) from e
+            error_code, retryable, hint = _classify_tool_error(e, is_managed_agent=is_managed_agent)
+            obs = self._build_error_observation(
+                tool_name,
+                error_code=error_code,
+                retryable=retryable,
+                message=f"{type(e).__name__}: {e}",
+                recovery_hint=hint,
+            )
+            raise AgentToolExecutionError(obs.render(), agent.logger) from e
         try:
             if is_managed_agent:
                 runner = cast(StepExecutor, child)  # not None: an unbound managed call was refused above
@@ -544,13 +1089,15 @@ You have been provided with these additional arguments, that you can access dire
                 return tool(**arguments, sanitize_inputs_outputs=True)
             return tool(arguments, sanitize_inputs_outputs=True)
         except Exception as e:
-            if is_managed_agent:
-                error_msg = (f"Error executing request to team member '{tool_name}' with arguments {str(arguments)}: "
-                             f"{e}\nPlease try again or request to another team member")
-            else:
-                error_msg = (f"Error executing tool '{tool_name}' with arguments {str(arguments)}: "
-                             f"{type(e).__name__}: {e}\nPlease try again or use another tool")
-            raise AgentToolExecutionError(error_msg, agent.logger) from e
+            error_code, retryable, hint = _classify_tool_error(e, is_managed_agent=is_managed_agent)
+            obs = self._build_error_observation(
+                tool_name,
+                error_code=error_code,
+                retryable=retryable,
+                message=f"{type(e).__name__}: {e}",
+                recovery_hint=hint,
+            )
+            raise AgentToolExecutionError(obs.render(), agent.logger) from e
 
     def run_managed(self, task: str, **kwargs) -> str:
         """A delegated specialist's run, framed by its managed-agent task and report templates."""
@@ -591,7 +1138,7 @@ You have been provided with these additional arguments, that you can access dire
         messages.append(ChatMessage(role=MessageRole.USER, content=[{"type": "text", "text": populate_template(
             agent.prompt_templates["final_answer"]["post_messages"], variables={"task": task})}]))
         try:
-            return agent.model.generate(messages)
+            return agent.model.generate(messages, **self._generate_kwargs())
         except Exception as e:
             return ChatMessage(role=MessageRole.ASSISTANT,
                                content=[{"type": "text", "text": f"Error in generating final LLM output: {e}"}])

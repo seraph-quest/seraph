@@ -380,7 +380,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "llm_runtime.py",
-        5723,
+        5759,
         "stream_completion_with_fallback.default_transport",
         "client.stream",
         "canonical_adapter",
@@ -389,7 +389,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "runtime_plugins/step_executor.py",
-        207,
+        705,
         "StepExecutor._step_stream",
         "agent.model.generate",
         "canonical_adapter",
@@ -398,7 +398,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "runtime_plugins/step_executor.py",
-        594,
+        1141,
         "StepExecutor._final_answer_message",
         "agent.model.generate",
         "canonical_adapter",

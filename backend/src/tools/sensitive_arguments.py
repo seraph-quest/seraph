@@ -319,13 +319,15 @@ class SensitiveBinding:
     # ----------------------------------------------------------- sealing
 
     def _placeholder(self, tool: str, path: Path, value: str) -> str:
-        if self._key is None:
-            try:
-                self._key = _derive_key()
-            except Exception as exc:  # no Vault key: nothing sensitive may run
-                raise SensitiveArgumentRefused("sensitive_argument_key_unavailable", tool=tool) from exc
+        with self._lock:
+            if self._key is None:
+                try:
+                    self._key = _derive_key()
+                except Exception as exc:  # no Vault key: nothing sensitive may run
+                    raise SensitiveArgumentRefused("sensitive_argument_key_unavailable", tool=tool) from exc
+            key = self._key
         message = "\0".join((self._principal, tool, json.dumps(list(path), default=str), value)).encode("utf-8")
-        return "[sensitive:" + hmac.new(self._key, message, hashlib.sha256).hexdigest()[:24] + "]"
+        return "[sensitive:" + hmac.new(key, message, hashlib.sha256).hexdigest()[:24] + "]"
 
     def _seal_one(self, pending: _Pending, arguments: Any) -> None:
         tool_obj, name = pending.tool_obj, pending.tool_name
@@ -437,12 +439,18 @@ class SensitiveBinding:
                     # (a workflow step, a nested call): refused rather than exposed above us.
                     raise SensitiveArgumentRefused("sensitive_argument_unsealed", tool=tool_name, path=path)
                 return text
-            origins = self._origins.get(text, set())
-            if (not PLACEHOLDER_PATTERN.fullmatch(text) or text not in self._bound
-                    or (tool_name, json.dumps(list(path), default=str), digest) not in origins):
-                raise SensitiveArgumentRefused("sensitive_argument_placeholder_unbound", tool=tool_name, path=path)
-            values.append(self._bound[text])
-            return self._bound[text]
+            with self._lock:
+                origins = self._origins.get(text)
+                bound_value = self._bound.get(text)
+                if (
+                    not PLACEHOLDER_PATTERN.fullmatch(text)
+                    or bound_value is None
+                    or origins is None
+                    or (tool_name, json.dumps(list(path), default=str), digest) not in origins
+                ):
+                    raise SensitiveArgumentRefused("sensitive_argument_placeholder_unbound", tool=tool_name, path=path)
+            values.append(bound_value)
+            return bound_value
         restored = _map_leaves(invocation, leaf)
         return restored, values
 

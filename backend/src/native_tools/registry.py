@@ -4,9 +4,25 @@ Native tools have static entries here. Workflow metadata remains dynamic and is
 resolved through the workflow manager when requested.
 """
 
+from dataclasses import dataclass
+
 TOOL_NAME_ALIASES: dict[str, str] = {
     "shell_execute": "execute_code",
 }
+
+
+@dataclass(frozen=True)
+class ToolDescriptor:
+    """Typed descriptor for a bundled native tool with fail-closed defaults."""
+
+    name: str
+    description: str
+    policy_modes: tuple[str, ...]
+    execution_boundaries: tuple[str, ...]
+    read_only: bool = False
+    approval_behavior: str | None = None
+    risk_level: str | None = None
+    sensitive_arguments: tuple[str, ...] = ()
 
 
 _EXECUTION_PROFILES: dict[str, dict] = {
@@ -129,6 +145,7 @@ TOOL_METADATA: dict[str, dict] = {
         "description": "Fill a text template with values",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["local_compute"],
+        "read_only": True,
     },
     "view_soul": {
         "description": "View the soul file",
@@ -154,11 +171,13 @@ TOOL_METADATA: dict[str, dict] = {
         "description": "List goals",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["guardian_state_read"],
+        "read_only": True,
     },
     "get_goal_progress": {
         "description": "Get goal progress dashboard",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["guardian_state_read"],
+        "read_only": True,
     },
     "coach_search_records": {
         "description": "Search the user's saved Coach journal records",
@@ -231,16 +250,19 @@ TOOL_METADATA: dict[str, dict] = {
         "description": "Search prior session history for bounded relevant snippets",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["conversation_history_read"],
+        "read_only": True,
     },
     "unfold_context_span": {
         "description": "List folded context spans or losslessly unfold a folded span in the current session",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["conversation_history_read"],
+        "read_only": True,
     },
     "get_scheduled_jobs": {
         "description": "List persisted scheduled jobs and their runtime status",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["automation_state"],
+        "read_only": True,
     },
     "manage_scheduled_job": {
         "description": "Create, update, pause, resume, or delete persisted scheduled jobs",
@@ -418,6 +440,7 @@ TOOL_METADATA: dict[str, dict] = {
         "description": "Load full SKILL.md instructions for an active skill on demand",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["local_compute"],
+        "read_only": True,
     },
     # P2 personal ops and memory tools
     "memory_search": {
@@ -434,31 +457,37 @@ TOOL_METADATA: dict[str, dict] = {
         "description": "List the operator's Gmail connections, label counts, and active read-consent status without contacting Gmail",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["connector_state_read"],
+        "read_only": True,
     },
     "mail_list_messages": {
         "description": "List metadata for locally bound Gmail messages under active read consent without contacting Gmail",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["connector_state_read"],
+        "read_only": True,
     },
     "calendar_list_connections": {
         "description": "List the operator's Google Calendar connections and active read-consent status without contacting Google",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["connector_state_read"],
+        "read_only": True,
     },
     "calendar_list_events": {
         "description": "List metadata for locally bound Google Calendar events under active read consent without contacting Google",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["connector_state_read"],
+        "read_only": True,
     },
     "forgejo_connection_status": {
         "description": "Inspect the operator's Forgejo connection and consent status without contacting Forgejo",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["connector_state_read"],
+        "read_only": True,
     },
     "telegram_status": {
         "description": "Inspect Telegram pairing, consent, transport mode, and recent outbox states",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["connector_state_read"],
+        "read_only": True,
     },
     "telegram_queue_message": {
         "description": "Queue an outbound Telegram message for the paired operator chat (always requires approval)",
@@ -471,33 +500,39 @@ TOOL_METADATA: dict[str, dict] = {
         "description": "List the operator's Guardian routines and current lifecycle states (read-only)",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["routine_state_read"],
+        "read_only": True,
     },
     "source_watch_list": {
         "description": "List the operator's Guardian source watches and latest run status (read-only)",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["routine_state_read"],
+        "read_only": True,
     },
     "governed_schedule_list": {
         "description": "List the operator's governed schedule bindings and latest occurrence status (read-only)",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["schedule_state_read"],
+        "read_only": True,
     },
     # P4 screen artifact and document build read tools
     "screen_artifact_list": {
         "description": "List recent preserved screen capture artifacts without leaking host paths",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["local_state_read"],
+        "read_only": True,
     },
     "document_build_list": {
         "description": "List the signed-in operator's private document build records and states",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["owner_private_read"],
+        "read_only": True,
     },
     # P6 multi-device mesh tools
     "device_mesh_list": {
         "description": "List paired devices, liveness status, platform, and advertised MCP servers (read-only)",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["local_compute"],
+        "read_only": True,
     },
     "node_invoke": {
         "description": "Invoke a configured MCP tool on a specific paired mesh node with exact-digest approval governance",
@@ -515,6 +550,7 @@ TOOL_METADATA: dict[str, dict] = {
         "description": "List pending or approved-unconsumed ActionApprovalCard records for the active operator session",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["approval_state_read"],
+        "read_only": True,
     },
     "execute_approved_action": {
         "description": "Consume an exact operator-approved ActionApprovalCard once and execute with readback receipt",
@@ -545,11 +581,13 @@ TOOL_METADATA: dict[str, dict] = {
         "description": "Search the authenticated operator's owner-scoped Entity Wiki pages (read-only)",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["memory_read"],
+        "read_only": True,
     },
     "wiki_get_page": {
         "description": "Read one owner-scoped Entity Wiki Markdown page with citations and graph edges (read-only)",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["memory_read"],
+        "read_only": True,
     },
     # Trace-to-SKILL.md review draft tool (#1321)
     "propose_skill_draft_from_trace": {
@@ -571,6 +609,85 @@ def get_tool_metadata(tool_name: str) -> dict | None:
         return workflow_manager.get_tool_metadata(tool_name)
     except Exception:
         return None
+
+
+def get_tool_descriptor(tool_name: str) -> ToolDescriptor | None:
+    """Return a typed descriptor for a bundled native tool (fail-closed read_only=False)."""
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        return None
+    canonical = canonical_tool_name(tool_name)
+    metadata = TOOL_METADATA.get(canonical)
+    if metadata is None:
+        return None
+    return ToolDescriptor(
+        name=canonical,
+        description=str(metadata.get("description", "")),
+        policy_modes=tuple(str(item) for item in metadata.get("policy_modes", ())),
+        execution_boundaries=tuple(str(item) for item in metadata.get("execution_boundaries", ())),
+        read_only=metadata.get("read_only") is True,
+        approval_behavior=(
+            str(metadata["approval_behavior"])
+            if metadata.get("approval_behavior") is not None
+            else None
+        ),
+        risk_level=str(metadata["risk_level"]) if metadata.get("risk_level") is not None else None,
+        sensitive_arguments=tuple(str(item) for item in metadata.get("sensitive_arguments", ())),
+    )
+
+
+def _tool_wrapper_blocks_read_only(tool: object) -> bool:
+    """Return True (fail closed) if any layer in a tool wrapper chain disqualifies parallel read-only execution."""
+    current: object | None = tool
+    seen: set[int] = set()
+    max_depth = 12
+    for _ in range(max_depth):
+        if current is None:
+            return False
+        if id(current) in seen:
+            return True
+        seen.add(id(current))
+        name = getattr(current, "name", "")
+        if isinstance(name, str) and name.startswith("mcp_"):
+            return True
+        if getattr(current, "seraph_sensitive_arguments", None):
+            return True
+        if getattr(current, "seraph_source_context", None) is not None:
+            return True
+        if getattr(current, "force_approval", None) is True:
+            return True
+        ro_flag = getattr(current, "seraph_read_only", None)
+        if ro_flag is not None and ro_flag is not True:
+            return True
+        current = getattr(current, "wrapped_tool", None)
+    # Fail closed if the wrapper chain exceeds max_depth.
+    return current is not None
+
+
+def is_tool_read_only(tool_name: str, *, tool: object | None = None) -> bool:
+    """Strictly fail-closed check: True only for verified bundled read-only native tools.
+
+    Unknown tools, workflow tools, MCP tools, sensitive-argument tools, and tools
+    requiring approval always return ``False``. Self-declared ``seraph_read_only=True``
+    on unregistered tools is never trusted.
+    """
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        return False
+    canonical = canonical_tool_name(tool_name)
+    if canonical in {"final_answer", "delegate_task"} or canonical.startswith("mcp_"):
+        return False
+    descriptor = get_tool_descriptor(canonical)
+    if descriptor is None or descriptor.read_only is not True:
+        return False
+    if (
+        descriptor.approval_behavior not in (None, "never")
+        or descriptor.risk_level == "high"
+        or descriptor.policy_modes == ("full",)
+        or descriptor.sensitive_arguments
+    ):
+        return False
+    if tool is not None and _tool_wrapper_blocks_read_only(tool):
+        return False
+    return True
 
 
 def get_all_metadata() -> dict[str, dict]:

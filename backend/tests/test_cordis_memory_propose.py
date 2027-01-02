@@ -41,7 +41,7 @@ from src.memory.control import apply_memory_live_control_action, forget_memory
 from src.memory.repository import _CANONICAL_MEMORY_DELETE_CONTENT, memory_repository
 from src.memory.superiority import MemoryControlForgetMode, _recent_control_receipts
 from src.runtime_plugins import memory_mutations
-from src.runtime_plugins.dispatch import NativeServiceBlocked, NativeServiceDispatcher
+from src.runtime_plugins.dispatch import NativeServiceBlocked
 from src.runtime_plugins.memory_mutations import (
     MEMORY_JOB_KIND,
     RESULT_CHECKPOINT,
@@ -50,13 +50,11 @@ from src.runtime_plugins.memory_mutations import (
     execute_memory_mutation,
     memory_candidate,
 )
-from src.runtime_plugins.native_host import NativeCompositionHost
 from src.runtime_plugins.service_jobs import admit_service_job
 from src.security.trust_contract import PrincipalType
 from src.workflows.job_runtime import DurableJobRepository, _digest as job_digest
 from tests.support.brokers import use_inference_broker
-from tests.test_cordis_memory_mutations import _NoInference
-from tests.test_cordis_services_core import _operator, service_db  # noqa: F401
+from tests.support.native_runtime import _NoInference, native_live_host, operator_session, service_db  # noqa: F401
 
 PROPOSE = "memory.propose"
 APPLY = "memory.applyReviewed"
@@ -68,25 +66,14 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+async def _operator():
+    return await operator_session()
+
+
 @pytest_asyncio.fixture
-async def native_host(service_db):
+async def native_host(native_live_host):
     """In-process ``NativeCompositionHost`` driving the real dispatcher with zero Node subprocess."""
-    jobs = DurableJobRepository()
-    dispatcher = NativeServiceDispatcher(jobs=jobs)
-    calls: list[dict[str, object]] = []
-    original = dispatcher.dispatch
-
-    async def observe(frame, **kwargs):
-        calls.append(json.loads(json.dumps(frame)))
-        return await original(frame, **kwargs)
-
-    dispatcher.dispatch = observe
-    host = NativeCompositionHost(service_dispatch=dispatcher)
-    await host.start()
-    try:
-        yield host, jobs, calls
-    finally:
-        await host.stop()
+    yield native_live_host
 
 
 @contextmanager

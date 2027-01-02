@@ -33,14 +33,17 @@ from src.runtime_plugins.memory_mutations import (MEMORY_JOB_KIND, RESULT_CHECKP
 from src.runtime_plugins.service_jobs import admit_service_job
 from src.workflows.job_runtime import DurableJobRepository, _digest as job_digest
 from tests.support.brokers import use_inference_broker
+from tests.support.native_runtime import _NoInference, native_live_host, operator_session, service_db  # noqa: F401
 from tests.support.sync import within
-from tests.test_cordis_memory_mutations import _NoInference
-from tests.test_cordis_services_core import _operator, live_host, needs_host, service_db  # noqa: F401
 
 APPLY = "memory.applyReviewed"
 SOURCE_CAPABILITY = "workflow.goal-snapshot-to-file"
 REVIEW_TEXT = "The verified kiosk source supports the reviewed route 1064."
 PRIVATE_MARK = "kiosk source supports"
+
+
+async def _operator():
+    return await operator_session()
 
 
 def _now():
@@ -245,10 +248,9 @@ async def test_admission_rechecks_the_reviewed_proposal(service_db, case, reason
 
 # ------------------------------------------------------------------ journeys (real child)
 
-@needs_host
 @pytest.mark.asyncio
-async def test_accept_journey_seals_receipt_and_the_cores_audit_in_one_crossing(live_host, monkeypatch):
-    host, jobs, calls = live_host
+async def test_accept_journey_seals_receipt_and_the_cores_audit_in_one_crossing(native_live_host, monkeypatch):
+    host, jobs, calls = native_live_host
     broker = use_inference_broker(monkeypatch, _NoInference())
     operator = await _operator()
     proposal = await _proposal(operator)
@@ -316,10 +318,9 @@ async def test_accept_journey_seals_receipt_and_the_cores_audit_in_one_crossing(
     assert len(await _review_events(proposal["proposal_id"])) == 1
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_reject_journey_records_the_rejection_at_the_sealed_revision(live_host):
-    host, jobs, calls = live_host
+async def test_reject_journey_records_the_rejection_at_the_sealed_revision(native_live_host):
+    host, jobs, calls = native_live_host
     operator = await _operator()
     proposal = await _proposal(operator)
     value = await execute_memory_mutation(operator=operator, method=APPLY, request=_review(proposal, "reject"),
@@ -335,14 +336,13 @@ async def test_reject_journey_records_the_rejection_at_the_sealed_revision(live_
     assert value["outcome"]["binding_mac"] is None
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_the_core_runs_under_the_writer_lock_on_the_callbacks_one_session(live_host, service_db, monkeypatch):
+async def test_the_core_runs_under_the_writer_lock_on_the_callbacks_one_session(native_live_host, service_db, monkeypatch):
     """The ``*_in_session`` contract: the caller holds SQLite's writer lock and the
     core opens no second session (the #1276 self-lock). The lock is probed from a
     separate connection while the core runs; checkouts are counted for the
     callback's own task."""
-    host, jobs, _ = live_host
+    host, jobs, _ = native_live_host
     operator = await _operator()
     proposal = await _proposal(operator)
     async with get_session() as db:
@@ -387,7 +387,6 @@ async def test_the_core_runs_under_the_writer_lock_on_the_callbacks_one_session(
 
 # ------------------------------------------------------------------ changes after admission
 
-@needs_host
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case,reason", [
     ("preview", "native_memory_proposal_changed"),
@@ -396,9 +395,9 @@ async def test_the_core_runs_under_the_writer_lock_on_the_callbacks_one_session(
     ("goal", "native_memory_stale_goal_revision"),
     ("key", "native_memory_mutation_key_unavailable"),
 ])
-async def test_a_change_after_admission_applies_nothing(live_host, monkeypatch, case, reason):
+async def test_a_change_after_admission_applies_nothing(native_live_host, monkeypatch, case, reason):
     from src.vault import crypto
-    host, jobs, _ = live_host
+    host, jobs, _ = native_live_host
     operator = await _operator()
     proposal = await _proposal(operator)
     real = host.request_service
@@ -433,12 +432,11 @@ async def test_a_change_after_admission_applies_nothing(live_host, monkeypatch, 
     assert await _review_events(proposal["proposal_id"]) == []
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_a_journal_outage_commits_the_recorded_block_and_seals_it(live_host, monkeypatch):
+async def test_a_journal_outage_commits_the_recorded_block_and_seals_it(native_live_host, monkeypatch):
     from src.extensions.capability_execution import CapabilityJournalError
     from src.memory import repository as memory_repository_module
-    host, jobs, _ = live_host
+    host, jobs, _ = native_live_host
     operator = await _operator()
     proposal = await _proposal(operator)
 
@@ -469,11 +467,10 @@ async def test_a_journal_outage_commits_the_recorded_block_and_seals_it(live_hos
     assert retry["replayed"] is True and retry["effect_committed"] is True
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_an_apply_held_while_its_correction_target_is_forgotten_is_refused(live_host, monkeypatch):
+async def test_an_apply_held_while_its_correction_target_is_forgotten_is_refused(native_live_host, monkeypatch):
     from src.memory.control import forget_memory
-    host, jobs, _ = live_host
+    host, jobs, _ = native_live_host
     operator = await _operator()
     proposal = await _proposal(operator)
     async with get_session() as db:
@@ -512,10 +509,9 @@ async def test_an_apply_held_while_its_correction_target_is_forgotten_is_refused
     assert prior.status is MemoryStatus.archived
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_a_root_revoked_after_commit_still_completes_the_committed_review(live_host):
-    host, jobs, _ = live_host
+async def test_a_root_revoked_after_commit_still_completes_the_committed_review(native_live_host):
+    host, jobs, _ = native_live_host
     operator = await _operator()
     proposal = await _proposal(operator)
     real = host.request_service
@@ -532,10 +528,9 @@ async def test_a_root_revoked_after_commit_still_completes_the_committed_review(
     assert value["job"]["status"] == "succeeded" and value["effect_committed"] is True
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_a_readback_mismatch_blocks_completion_and_reports_the_committed_review(live_host):
-    host, jobs, _ = live_host
+async def test_a_readback_mismatch_blocks_completion_and_reports_the_committed_review(native_live_host):
+    host, jobs, _ = native_live_host
     operator = await _operator()
     proposal = await _proposal(operator)
     real = host.request_service

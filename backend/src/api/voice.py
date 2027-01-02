@@ -10,7 +10,7 @@ import math
 import uuid
 from collections.abc import Callable
 from contextlib import aclosing, contextmanager, suppress
-from threading import Event
+from threading import Event, Lock
 from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
@@ -68,6 +68,15 @@ from src.auth.service import (
 from src.conversation.identity import ConversationIdentityError
 from src.db.engine import get_session
 from src.llm_runtime import _finish_request, _register_request, reset_current_llm_request_id, set_current_llm_request_id
+from src.model_fabric.near_attestation_policy import (
+    NearAttestationDenied,
+    StreamVerificationState,
+)
+from src.model_fabric.near_tee import (
+    AttestedStreamEvent,
+    reset_attested_stream_event_callback,
+    set_attested_stream_event_callback,
+)
 from src.model_fabric.own_server_stream_tools import (
     reset_own_server_stream_cancel_event,
     reset_own_server_stream_delta_callback,
@@ -794,22 +803,114 @@ async def websocket_voice(websocket: WebSocket):
             sentence_buffer = ""
             queued_sentences: list[str] = []
             final_result = ""
+            attested_lock = Lock()
+            attested_events: list[AttestedStreamEvent] = []
+            attested_latest: AttestedStreamEvent | None = None
+            attested_terminal: AttestedStreamEvent | None = None
+            attested_closed = False
+
+            def _on_attested_event(event: AttestedStreamEvent) -> None:
+                nonlocal attested_latest, attested_terminal
+                with attested_lock:
+                    if attested_closed:
+                        return
+                    if attested_terminal is not None:
+                        if attested_terminal.verification_state is StreamVerificationState.RECEIPT_FAILED:
+                            return
+                        if event.is_terminal:
+                            attested_events.append(event)
+                            attested_terminal = AttestedStreamEvent(
+                                verification_state=StreamVerificationState.RECEIPT_FAILED,
+                                is_terminal=True,
+                                retract_stream=True,
+                                reason_code="near_attestation_stream_duplicate_terminal",
+                                tcb_status=event.tcb_status,
+                                amber_disclosure=event.amber_disclosure,
+                                completion_id=event.completion_id,
+                            )
+                            attested_latest = attested_terminal
+                        return
+                    attested_events.append(event)
+                    attested_latest = event
+                    if event.is_terminal:
+                        attested_terminal = event
+
+            def _attested_snapshot(
+                *,
+                close: bool = False,
+            ) -> tuple[bool, AttestedStreamEvent | None, AttestedStreamEvent | None]:
+                nonlocal attested_closed
+                with attested_lock:
+                    if close:
+                        attested_closed = True
+                    return bool(attested_events), attested_latest, attested_terminal
+
+            async def _send_attested_retraction(
+                reason_code: str,
+                failed_event: AttestedStreamEvent | None = None,
+                *,
+                had_events: bool = True,
+            ) -> None:
+                nonlocal sentence_buffer
+                sentence_buffer = ""
+                queued_sentences.clear()
+                _drain_tts_queue()
+                if failed_event is not None and failed_event.verification_state is StreamVerificationState.RECEIPT_FAILED:
+                    wire_fields = failed_event.to_wire_fields()
+                else:
+                    wire_fields = {
+                        "verification_state": StreamVerificationState.RECEIPT_FAILED.value,
+                        "retract_stream": True,
+                        "reason_code": reason_code,
+                    }
+                message = (
+                    "NEAR receipt verification failed; streamed output was retracted."
+                    if had_events
+                    else "NEAR attestation denied; no output was sent."
+                )
+                await _send_frame({
+                    "type": "voice.error",
+                    "turn_id": turn_id,
+                    "session_id": session.id if session is not None else session_id,
+                    "code": reason_code,
+                    "message": message,
+                    **wire_fields,
+                })
+                await _send_frame({"type": "voice.status", "state": "idle", "turn_id": turn_id})
 
             async def _on_safe_delta(safe_delta: str) -> None:
                 nonlocal sentence_buffer
                 if not safe_delta or cancel_event.is_set() or auth_revoked.is_set():
                     return
-                await _send_frame({
+                had_attested, latest_ev, terminal_ev = _attested_snapshot()
+                if (
+                    terminal_ev is not None
+                    and terminal_ev.verification_state is not StreamVerificationState.RECEIPT_VERIFIED
+                ):
+                    return
+                delta_frame: dict[str, Any] = {
                     "type": "voice.delta",
                     "turn_id": turn_id,
                     "session_id": session.id,
                     "content": safe_delta,
-                })
-                if speak:
+                }
+                if had_attested and latest_ev is not None:
+                    delta_frame.update(latest_ev.to_wire_fields())
+                await _send_frame(delta_frame)
+                # ADR-042 D4: withhold TTS synthesis until terminal RECEIPT_VERIFIED.
+                if speak and not had_attested:
                     sentence_buffer += safe_delta
                     ready_sentences, sentence_buffer = extract_speakable_sentences(sentence_buffer, flush=False)
                     for sentence in ready_sentences:
                         if cancel_event.is_set() or auth_revoked.is_set():
+                            break
+                        recheck_had, _recheck_latest, recheck_term = _attested_snapshot()
+                        if recheck_had and not (
+                            recheck_term is not None
+                            and recheck_term.verification_state is StreamVerificationState.RECEIPT_VERIFIED
+                            and recheck_term.tts_eligible
+                        ):
+                            sentence_buffer = ""
                             break
                         queued_sentences.append(sentence)
                         await tts_queue.put((tts_epoch, sentence))
@@ -826,6 +927,7 @@ async def websocket_voice(websocket: WebSocket):
             req_token = set_current_llm_request_id(llm_request_id)
             op_token = set_runtime_operator(turn_operator)
             cancel_token = set_own_server_stream_cancel_event(cancel_event)
+            attested_token = set_attested_stream_event_callback(_on_attested_event)
 
             try:
                 if direct:
@@ -844,6 +946,12 @@ async def websocket_voice(websocket: WebSocket):
                                 async for delta in direct_stream:
                                     if cancel_event.is_set() or auth_revoked.is_set():
                                         break
+                                    _had, _latest, terminal_ev = _attested_snapshot()
+                                    if (
+                                        terminal_ev is not None
+                                        and terminal_ev.verification_state is not StreamVerificationState.RECEIPT_VERIFIED
+                                    ):
+                                        continue
                                     streamed_parts.append(delta)
                                     safe_delta, emitted_safe_chars = await redact_secrets_for_streaming_snapshot(
                                         "".join(streamed_parts),
@@ -982,6 +1090,7 @@ async def websocket_voice(websocket: WebSocket):
                     finally:
                         stream_closed.set()
             finally:
+                reset_attested_stream_event_callback(attested_token)
                 reset_own_server_stream_cancel_event(cancel_token)
                 reset_runtime_operator(op_token)
                 reset_current_llm_request_id(req_token)
@@ -995,6 +1104,20 @@ async def websocket_voice(websocket: WebSocket):
                 await _block_turn("voice_barge_in")
                 return
 
+            had_attested, _latest_attested, terminal_attested = _attested_snapshot(close=True)
+            if had_attested and (
+                terminal_attested is None
+                or terminal_attested.verification_state is not StreamVerificationState.RECEIPT_VERIFIED
+            ):
+                reason_code = (
+                    terminal_attested.reason_code
+                    if terminal_attested is not None and terminal_attested.reason_code
+                    else "near_tee_receipt_verification_failed"
+                )
+                await _block_turn(reason_code)
+                await _send_attested_retraction(reason_code, terminal_attested, had_events=True)
+                return
+
             final_result = await redact_secrets_in_text(final_result, fail_closed=True)
             if auth_revoked.is_set():
                 await _block_turn("native_original_root_inactive")
@@ -1005,11 +1128,18 @@ async def websocket_voice(websocket: WebSocket):
 
             if speak:
                 if final_result:
-                    all_final_sentences, _ = extract_speakable_sentences(final_result, flush=True)
-                    for sentence in all_final_sentences[len(queued_sentences):]:
-                        if cancel_event.is_set() or auth_revoked.is_set():
-                            break
-                        await tts_queue.put((tts_epoch, sentence))
+                    recheck_had, _recheck_latest, recheck_term = _attested_snapshot()
+                    tts_allowed = (not recheck_had) or (
+                        recheck_term is not None
+                        and recheck_term.verification_state is StreamVerificationState.RECEIPT_VERIFIED
+                        and recheck_term.tts_eligible
+                    )
+                    if tts_allowed:
+                        all_final_sentences, _ = extract_speakable_sentences(final_result, flush=True)
+                        for sentence in all_final_sentences[len(queued_sentences):]:
+                            if cancel_event.is_set() or auth_revoked.is_set():
+                                break
+                            await tts_queue.put((tts_epoch, sentence))
                 await tts_queue.put(None)
                 if tts_worker_task is not None:
                     await _authorized_with_timeout(tts_worker_task, auth_revoked, timeout=60.0)
@@ -1057,6 +1187,8 @@ async def websocket_voice(websocket: WebSocket):
                 "session_id": session.id,
                 "content": final_result,
             }
+            if terminal_attested is not None:
+                final_frame.update(terminal_attested.to_wire_fields())
             if client_msg_id is not None:
                 final_frame["client_msg_id"] = client_msg_id
             await _send_frame(final_frame)
@@ -1075,6 +1207,15 @@ async def websocket_voice(websocket: WebSocket):
                 await websocket.close(code=4401, reason="session_revoked")
         except asyncio.TimeoutError:
             await _block_turn("agent_turn_timed_out")
+            had_attested, _latest_attested, terminal_attested = _attested_snapshot(close=True)
+            if had_attested:
+                reason_code = (
+                    terminal_attested.reason_code
+                    if terminal_attested is not None and terminal_attested.reason_code
+                    else "agent_turn_timed_out"
+                )
+                await _send_attested_retraction(reason_code, terminal_attested, had_events=True)
+                return
             await _send_frame({
                 "type": "voice.error",
                 "turn_id": turn_id,
@@ -1139,6 +1280,19 @@ async def websocket_voice(websocket: WebSocket):
         except ClarificationRequired as exc:
             if auth_revoked.is_set() or cancel_event.is_set():
                 await _block_turn("native_original_root_inactive" if auth_revoked.is_set() else "voice_barge_in")
+                return
+            had_attested, _latest_attested, terminal_attested = _attested_snapshot(close=True)
+            if had_attested and (
+                terminal_attested is None
+                or terminal_attested.verification_state is not StreamVerificationState.RECEIPT_VERIFIED
+            ):
+                reason_code = (
+                    terminal_attested.reason_code
+                    if terminal_attested is not None and terminal_attested.reason_code
+                    else "near_tee_receipt_verification_failed"
+                )
+                await _block_turn(reason_code)
+                await _send_attested_retraction(reason_code, terminal_attested, had_events=True)
                 return
             rendered = await _scrub_voice_text(exc.render_message(), active_cordis_turn)
             safe_question = await _scrub_voice_text(exc.question, active_cordis_turn)
@@ -1218,6 +1372,16 @@ async def websocket_voice(websocket: WebSocket):
                 })
                 await _send_frame({"type": "voice.status", "state": "idle", "turn_id": turn_id})
         except Exception as exc:
+            had_attested, _latest_attested, terminal_attested = _attested_snapshot(close=True)
+            if had_attested or isinstance(exc, NearAttestationDenied):
+                reason_code = (
+                    terminal_attested.reason_code
+                    if terminal_attested is not None and terminal_attested.reason_code
+                    else getattr(exc, "code", None) or "near_tee_receipt_verification_failed"
+                )
+                await _block_turn(reason_code)
+                await _send_attested_retraction(reason_code, terminal_attested, had_events=had_attested)
+                return
             turn_reason = turn_failure_reason(exc) if active_cordis_turn is not None else None
             await _block_turn(turn_reason or "agent_turn_failed")
             own_fields = None if turn_reason else own_server_failure_fields(exc)

@@ -34,7 +34,7 @@ import hashlib
 import json
 import logging
 
-from .ownership import (DOMAINS, PRESETS_DOMAIN, RECOVERY_EVENT, CompositionBindingError,
+from .ownership import (DOMAINS, NATIVE_OWNER_DOMAINS, PRESETS_DOMAIN, RECOVERY_EVENT, CompositionBindingError,
                         CompositionDependency, _checked_row, composition_writer, inventory,
                         legacy_composition_digest, transition_owner)
 from .trust import COACH_DOMAIN
@@ -209,13 +209,20 @@ def _selected_by_profile(domain: str) -> bool:
 
 
 def _check_dependencies(rows, domain: str, target: str) -> None:
-    """Cordis needs Cordis-owned prerequisites; legacy needs no Cordis-owned dependent."""
+    """Enforce prerequisite/dependent owner invariants across legacy, cordis, and native."""
     entry = next(item for item in _MANIFEST if item.domain == domain)
     if target == "cordis" and any(rows.get(item) is None or rows[item].owner_kind != "cordis"
                                   for item in entry.prerequisites):
         raise CompositionBindingError("composition_prerequisite_not_cordis")
+    if target == "native":
+        if any(rows.get(item) is None or rows[item].owner_kind not in {"native", "cordis"}
+               for item in entry.prerequisites):
+            raise CompositionBindingError("composition_prerequisite_not_native")
+        if any(domain in item.prerequisites and rows.get(item.domain) is not None
+               and rows[item.domain].owner_kind == "cordis" for item in _MANIFEST):
+            raise CompositionBindingError("composition_dependent_cordis_owned")
     if target == "legacy" and any(domain in item.prerequisites and rows.get(item.domain) is not None
-                                  and rows[item.domain].owner_kind == "cordis" for item in _MANIFEST):
+                                  and rows[item.domain].owner_kind in {"cordis", "native"} for item in _MANIFEST):
         raise CompositionBindingError("composition_dependent_cordis_owned")
 
 
@@ -255,20 +262,23 @@ PROOF_GATED_DOMAINS = frozenset({"seraph.scheduler.v1", "seraph.dispatch.v1",
                                  *R1_DOMAINS})  # #1211
 
 
-def _proved_now(host, domain: str, *, target: str = "cordis") -> bool:
+def _proved_now(host, domain: str, *, target: str = "cordis", allow_facade_upgrade: bool = False) -> bool:
     from .ownership import _boot_proved
     digest = _host_digest(host, domain)
-    return digest is not None and _boot_proved(domain, target, digest, host)
+    return digest is not None and _boot_proved(
+        domain, target, digest, host, allow_facade_upgrade=allow_facade_upgrade
+    )
 
 
-async def _step(db, domain, *, owner_kind, epoch, digest, state, host=None):
+async def _step(db, domain, *, owner_kind, epoch, digest, state, host=None, allow_facade_upgrade: bool = False):
     row = (await inventory(db))[domain]
     expected = _checked_row(row)
     await transition_owner(db, runtime_domain=domain, expected=expected, expected_state=row.state, owner_kind=owner_kind,
-                           epoch=epoch, composition_digest=digest, state=state, boot_host=host)
+                           epoch=epoch, composition_digest=digest, state=state, boot_host=host,
+                           allow_facade_upgrade=allow_facade_upgrade)
 
 
-async def _move(db, domain: str, target: str, host) -> None:
+async def _move(db, domain: str, target: str, host, *, allow_facade_upgrade: bool = False) -> None:
     """The fenced forward sequence inside one composition writer transaction."""
     row = (await inventory(db))[domain]
     current = _checked_row(row)
@@ -286,7 +296,8 @@ async def _move(db, domain: str, target: str, host) -> None:
     # Ready only on a boot proof: the fixed legacy digest, or this boot's admitting child.
     if target == "legacy" or _host_digest(host, domain) == target_digest:
         row = (await inventory(db))[domain]
-        await _step(db, domain, owner_kind=target, epoch=row.epoch, digest=target_digest, state="ready", host=host)
+        await _step(db, domain, owner_kind=target, epoch=row.epoch, digest=target_digest, state="ready", host=host,
+                    allow_facade_upgrade=allow_facade_upgrade)
 
 
 async def _audit(db, event_type: str, details: dict, *, actor: str) -> None:
@@ -323,7 +334,7 @@ async def transition_domain(domain: str, target: str, *, host, actor: str, expec
         raise CompositionBindingError(PIN_REFUSED_REASON)
     if domain not in {entry.domain for entry in _MANIFEST} or target not in TARGETS:
         raise CompositionBindingError("composition_cutover_domain_invalid")
-    if target == "native" and domain != COACH_DOMAIN:
+    if target == "native" and domain not in NATIVE_OWNER_DOMAINS:
         raise CompositionBindingError("composition_cutover_domain_invalid")
     if target == "legacy" and await legacy_retired():
         # #1211: after the retirement no transferable domain moves back to the legacy owner. Rollback is a
@@ -335,10 +346,10 @@ async def transition_domain(domain: str, target: str, *, host, actor: str, expec
         # #1210: this boot's host does not compose the plugin, so no boot proof can arrive. The row would
         # stay blocked, also after going back to a profile that selects it.
         raise CompositionBindingError("composition_bundle_not_selected")
-    if domain == COACH_DOMAIN and not _proved_now(host, domain, target=target):
-        raise CompositionBindingError(
-            "native_boot_proof_missing" if target == "native" else "cordis_boot_proof_missing"
-        )
+    if target == "native" and not _proved_now(host, domain, target="native"):
+        raise CompositionBindingError("native_boot_proof_missing")
+    if domain == COACH_DOMAIN and target == "cordis" and not _proved_now(host, domain, target="cordis"):
+        raise CompositionBindingError("cordis_boot_proof_missing")
     _require_owner_lease()
     with legacy_turns.quiesced(domain), lifecycle_fence_marker():
         async with get_session() as db:
@@ -370,18 +381,17 @@ def _is_native_composition_host(host) -> bool:
 
 
 async def migrate_cordis_rows_for_native_host(host) -> list[dict]:
-    """Safely migrate upgraded ``owner_kind == 'cordis'`` rows back to Python on native boot (#1622).
+    """Safely migrate upgraded ``owner_kind == 'cordis'`` rows forward to ``native`` on native boot (#1026).
 
     Walks ``reversed(_MANIFEST)`` (dependents before prerequisites) so dependency
-    ordering is respected, never touches pinned ``seraph-trust`` domains, defers
-    retired workspaces (``PRAGMA user_version >= LEGACY_RETIRED_SCHEMA``) without
-    mutating rows, migrates ``COACH_DOMAIN`` to ``owner_kind == 'native'`` when
-    ``COACH_BUNDLE`` is selected and ``host`` proves it (deferring with
-    ``coach_bundle_not_selected`` or ``native_boot_proof_missing`` otherwise),
-    checks ``_check_dependencies`` on refreshed rows before every move, advances
-    epochs monotonically through ``_move``, and records a
-    ``runtime_composition_native_migration`` audit event per migrated or
-    retired-deferred domain.
+    ordering is respected, never touches pinned ``seraph-trust`` domains, migrates
+    every transferable ``owner_kind == 'cordis'`` row forward at ``epoch + 1`` to
+    ``owner_kind == 'native'`` uniformly (including workspaces at
+    ``PRAGMA user_version >= LEGACY_RETIRED_SCHEMA`` — never regressing back to
+    ``legacy``), checks profile selection for ``COACH_DOMAIN`` and native boot
+    proof for every domain, validates ``_check_dependencies`` on refreshed rows
+    before every move, and records a ``runtime_composition_native_migration``
+    audit event per migrated domain.
     """
     from src.db.engine import get_session
     from src.workspace.lifecycle import lifecycle_fence_marker
@@ -405,107 +415,48 @@ async def migrate_cordis_rows_for_native_host(host) -> list[dict]:
                     async with composition_writer(db):
                         rows = await inventory(db)
                         row = rows.get(entry.domain)
-                        if row is None:
+                        if row is None or row.owner_kind != "cordis":
                             continue
-                        if entry.domain == COACH_DOMAIN:
-                            if row.owner_kind == "cordis" and await _retired_in(db):
-                                details = {
-                                    "runtime_domain": entry.domain,
-                                    "action": "deferred",
-                                    "reason": "legacy_owner_retired_requires_cordis_legacy",
-                                    "owner_kind": row.owner_kind,
-                                    "epoch": row.epoch,
-                                    "state": row.state,
-                                }
-                                await _audit(db, NATIVE_MIGRATION_EVENT, details, actor="runtime")
-                                logger.warning(
-                                    "Native migration for %s deferred: legacy_owner_retired_requires_cordis_legacy",
-                                    entry.domain,
-                                )
-                                receipts.append({
-                                    "runtime_domain": entry.domain,
-                                    "action": "deferred",
-                                    "reason": "legacy_owner_retired_requires_cordis_legacy",
-                                })
-                                continue
-                            if not _selected_by_profile(entry.domain):
-                                if row.owner_kind == "cordis":
-                                    logger.warning(
-                                        "Native migration for %s deferred: coach_bundle_not_selected",
-                                        entry.domain,
-                                    )
-                                    receipts.append({
-                                        "runtime_domain": entry.domain,
-                                        "action": "deferred",
-                                        "reason": "coach_bundle_not_selected",
-                                    })
-                                continue
-                            if not _proved_now(host, entry.domain, target="native"):
-                                logger.warning(
-                                    "Native migration for %s deferred: native_boot_proof_missing",
-                                    entry.domain,
-                                )
-                                receipts.append({
-                                    "runtime_domain": entry.domain,
-                                    "action": "deferred",
-                                    "reason": "native_boot_proof_missing",
-                                })
-                                continue
-                            target_digest = _host_digest(host, entry.domain)
-                            if (row.owner_kind, row.composition_digest, row.state) == ("native", target_digest, "ready"):
-                                continue
-                            prior = _checked_row(row).payload() | {"state": row.state}
-                            await _move(db, entry.domain, "native", host)
-                            current = (await inventory(db))[entry.domain]
-                            details = {
-                                "runtime_domain": entry.domain,
-                                "prior": prior,
-                                "target": "native",
-                                "reason": "adr026_d3_native_host_migration",
-                                "owner_kind": current.owner_kind,
-                                "epoch": current.epoch,
-                                "state": current.state,
-                            }
-                            await _audit(db, NATIVE_MIGRATION_EVENT, details, actor="runtime")
-                            receipts.append({**details, "action": "migrated_to_native"})
-                            continue
-                        if row.owner_kind != "cordis":
-                            continue
-                        if await _retired_in(db):
-                            details = {
-                                "runtime_domain": entry.domain,
-                                "action": "deferred",
-                                "reason": "legacy_owner_retired_requires_cordis_legacy",
-                                "owner_kind": row.owner_kind,
-                                "epoch": row.epoch,
-                                "state": row.state,
-                            }
-                            await _audit(db, NATIVE_MIGRATION_EVENT, details, actor="runtime")
+                        if entry.domain == COACH_DOMAIN and not _selected_by_profile(entry.domain):
                             logger.warning(
-                                "Native migration for %s deferred: legacy_owner_retired_requires_cordis_legacy",
+                                "Native migration for %s deferred: coach_bundle_not_selected",
                                 entry.domain,
                             )
                             receipts.append({
                                 "runtime_domain": entry.domain,
                                 "action": "deferred",
-                                "reason": "legacy_owner_retired_requires_cordis_legacy",
+                                "reason": "coach_bundle_not_selected",
                             })
                             continue
-                        _check_dependencies(rows, entry.domain, "legacy")
+                        allow_facade_upgrade = entry.domain in FACADE_CUTOVER_DOMAINS
+                        if not _proved_now(host, entry.domain, target="native",
+                                           allow_facade_upgrade=allow_facade_upgrade):
+                            logger.warning(
+                                "Native migration for %s deferred: native_boot_proof_missing",
+                                entry.domain,
+                            )
+                            receipts.append({
+                                "runtime_domain": entry.domain,
+                                "action": "deferred",
+                                "reason": "native_boot_proof_missing",
+                            })
+                            continue
+                        _check_dependencies(rows, entry.domain, "native")
                         prior = _checked_row(row).payload() | {"state": row.state}
-                        await _move(db, entry.domain, "legacy", host)
+                        await _move(db, entry.domain, "native", host,
+                                    allow_facade_upgrade=allow_facade_upgrade)
                         current = (await inventory(db))[entry.domain]
                         details = {
                             "runtime_domain": entry.domain,
                             "prior": prior,
-                            "target": "legacy",
+                            "target": "native",
                             "reason": "adr026_d3_native_host_migration",
                             "owner_kind": current.owner_kind,
                             "epoch": current.epoch,
                             "state": current.state,
                         }
                         await _audit(db, NATIVE_MIGRATION_EVENT, details, actor="runtime")
-                        receipts.append({**details, "action": "migrated_to_native_python"})
+                        receipts.append({**details, "action": "migrated_to_native"})
         except CompositionBindingError as exc:
             logger.warning("Native migration for %s deferred: %s", entry.domain, exc.reason_code)
             receipts.append({"runtime_domain": entry.domain, "action": "deferred", "reason": exc.reason_code})
@@ -520,10 +471,11 @@ async def run_boot_cutover(host) -> list[dict]:
     to that build's digest at a higher epoch, so status and turn bindings never
     name a stale composition.
 
-    Under the ADR-026 D3 native Python + Rust host (#1622), Node.js Cordis is
+    Under the ADR-026 D3 native Python + Rust host (#1026), Node.js Cordis is
     retired off the default boot path, so boot keeps Python-owned domains ready
-    and safely migrates any upgraded ``owner_kind == 'cordis'`` rows back to
-    Python-owned rows at a strictly higher epoch.
+    and migrates any upgraded ``owner_kind == 'cordis'`` rows forward to
+    ``owner_kind == 'native'`` at a strictly higher epoch (including
+    ``LEGACY_RETIRED_SCHEMA`` workspaces, never regressing to ``legacy``).
     """
     if _is_native_composition_host(host):
         return await migrate_cordis_rows_for_native_host(host)
@@ -711,7 +663,8 @@ async def prepare_legacy_retirement(backup, host) -> dict:
         if await _retired_in(db):
             return {"state": "retired", "backup_path": await _last_retirement_backup(db)}
         if _is_native_composition_host(host):
-            # ADR-026 D3 (#1622): Node Cordis is retired off the default path; keep Python-owned domains active.
+            # ADR-026 D3 (#1026): Node Cordis is retired off the default path; legacy retirement is deferred
+            # while upgraded cordis rows migrate forward to owner_kind='native'.
             return {"state": "deferred", "reason": "native_python_rust_host_active"}
         if not runtime_workspace_owner_held():
             # A backup and a one-way schema change need the owner lease (the managed entry, production).

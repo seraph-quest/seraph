@@ -383,24 +383,31 @@ def default_native_service_specs(bundles: Sequence[str] | None = None) -> tuple[
 
 
 def _discover_reviewed_connectors_profile() -> tuple[dict[str, Any] | None, Path | None]:
-    """Read connector manifest pins from the relocated ``backend/src/runtime_plugins/profile.json``.
+    """Read and strictly validate ``backend/src/runtime_plugins/profile.json``.
 
     Never imports ``composition.PACKAGE_ROOT`` or requires Node.js / ``runtime/cordis/dist``.
-    Absence is non-fatal in native mode so ``runtime/cordis`` can be retired cleanly.
+    Absence is non-fatal in native mode so ``runtime/cordis`` can be retired cleanly;
+    a present symlink, unreadable file, invalid JSON, or invalid profile fails closed.
     """
+    from .composition import CompositionBlocked, validate_profile
+    from .protocol import ProtocolError, decode_json
+
     profile_root = Path(__file__).resolve().parent
     profile_path = profile_root / "profile.json"
-    if not profile_path.is_file():
+    if not profile_path.exists() and not profile_path.is_symlink():
         return None, None
     try:
-        raw = json.loads(profile_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None, None
-    if not isinstance(raw, dict):
-        return None, None
+        if profile_path.resolve(strict=True) != profile_path or not profile_path.is_file():
+            raise NativeCompositionError("native_profile_invalid", "profile.json must be a regular non-symlink file")
+        manifest_root = profile_root.parent
+        validated = validate_profile(decode_json(profile_path.read_bytes()), root=manifest_root)
+    except NativeCompositionError:
+        raise
+    except (OSError, ProtocolError, CompositionBlocked, ValueError, TypeError, KeyError) as exc:
+        raise NativeCompositionError("native_profile_invalid", f"Invalid native profile.json: {exc}") from exc
     # Return backend/src (not backend/src/runtime_plugins) so connector_facts()
     # resolves relocated manifests at ``connectors/<id>.json`` under backend/src.
-    return raw, profile_root.parent
+    return validated, manifest_root
 
 
 def build_native_composition(
@@ -429,11 +436,19 @@ def build_native_composition(
         else default_native_service_specs(bundles=resolved_bundles)
     )
     reviewed_profile, root = _discover_reviewed_connectors_profile()
+    if reviewed_profile is not None:
+        from .composition import CompositionBlocked, validate_profile
+        from .protocol import ProtocolError
+
+        manifest_root = root if root is not None else Path(__file__).resolve().parents[1]
+        try:
+            reviewed_profile = validate_profile(reviewed_profile, root=manifest_root)
+        except (OSError, ProtocolError, CompositionBlocked, ValueError, TypeError, KeyError) as exc:
+            raise NativeCompositionError("native_profile_invalid", f"Invalid native profile: {exc}") from exc
     profile_plugins = list(reviewed_profile.get("plugins") or ()) if isinstance(reviewed_profile, dict) else []
     profile_configs = {
-        item["id"]: item.get("config") or {}
+        item["id"]: item["config"]
         for item in profile_plugins
-        if isinstance(item, dict) and isinstance(item.get("id"), str)
     }
 
     topological_order = validate_service_dag(resolved_services)

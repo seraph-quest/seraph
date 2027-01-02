@@ -260,6 +260,8 @@ def reviewed_connector_pins(root: Path | None = None) -> Mapping[str, str]:
         profile_path = root / "profile.json"
         manifest_root = root
     try:
+        if profile_path.resolve(strict=True) != profile_path or not profile_path.is_file():
+            return MappingProxyType({})
         profile = composition.validate_profile(decode_json(profile_path.read_bytes()), root=manifest_root)
         spec = next((item for item in profile["plugins"] if item.get("id") == composition.CONNECTORS_PLUGIN), None)
         providers = {} if spec is None else dict(spec["config"]["providers"])

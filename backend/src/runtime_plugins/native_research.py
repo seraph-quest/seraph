@@ -26,7 +26,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import StrEnum
 import hashlib
-import json
 from typing import Any
 
 from src.guardian.source_watch import SourceWatchError, normalize_source_text
@@ -36,6 +35,7 @@ from .contracts import blocked, succeeded, validate_request, validate_result
 from .dispatch import CalledServiceInvocation, NativeServiceBlocked, _canonical
 from .native_feed import FeedRejected, feed_text
 from .ownership import RuntimeCompositionBinding
+from .protocol import ProtocolError, decode_json
 from .research_dispatch import SOURCE_REJECTIONS
 
 MAX_NORMALIZED_BYTES = 65_536
@@ -100,23 +100,15 @@ _FORMAT_HANDLERS: Mapping[FormatProvider, Callable[[str], str]] = {
 
 
 def _strict_json_object(content: str) -> dict[str, Any] | None:
-    def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate key")
-            result[key] = value
-        return result
-
     try:
-        parsed = json.loads(content, object_pairs_hook=_no_duplicates)
-    except (ValueError, TypeError):
+        parsed = decode_json(content.encode("utf-8", errors="strict"))
+    except (ProtocolError, UnicodeError, ValueError, TypeError, RecursionError):
         return None
     return parsed if type(parsed) is dict else None
 
 
-def _is_safe_int(value: Any) -> bool:
-    return type(value) is int and abs(value) <= (2**53 - 1)
+def _is_valid_source_slot(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= (MAX_SOURCES_PER_REQUEST - 1)
 
 
 def _split_evidence_chunks(text: str) -> list[str]:
@@ -172,7 +164,7 @@ def _parse_extraction_request(content: str) -> dict[str, Any] | None:
             or set(item) != _EXTRACTION_SOURCE_KEYS
             or type(item.get("artifact_ref")) is not str
             or type(item.get("acquisition_receipt_ref")) is not str
-            or not _is_safe_int(item.get("source_slot"))
+            or not _is_valid_source_slot(item.get("source_slot"))
         ):
             return None
     return value
@@ -186,7 +178,7 @@ def _parse_raw_envelope(content: str) -> dict[str, Any] | None:
         or value.get("schema_version") != 1
         or type(value.get("body")) is not str
         or type(value.get("media_type")) is not str
-        or not _is_safe_int(value.get("source_slot"))
+        or not _is_valid_source_slot(value.get("source_slot"))
     ):
         return None
     return value
@@ -206,18 +198,24 @@ def bind_active_host(host: Any) -> Iterator[None]:
 
 
 def _active_host() -> Any | None:
+    """Return the bound ``NativeCompositionHost`` for the current call, else ``None``."""
+    from .native_host import NativeCompositionHost
+
     scoped = _ACTIVE_HOST.get()
-    if scoped is not None:
-        return scoped
-    from .bridge import cordis_host, select_composition_host
-
-    return select_composition_host(override=cordis_host)
+    return scoped if type(scoped) is NativeCompositionHost else None
 
 
-def _active_reviewed_composition() -> Any | None:
-    """Resolve the active composition host's reviewed snapshot without starting anything."""
-    host = _active_host()
-    return getattr(host, "reviewed", None)
+def is_native_research_bound() -> bool:
+    """True only when invoked in-process under an active ``NativeCompositionHost``."""
+    return _active_host() is not None
+
+
+def _unbound_reason(method: str) -> str:
+    return (
+        "native_research_plan_not_bound"
+        if method == "research.buildPlan"
+        else "native_research_execution_not_bound"
+    )
 
 
 def _profile_spec(reviewed: Any, plugin_id: str) -> dict[str, Any] | None:
@@ -249,11 +247,16 @@ def _source_config_and_digest(reviewed: Any) -> tuple[dict[str, str], str, str] 
 
 
 def _validate_host_composition(called_scope: CalledServiceInvocation) -> Any:
-    """Ensure the active reviewed snapshot matches the exact digests bound to the invocation."""
-    reviewed = _active_reviewed_composition()
+    """Ensure the invoking native host is live and matches the exact bound digests."""
+    host = _active_host()
+    if host is None:
+        raise NativeServiceBlocked(_unbound_reason(called_scope.method))
+    reviewed = getattr(host, "reviewed", None)
     witness = called_scope.original.witness
     if (
-        reviewed is None
+        not getattr(host, "admitting", False)
+        or getattr(host, "boot_nonce", None) != called_scope.host_boot_nonce
+        or reviewed is None
         or getattr(reviewed, "package_digest", None) != witness.get("package_digest")
         or getattr(reviewed, "composition_digest", None) != witness.get("host_composition_digest")
     ):
@@ -276,8 +279,9 @@ async def _call_child(
 ) -> dict[str, Any]:
     """Forward one bounded callback through ``NativeServiceDispatcher.dispatch``."""
     host = _active_host()
-    if host is not None and (
-        not getattr(host, "admitting", False)
+    if (
+        host is None
+        or not getattr(host, "admitting", False)
         or getattr(host, "boot_nonce", None) != parent_scope.host_boot_nonce
     ):
         return blocked("native_original_host_changed")
@@ -649,4 +653,5 @@ __all__ = [
     "SOURCE_EXTRACTION_PLUGIN",
     "bind_active_host",
     "dispatch_native_research",
+    "is_native_research_bound",
 ]

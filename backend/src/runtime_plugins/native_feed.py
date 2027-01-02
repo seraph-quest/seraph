@@ -45,7 +45,7 @@ _PREDEFINED_ENTITIES: dict[str, str] = {
     "apos": "'",
 }
 
-_XHTML_SKIPPED = frozenset({"script", "style"})
+_XHTML_SKIPPED = frozenset({"script", "style", "noscript"})
 _XHTML_BLOCKS = frozenset({
     "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "br", "tr", "td", "th",
     "section", "article", "blockquote", "pre", "ul", "ol", "table", "dt", "dd",
@@ -77,6 +77,7 @@ class FeedElement:
     attributes: dict[str, str] = field(default_factory=dict)
     children: list[FeedElement] = field(default_factory=list)
     text: str = ""
+    byte_count: int = 0
     parts: list[str | FeedElement] = field(default_factory=list)
 
 
@@ -136,11 +137,15 @@ def parse_xml(source: str) -> FeedElement:
     # At most one UTF-8 BOM may precede the declaration; a second BOM stays malformed.
     if source.startswith("\ufeff"):
         source = source[1:]
-    if len(source.encode("utf-8")) > MAX_FEED_INPUT_BYTES:
+    # Check character count before validating codepoints so lone surrogates never
+    # raise UnicodeEncodeError and oversized strings are rejected before iterating.
+    if len(source) > MAX_FEED_INPUT_BYTES:
         raise FeedRejected(FeedRejectionReason.OVERSIZE)
     for char in source:
         if not _is_xml_char(ord(char)):
             raise FeedRejected(FeedRejectionReason.MALFORMED)
+    if len(source.encode("utf-8")) > MAX_FEED_INPUT_BYTES:
+        raise FeedRejected(FeedRejectionReason.OVERSIZE)
 
     offset = 0
     elements = 0
@@ -160,10 +165,11 @@ def parse_xml(source: str) -> FeedElement:
     def _append(text: str) -> None:
         if stack:
             current = stack[-1]
+            current.byte_count += len(text.encode("utf-8"))
+            if current.byte_count > MAX_FEED_INPUT_BYTES:
+                raise FeedRejected(FeedRejectionReason.OVERSIZE)
             current.text += text
             current.parts.append(text)
-            if len(current.text.encode("utf-8")) > MAX_FEED_INPUT_BYTES:
-                raise FeedRejected(FeedRejectionReason.OVERSIZE)
         elif _NON_XML_SPACE_RE.search(text) is not None:
             raise FeedRejected(FeedRejectionReason.MALFORMED)
 

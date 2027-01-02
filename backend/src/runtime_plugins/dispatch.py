@@ -494,8 +494,15 @@ class NativeServiceDispatcher:
                 # Cordis-owned facade without this boot's activation (#1024), blocks typed.
                 return blocked(unavailable)
             if method in RESEARCH_METHODS:
-                # #1026: native deterministic owners for research planning/execution and extraction.
-                from .native_research import dispatch_native_research
+                # #1026: native deterministic owners run only under an active NativeCompositionHost;
+                # cordis_legacy RPC callbacks never enter this path.
+                from .native_research import dispatch_native_research, is_native_research_bound
+                if not is_native_research_bound():
+                    return blocked(
+                        "native_research_plan_not_bound"
+                        if method == "research.buildPlan"
+                        else "native_research_execution_not_bound"
+                    )
                 return await dispatch_native_research(self, frame, payload, called_scope)
             if scope.binding.native_branch == "base" and method in MEMORY_MUTATION_METHODS:
                 # #1064: operator-admitted memory mutations have their own owner.

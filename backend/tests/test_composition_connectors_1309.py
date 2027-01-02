@@ -31,8 +31,8 @@ from src.runtime_plugins.connectors_seam import DOMAIN, available, connectors_se
 from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS, cutover_manifest
 from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, CONNECTORS_DOMAIN, DOMAIN_PROVIDERS,
                                            OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS)
-from src.runtime_plugins.profiles import (PROFILES, CompositionProfileInvalid, Profile, compose_profile,
-                                          composed_connectors, connector_row_id, recovery_text,
+from src.runtime_plugins.profiles import (PROFILES, REVIEWED_PROFILE_PATH, CompositionProfileInvalid, Profile,
+                                          compose_profile, composed_connectors, connector_row_id, recovery_text,
                                           reviewed_connector_pins)
 from src.runtime_plugins.protocol import ProtocolError, decode_json
 from src.runtime_plugins.trust import COACH_DOMAIN, DOMAIN_BUNDLES, is_pinned_domain
@@ -45,7 +45,7 @@ pytestmark = pytest.mark.usefixtures("deny_sockets")
 
 
 def _reviewed_profile() -> dict:
-    return decode_json((PACKAGE_ROOT / "profile.json").read_bytes())
+    return decode_json(REVIEWED_PROFILE_PATH.read_bytes())
 
 
 def _with_providers(providers) -> dict:
@@ -246,7 +246,8 @@ def test_a_row_for_a_reviewed_connector_the_profile_composes_turns_it_on_or_off(
     profile = _with_providers({"test_connector": _digest(package)})
     assert validate_profile(profile, root=package)
     (package / "profile.json").write_text(json.dumps(profile))
-    monkeypatch.setattr("src.runtime_plugins.composition.PACKAGE_ROOT", package)
+    monkeypatch.setattr("src.runtime_plugins.profiles.REVIEWED_PROFILE_PATH", package / "profile.json")
+    monkeypatch.setattr("src.runtime_plugins.profiles.REVIEWED_CONNECTOR_ROOT", package)
     assert reviewed_connector_pins() == {"test_connector": _digest(package)}
     row_id = connector_row_id("test_connector")
     composed = _operator([{"id": row_id, "value": True}])
@@ -266,7 +267,8 @@ def test_composed_connectors_reads_the_booted_composition_not_the_file_again(pac
     # S1 review note: rows are judged against the booted, validated profile.
     profile = _with_providers({"test_connector": _digest(package)})
     (package / "profile.json").write_text(json.dumps(profile))
-    monkeypatch.setattr("src.runtime_plugins.composition.PACKAGE_ROOT", package)
+    monkeypatch.setattr("src.runtime_plugins.profiles.REVIEWED_PROFILE_PATH", package / "profile.json")
+    monkeypatch.setattr("src.runtime_plugins.profiles.REVIEWED_CONNECTOR_ROOT", package)
     assert composed_connectors() == frozenset()  # nothing booted yet: none (fail closed)
     composed = _operator([])
     monkeypatch.setattr("src.runtime_plugins.profiles._booted", composed)
@@ -281,7 +283,8 @@ def test_a_profile_whose_pinned_manifest_changed_pins_no_connector(package, monk
     # The pins come from a validated profile: a changed manifest pins nothing, so its row is refused.
     profile = _with_providers({"test_connector": "0" * 64})
     (package / "profile.json").write_text(json.dumps(profile))
-    monkeypatch.setattr("src.runtime_plugins.composition.PACKAGE_ROOT", package)
+    monkeypatch.setattr("src.runtime_plugins.profiles.REVIEWED_PROFILE_PATH", package / "profile.json")
+    monkeypatch.setattr("src.runtime_plugins.profiles.REVIEWED_CONNECTOR_ROOT", package)
     assert reviewed_connector_pins() == {}
     row_id = connector_row_id("test_connector")
     with pytest.raises(CompositionProfileInvalid) as caught:
@@ -303,7 +306,8 @@ def test_a_row_for_a_reviewed_connector_the_profile_does_not_compose_is_refused(
 
 
 def test_an_unreadable_profile_composes_no_connector(tmp_path, monkeypatch):
-    monkeypatch.setattr("src.runtime_plugins.composition.PACKAGE_ROOT", tmp_path)
+    monkeypatch.setattr("src.runtime_plugins.profiles.REVIEWED_PROFILE_PATH", tmp_path / "profile.json")
+    monkeypatch.setattr("src.runtime_plugins.profiles.REVIEWED_CONNECTOR_ROOT", tmp_path)
     assert reviewed_connector_pins() == {}
     (tmp_path / "profile.json").write_text("{not json")
     assert reviewed_connector_pins() == {}

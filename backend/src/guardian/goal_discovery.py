@@ -32,12 +32,12 @@ from src.guardian.discovery_search import DiscoverySearch, DiscoverySearchBlocke
 # Media types Python admits for Cordis source extraction (#1008).
 SOURCE_MEDIA_TYPES = ("text/plain", "text/html", "application/rss+xml", "application/atom+xml",
                       "application/xml", "text/xml")
-RESEARCH_RECOVERY = ("Goal-discovery planning and source extraction require the explicit "
-    "SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy opt-in with a built runtime/cordis "
-    "(npm ci --prefix runtime/cordis --ignore-scripts and './manage.sh -e dev cordis build', "
-    "then restart the backend) until native Python research owners are bound. Restarting "
-    "on default SERAPH_RUNTIME_COMPOSITION_MODE=native will keep research.* methods blocked; "
-    "the original occurrence is never replayed and a new occurrence is admitted on the next eligible day.")
+RESEARCH_RECOVERY = ("Goal-discovery planning and source extraction run on Seraph's native "
+    "composition host (SERAPH_RUNTIME_COMPOSITION_MODE=native). Ensure the native runtime is "
+    "ready and that backend/src/runtime_plugins/profile.json composes seraph.research.v1, "
+    "seraph.goal-plan.v1, seraph.guardian-research.v1, and seraph.source-extraction.v1, "
+    "then restart the backend. The original occurrence is never replayed and a new occurrence "
+    "is admitted on the next eligible day.")
 
 
 RECOVERY_BY_REASON = {
@@ -902,13 +902,13 @@ class GoalDiscoveryService:
 
 def research_runtime_state(host):
     """Live operator projection of the composed research roles; no fallback."""
+    from src.runtime_plugins.native_host import CompositionHostKind
     required = {"seraph.research.v1": "research_service_unavailable",
         "seraph.goal-plan.v1": "research_plan_provider_unavailable",
         "seraph.guardian-research.v1": "research_consumer_unavailable",
         "seraph.source-extraction.v1": "source_extraction_provider_unavailable"}
     if not host.admitting or host.reviewed is None:
         from src.runtime_plugins.bridge import cordis_recovery
-        from src.runtime_plugins.native_host import CompositionHostKind
         # Name the host's own reason and its exact fix (Node, build or restart).
         if host.state in {"blocked", "cleanup_unknown"} and host.reason:
             recovery = (
@@ -919,6 +919,17 @@ def research_runtime_state(host):
             return {"state": "blocked", "reason": host.reason, "recovery": recovery}
         return {"state": "blocked", "reason": "research_runtime_unavailable", "recovery": RESEARCH_RECOVERY}
     ready = {plugin.get("id") for plugin in getattr(host, "_plugins", ()) if plugin.get("state") == "ready"}
+    if getattr(host, "host_mode", None) == CompositionHostKind.NATIVE_PYTHON_RUST.value:
+        composed_roles = {
+            spec.get("id")
+            for spec in (host.reviewed.profile.get("plugins") or ())
+            if isinstance(spec, dict)
+        }
+        for role in ("seraph.goal-plan.v1", "seraph.guardian-research.v1"):
+            if role in composed_roles and "seraph.research.v1" in ready:
+                ready.add(role)
+        if "seraph.source-extraction.v1" not in composed_roles:
+            ready.discard("seraph.source-extraction.v1")
     missing = [reason for identifier, reason in required.items() if identifier not in ready]
     if missing:
         return {"state": "blocked", "reason": missing[0], "recovery": RESEARCH_RECOVERY}

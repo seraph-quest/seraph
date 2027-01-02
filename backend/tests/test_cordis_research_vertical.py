@@ -12,14 +12,15 @@ from __future__ import annotations
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
+import inspect
 import json
+from pathlib import Path
 import socket
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
-from tests.cordis_research import needs_cordis, package_variant, research_host
 from tests.support.db import park_query_until_cancelled
 from tests.near_tee_support import prepare_near_tee_vertical
 from tests.test_inference_accounting import accounting_db  # noqa: F401
@@ -27,7 +28,60 @@ from tests.test_research_native_vertical import ResponseBytes, real_auth  # noqa
 from src.auth.middleware import OperatorAuthMiddleware
 from src.workflows.job_runtime import DurableJobRepository
 
-pytestmark = [needs_cordis, pytest.mark.asyncio]
+pytestmark = [pytest.mark.asyncio]
+
+
+async def _seed_composition_inventory():
+    from src.db.engine import get_session
+    from src.runtime_plugins.ownership import seed_legacy_inventory_sync
+
+    async with get_session() as db:
+        await db.run_sync(lambda session: seed_legacy_inventory_sync(session.connection()))
+
+
+def _profile_variant(mutate):
+    profile_path = Path(__file__).resolve().parents[1] / "src/runtime_plugins/profile.json"
+    profile = json.loads(profile_path.read_text(encoding="utf-8"))
+    mutate(profile)
+    return profile
+
+
+@asynccontextmanager
+async def research_host(jobs, *, profile_override=None, observe=None):
+    """Start one native composition host whose callbacks reach the canonical Python owner."""
+    from src.runtime_plugins import native_host as native_host_mod
+    from src.runtime_plugins.dispatch import RESEARCH_METHODS, NativeServiceDispatcher
+    from src.runtime_plugins.native_host import NativeCompositionHost
+
+    await _seed_composition_inventory()
+    dispatcher = NativeServiceDispatcher(jobs=jobs)
+    if observe is not None:
+        original = dispatcher.dispatch
+
+        async def observed(frame, **kwargs):
+            if frame.get("method") not in RESEARCH_METHODS:
+                pending = observe(frame)
+                if inspect.isawaitable(pending):
+                    await pending
+            return await original(frame, **kwargs)
+
+        dispatcher.dispatch = observed
+    host = NativeCompositionHost(service_dispatch=dispatcher)
+    original_discover = native_host_mod._discover_reviewed_connectors_profile
+    try:
+        if profile_override is not None:
+            connector_root = Path(__file__).resolve().parents[1] / "src"
+            native_host_mod._discover_reviewed_connectors_profile = lambda: (profile_override, connector_root)
+        try:
+            snapshot = await host.start()
+            assert snapshot["state"] == "ready", snapshot
+        finally:
+            if profile_override is not None:
+                native_host_mod._discover_reviewed_connectors_profile = original_discover
+        yield host
+    finally:
+        await host.stop()
+        assert host.snapshot()["cleanup"]["process_reaped"] is True
 
 HTML = b"<html><head><style>p{}</style></head><body><h1>Release 2</h1><p>Shipped &amp; dated.</p><script>x()</script></body></html>"
 RSS = (b'<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Release feed</title>'
@@ -109,7 +163,7 @@ def research_gateway(fixture):
 
 
 @asynccontextmanager
-async def discovery(accounting_db, monkeypatch, fixture, *, package_root=None, hooks=None):  # noqa: F811
+async def discovery(accounting_db, monkeypatch, fixture, *, profile_override=None, hooks=None):  # noqa: F811
     from config.settings import settings
     from src.api import auth, goals, model_fabric_settings
     from src.guardian.discovery_search import DiscoverySearch
@@ -143,7 +197,7 @@ async def discovery(accounting_db, monkeypatch, fixture, *, package_root=None, h
         assert host in {"html.duckduckgo.com", "example.com"} and port == 443
         return ["93.184.216.34"]
     transport = PublicBoundary()
-    async with research_host(jobs, package_root=package_root, observe=hooks or fixture.observe) as host:
+    async with research_host(jobs, profile_override=profile_override, observe=hooks or fixture.observe) as host:
         service = GoalDiscoveryService(jobs=jobs, search=DiscoverySearch(resolver=resolver, transport=transport),
                                        resolver=resolver, transport=transport, cordis=host)
         monkeypatch.setattr("src.guardian.goal_discovery.goal_discovery_service", service)
@@ -323,10 +377,10 @@ def _html_as_plain_text(profile):
     spec["config"] = {"formats": {"text/html": "plain-text"}}
 
 
-async def test_profile_replacement_needs_no_consumer_edit(accounting_db, real_auth, monkeypatch, tmp_path):  # noqa: F811
-    variant = package_variant(tmp_path / "variant", _html_as_plain_text)
+async def test_profile_replacement_needs_no_consumer_edit(accounting_db, real_auth, monkeypatch):  # noqa: F811
+    variant = _profile_variant(_html_as_plain_text)
     fixture = Fixture(FORMATS["html"])
-    async with discovery(accounting_db, monkeypatch, fixture, package_root=variant) as env:
+    async with discovery(accounting_db, monkeypatch, fixture, profile_override=variant) as env:
         # By id, as ``_html_as_plain_text`` selects it: #1208 appended plugins after it in the profile.
         source = next(spec for spec in env["host"].reviewed.profile["plugins"] if spec["id"] == "seraph.source-extraction.v1")
         assert source["config"] == {"formats": {"text/html": "plain-text"}}
@@ -341,13 +395,13 @@ async def test_profile_replacement_needs_no_consumer_edit(accounting_db, real_au
         assert pins["source_provider_digest"] == env["host"].reviewed.plugin_digests["seraph.source-extraction.v1"]
 
 
-async def test_replacement_affects_only_future_admissions(accounting_db, real_auth, monkeypatch, tmp_path):  # noqa: F811
+async def test_replacement_affects_only_future_admissions(accounting_db, real_auth, monkeypatch):  # noqa: F811
     from src.guardian.goal_discovery import ResearchRuntimeBlocked
-    variant = package_variant(tmp_path / "variant", _html_as_plain_text)
+    variant = _profile_variant(_html_as_plain_text)
     fixture = Fixture(FORMATS["html"])
     async with discovery(accounting_db, monkeypatch, fixture) as env:
         old = await _admit(env)
-        async with research_host(env["jobs"], package_root=variant, observe=fixture.observe) as replaced:
+        async with research_host(env["jobs"], profile_override=variant, observe=fixture.observe) as replaced:
             assert replaced.reviewed.composition_digest != env["host"].reviewed.composition_digest
             assert (replaced.reviewed.plugin_digests["seraph.source-extraction.v1"]
                     != env["host"].reviewed.plugin_digests["seraph.source-extraction.v1"])
@@ -421,9 +475,10 @@ async def test_revocation_or_restart_never_duplicates_work_or_restores_authority
     # cleanup cancels that callback there, and its lock must not outlive it and deny the block.
     mid_callback, phase = phase.endswith("_mid_callback"), phase.removesuffix("_mid_callback")
 
-    async def kill_when_parked(query):
+    async def kill_when_parked(query, callback):
         await query.parked.wait()
-        state["env"]["host"].process.kill()
+        await state["env"]["host"].stop()
+        callback.cancel()
 
     async def hook(frame):
         fixture.observe(frame)
@@ -436,17 +491,36 @@ async def test_revocation_or_restart_never_duplicates_work_or_restores_authority
         if trigger and not state["fired"]:
             state["fired"] = True
             if mid_callback:
-                callback = asyncio.current_task()
-                query = state["queries"].enter_context(park_query_until_cancelled(accounting_db[1], lambda statement: (
-                    asyncio.current_task() is callback and statement.startswith("SELECT workflow_run_states"))))
-                state.update(query=query, kill=asyncio.create_task(kill_when_parked(query)))
+                state["park_next"] = True
             elif phase.startswith("restart"):
-                env["host"].process.kill()  # the owned child dies mid-invocation
+                await env["host"].stop()  # the native host closes admission mid-invocation
             else:
                 await env["revoke"]()
 
     async with discovery(accounting_db, monkeypatch, fixture, hooks=hook) as env, AsyncExitStack() as queries:
         state.update(env=env, queries=queries)
+        if mid_callback:
+            from src.runtime_plugins import research_dispatch
+            from src.runtime_plugins.bridge import HostBlocked
+            real_dispatch_research = research_dispatch.dispatch_research
+
+            async def parked_dispatch_research(dispatcher, frame, payload, scope):
+                if not state.pop("park_next", False):
+                    return await real_dispatch_research(dispatcher, frame, payload, scope)
+
+                async def inner():
+                    return await real_dispatch_research(dispatcher, frame, payload, scope)
+
+                callback = asyncio.create_task(inner())
+                query = state["queries"].enter_context(park_query_until_cancelled(accounting_db[1], lambda statement: (
+                    asyncio.current_task() is callback and statement.startswith("SELECT workflow_run_states"))))
+                state.update(query=query, kill=asyncio.create_task(kill_when_parked(query, callback)))
+                try:
+                    return await callback
+                except asyncio.CancelledError as exc:
+                    raise HostBlocked("boot_changed_or_admission_closed") from exc
+
+            monkeypatch.setattr(research_dispatch, "dispatch_research", parked_dispatch_research)
         if phase == "adoption":
             from src.guardian import goal_discovery
             original = goal_discovery.write_discovery_output
@@ -505,7 +579,7 @@ async def test_revocation_or_restart_never_duplicates_work_or_restores_authority
 # ---------------------------------------------------------------- 5: missing provider is visible, no fallback
 
 @pytest.mark.parametrize("missing", ["goal_plan", "rss_format", "host"])
-async def test_missing_provider_is_an_operator_visible_block_without_fallback(accounting_db, real_auth, monkeypatch, tmp_path, missing):  # noqa: F811
+async def test_missing_provider_is_an_operator_visible_block_without_fallback(accounting_db, real_auth, monkeypatch, missing):  # noqa: F811
     from src.guardian.goal_discovery import ResearchRuntimeBlocked
 
     def mutate(profile):
@@ -514,9 +588,9 @@ async def test_missing_provider_is_an_operator_visible_block_without_fallback(ac
         else:
             spec = next(item for item in profile["plugins"] if item["id"] == "seraph.source-extraction.v1")
             spec["config"]["formats"].pop("application/rss+xml")
-    variant = package_variant(tmp_path / "variant", mutate) if missing != "host" else None
+    variant = _profile_variant(mutate) if missing != "host" else None
     fixture = Fixture(FORMATS["rss"])
-    async with discovery(accounting_db, monkeypatch, fixture, package_root=variant) as env:
+    async with discovery(accounting_db, monkeypatch, fixture, profile_override=variant) as env:
         if missing == "host":
             await env["host"].stop()
             with pytest.raises(ResearchRuntimeBlocked, match="research_runtime_unavailable"):

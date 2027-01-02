@@ -12,7 +12,7 @@ from tests.test_inference_accounting import accounting_db
 from tests.test_research_native_vertical import real_auth, ResponseBytes
 from src.auth.middleware import OperatorAuthMiddleware
 from src.workflows.job_runtime import DurableJobRepository, _digest
-from tests.cordis_research import needs_cordis, research_host
+from contextlib import asynccontextmanager
 import pytest_asyncio
 
 
@@ -23,10 +23,34 @@ _REQUEST_BOUND = 2_000
 _PROGRAMME_BUDGET = 20_000
 
 
+async def _seed_composition_inventory():
+    from src.db.engine import get_session
+    from src.runtime_plugins.ownership import seed_legacy_inventory_sync
+
+    async with get_session() as db:
+        await db.run_sync(lambda session: seed_legacy_inventory_sync(session.connection()))
+
+
+@asynccontextmanager
+async def _native_research_host(jobs):
+    from src.runtime_plugins.dispatch import NativeServiceDispatcher
+    from src.runtime_plugins.native_host import NativeCompositionHost
+
+    await _seed_composition_inventory()
+    host = NativeCompositionHost(service_dispatch=NativeServiceDispatcher(jobs=jobs))
+    try:
+        snapshot = await host.start()
+        assert snapshot["state"] == "ready", snapshot
+        yield host
+    finally:
+        await host.stop()
+        assert host.snapshot()["cleanup"]["process_reaped"] is True
+
+
 @pytest_asyncio.fixture
 async def research_cordis(accounting_db):
-    """Discovery plans and extracts only through the reviewed Cordis child (#1008)."""
-    async with research_host(DurableJobRepository()) as host:
+    """Discovery plans and extracts through the native composition host (#1026)."""
+    async with _native_research_host(DurableJobRepository()) as host:
         yield host
 
 
@@ -113,7 +137,6 @@ def public_http_fixture():
     "narrow_search", "narrow_inference", "narrow_output", "narrow_global_output", "narrow_success", "manifest_receipt_missing",
     "manifest_receipt_foreign", "physical_query_tamper", "physical_snapshots_tamper", "crash_between_calls",
     "crash_between_calls_unpriced"])
-@needs_cordis
 @pytest.mark.asyncio
 async def test_authenticated_public_programme_logout_native_discovery(accounting_db, real_auth, public_http_fixture, research_cordis, monkeypatch, scenario):
     from config.settings import settings

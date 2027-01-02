@@ -420,13 +420,13 @@ async def test_native_host_blocked_methods_return_typed_blocked_envelope(native_
         ("agent-loop.startTurn", {"turn_ref": "turn-1"}),
         ("guardian.startTurn", {"turn_ref": "turn-2"}),
         ("board-workers.startTurn", {"turn_ref": "turn-3"}),
-        ("research.buildPlan", {"task_ref": "plan-1"}),
+        ("scheduler.register", {"request_ref": "sched-1"}),
     ):
         branch = {
             "agent-loop.startTurn": "agent_loop",
             "guardian.startTurn": "guardian",
             "board-workers.startTurn": "board_workers",
-            "research.buildPlan": "programme_planning",
+            "scheduler.register": "base",
         }[method]
         async with get_session() as session:
             binding = await bind_invocation(
@@ -680,8 +680,8 @@ async def test_native_host_callback_budget_not_reset_by_blocked_or_capacity(nati
     async with get_session() as session:
         blocked_binding = await bind_invocation(
             session,
-            method="research.buildPlan",
-            native_branch="programme_planning",
+            method="scheduler.register",
+            native_branch="base",
             goal_bound=False,
             reviewed_composition=host.reviewed,
         )
@@ -699,10 +699,10 @@ async def test_native_host_callback_budget_not_reset_by_blocked_or_capacity(nati
             host_boot_nonce=host.boot_nonce,
         )
         res = await host.request_service(
-            "research.buildPlan", {"task_ref": f"plan-{idx}"}, original_scope=blocked_scope
+            "scheduler.register", {"request_ref": f"sched-{idx}"}, original_scope=blocked_scope
         )
         assert res["status"] == "blocked"
-        assert res["reason_code"] == "native_research_plan_not_bound"
+        assert res["reason_code"] == "native_scheduler_not_bound"
 
     assert len(host._native_callback_counts) == 1
     assert host._native_callback_counts[job["job_id"]][0] == 1
@@ -810,12 +810,13 @@ def test_recovery_copy_leads_with_native_mode():
     assert "cordis_legacy" in text
 
     from src.guardian.goal_discovery import RESEARCH_RECOVERY
-    from src.runtime_plugins.research_dispatch import OPERATOR_REASONS
+    from src.runtime_plugins.dispatch import SUPPORTED_METHODS
 
-    assert "SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy" in RESEARCH_RECOVERY
-    assert "runtime/cordis" in RESEARCH_RECOVERY
-    assert "native_research_plan_not_bound" in OPERATOR_REASONS
-    assert "native_research_execution_not_bound" in OPERATOR_REASONS
+    assert "SERAPH_RUNTIME_COMPOSITION_MODE=native" in RESEARCH_RECOVERY
+    assert "cordis_legacy" not in RESEARCH_RECOVERY
+    assert "research.buildPlan" in SUPPORTED_METHODS
+    assert "research.executeAccepted" in SUPPORTED_METHODS
+    assert "source-extraction.extract" in SUPPORTED_METHODS
 
 
 async def test_upgrade_901_migrates_all_transferable_cordis_rows_to_native_and_fences_old_jobs(

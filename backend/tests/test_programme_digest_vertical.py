@@ -14,7 +14,6 @@ from fastapi import FastAPI
 from sqlalchemy import select
 
 from tests.test_document_build_native_capacity import build_admission_lifecycle
-from tests.cordis_research import needs_cordis
 from tests.test_goal_discovery_vertical import public_http_fixture, research_cordis  # noqa: F401
 from tests.near_tee_support import RESEARCH_REQUEST_BOUND_MICROUSD, prepare_near_tee_vertical, scripted_near_gateway
 from tests.test_inference_accounting import accounting_db
@@ -22,7 +21,6 @@ from tests.test_research_native_vertical import real_auth, ResponseBytes
 
 
 
-@needs_cordis
 @pytest.mark.asyncio
 @pytest.mark.parametrize("expire_during_publication", [False, True], ids=["complete", "publication-freshness-race"])
 async def test_authenticated_digest_finding_native_task_physical_output(accounting_db, real_auth, public_http_fixture, research_cordis, monkeypatch, expire_during_publication, build_admission_lifecycle):
@@ -281,7 +279,6 @@ def cited_deadline_http_fixture():
             Path(socket_path).unlink()
 
 
-@needs_cordis
 @pytest.mark.asyncio
 @pytest.mark.parametrize("physical_failure", [None, "unlink", "tamper", "truncate"],
     ids=["complete", "missing-source", "changed-source", "truncated-source"])

@@ -1083,7 +1083,10 @@ class MemoryRepositoryReadsMixin(_MemoryRepositoryBase):
 
         async with get_session() as db:
             result = await db.execute(
-                select(MemoryEntity).where(MemoryEntity.entity_type == normalized_entity_type)
+                select(MemoryEntity).where(
+                    MemoryEntity.entity_type == normalized_entity_type,
+                    ~col(MemoryEntity.canonical_key).startswith("owner:"),
+                )
             )
             entities = result.scalars().all()
             resolved: dict[str, MemoryEntity] = {}

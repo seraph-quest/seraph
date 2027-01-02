@@ -207,6 +207,7 @@ def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
         run_entity_wiki_daily_rollup,
         run_entity_wiki_weekly_rollup,
     )
+    from src.memory.entity_wiki_extraction import run_entity_wiki_daily_extract_proposals
 
     jobs = [
         {
@@ -433,6 +434,19 @@ def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
             "trigger": CronTrigger(hour=3, minute=30, timezone=validated_tz),
             "id": "entity_wiki_daily_rollup",
             "name": "Daily Entity Wiki summary rollup",
+            "misfire_grace_time": 300,
+        },
+        {
+            # #1313: consented, deterministic daily proposal-only entity-wiki extraction (zero inference).
+            "func": _async_job_wrapper(
+                run_entity_wiki_daily_extract_proposals,
+                loop,
+                job_id="entity_wiki_daily_extract_proposals",
+                allow_model_inference=False,
+            ),
+            "trigger": CronTrigger(hour=3, minute=45, timezone=validated_tz),
+            "id": "entity_wiki_daily_extract_proposals",
+            "name": "Daily consented Entity Wiki proposal extraction",
             "misfire_grace_time": 300,
         },
         {

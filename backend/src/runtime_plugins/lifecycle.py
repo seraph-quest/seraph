@@ -77,6 +77,7 @@ SCHEDULER_GATED_JOBS = frozenset({
     "screenshot_observation_digest", "inference_ledger_verification",
     "nightly_judgment_rule_drafting", "connector_triage_ingest", "standing_goal_driver",
     "research_dossier_daily", "entity_wiki_daily_rollup", "entity_wiki_weekly_rollup",
+    "entity_wiki_daily_extract_proposals",
 })
 OPTIONAL_SCHEDULER_GATED_JOBS = frozenset({"coach_trash_retention", "coach_checkins"})
 USER_CRON_PREFIX = "user_cron:"

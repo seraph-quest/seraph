@@ -89,6 +89,56 @@ class MemoryFact(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=_now)
 
 
+class MemoryEntityAnchor(SQLModel, table=True):
+    """Explicit owner anchor binding an OperatorIdentity to a MemoryEntity (#1313).
+
+    Prevents cross-owner existence oracles on the shared ``memory_entities`` table.
+    """
+
+    __tablename__ = "memory_entity_anchors"
+    __table_args__ = (
+        Index("ux_memory_entity_anchors_owner_entity", "owner_identity_id", "entity_id", unique=True),
+        Index("ux_memory_entity_anchors_owner_type_key", "owner_identity_id", "entity_type", "canonical_key", unique=True),
+    )
+
+    id: str = Field(default_factory=_uuid, primary_key=True)
+    owner_identity_id: str = Field(foreign_key="operator_identities.id", index=True)
+    entity_id: str = Field(foreign_key="memory_entities.id", index=True)
+    entity_type: str = Field(default="person", index=True)
+    canonical_key: str = Field(index=True)
+    display_name: str
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class EntityWikiExtractionState(SQLModel, table=True):
+    """Per-owner opt-in consent and durable scan watermarks for daily extraction (#1313).
+
+    Consent defaults strictly to ``False``; no scheduled extraction runs until
+    the owner explicitly opts in.
+    """
+
+    __tablename__ = "entity_wiki_extraction_states"
+
+    owner_identity_id: str = Field(foreign_key="operator_identities.id", primary_key=True)
+    enabled: bool = Field(default=False)
+    default_entity_id: Optional[str] = Field(default=None, foreign_key="memory_entities.id", index=True)
+    include_memory: bool = Field(default=True)
+    include_connector_items: bool = Field(default=True)
+    memory_watermark_at: Optional[datetime] = Field(default=None)
+    memory_watermark_id: Optional[str] = Field(default=None)
+    connector_watermark_at: Optional[datetime] = Field(default=None)
+    connector_watermark_id: Optional[str] = Field(default=None)
+    last_run_at: Optional[datetime] = Field(default=None)
+    last_run_status: Optional[str] = Field(default=None)
+    last_proposed_count: int = Field(default=0)
+    last_skipped_count: int = Field(default=0)
+    consented_at: Optional[datetime] = Field(default=None)
+    revoked_at: Optional[datetime] = Field(default=None)
+    revision: int = Field(default=1)
+    updated_at: datetime = Field(default_factory=_now)
+
+
 class MemoryFactSource(SQLModel, table=True):
     """The way back from a fact to one piece of its evidence."""
 

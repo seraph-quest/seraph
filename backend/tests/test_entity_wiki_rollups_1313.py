@@ -18,7 +18,7 @@ from config.settings import settings
 from src.auth.service import authenticate_token
 from src.connectors.sdk import EVIDENCE_KEY, vault_key
 from src.db.engine import get_session
-from src.db.fact_models import MemoryFact, MemoryFactProposal
+from src.db.fact_models import MemoryEntityAnchor, MemoryFact, MemoryFactProposal
 from src.db.models import (
     ConnectorConnection,
     ConnectorEvidence,
@@ -186,6 +186,19 @@ async def test_daily_and_weekly_rollups_deterministic_idempotent_and_isolated(ro
         canonical_name="SECRET_REPO_NAME_CANARY",
         entity_type=MemoryEntityType.project,
     )
+    async with get_session() as db:
+        for oid, ent in (
+            (owner_a_id, shared_person),
+            (owner_a_id, shared_repo),
+            (owner_b_id, shared_person),
+        ):
+            db.add(MemoryEntityAnchor(
+                owner_identity_id=oid,
+                entity_id=ent.id,
+                entity_type=getattr(ent.entity_type, "value", str(ent.entity_type)),
+                canonical_key=ent.canonical_key,
+                display_name=ent.canonical_name,
+            ))
 
     await _accept_operator_fact(
         owner_a,
@@ -420,6 +433,14 @@ async def test_api_wiki_rollups_and_consented_extract_proposals(rollup_owners):
         canonical_name=SHARED_SECRET_CANARY,
         entity_type=MemoryEntityType.person,
     )
+    async with get_session() as db:
+        db.add(MemoryEntityAnchor(
+            owner_identity_id=owner_a_id,
+            entity_id=entity.id,
+            entity_type=getattr(entity.entity_type, "value", str(entity.entity_type)),
+            canonical_key=entity.canonical_key,
+            display_name=entity.canonical_name,
+        ))
 
     async with get_session() as db:
         mem_a = Memory(

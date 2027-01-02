@@ -19,7 +19,7 @@ from sqlalchemy import event
 from config.settings import settings
 from src.auth.service import authenticate_token
 from src.db.engine import get_session
-from src.db.fact_models import MemoryFact
+from src.db.fact_models import MemoryEntityAnchor, MemoryFact
 from src.db.models import MemoryEntity, MemoryEntityType, OperatorIdentity, OperatorSession
 from src.memory.entity_wiki import (
     DEFAULT_GRAPH_NODE_LIMIT,
@@ -86,6 +86,21 @@ async def test_graph_filtering_truncation_owner_isolation_and_bounds(graph_owner
         canonical_name="Decision: Graph Cache",
         entity_type=MemoryEntityType.obligation,
     )
+    async with get_session() as db:
+        for oid, ent in (
+            (owner_a.operator_identity_id, alice),
+            (owner_a.operator_identity_id, apollo),
+            (owner_a.operator_identity_id, repo),
+            (owner_a.operator_identity_id, decision),
+            (owner_b.operator_identity_id, decision),
+        ):
+            db.add(MemoryEntityAnchor(
+                owner_identity_id=oid,
+                entity_id=ent.id,
+                entity_type=getattr(ent.entity_type, "value", str(ent.entity_type)),
+                canonical_key=ent.canonical_key,
+                display_name=ent.canonical_name,
+            ))
 
     await _accept_fact(
         owner_a,

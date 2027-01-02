@@ -39,26 +39,19 @@ from src.runtime_plugins.worker import ProviderWorker, attach
 from src.security.trust_contract import PrincipalType
 from src.workflows.job_runtime import DurableJobRepository, _digest as job_digest
 from tests.support.brokers import use_inference_broker
+from tests.support.native_runtime import _NoInference, native_live_host, operator_session, persisted_copies as _persisted_copies, service_db  # noqa: F401
 from tests.support.sync import within
-from tests.test_cordis_services_core import (_MEMORY_READ, _PRIVATE_TEXT, _operator, _payload,  # noqa: F401
-                                             _persisted_copies, _private_memory, live_host, needs_host, service_db)
+from tests.test_cordis_services_core import _MEMORY_READ, _PRIVATE_TEXT, _payload, _private_memory
 
 FORGET = "memory.forget"
 
 
+async def _operator():
+    return await operator_session()
+
+
 def _request(memory_id, **extra):
     return {"memory_id": memory_id, "acknowledge_irreversible": True, **extra}
-
-
-class _NoInference:
-    """A broker that fails on any contact: the mutation path never infers."""
-
-    def __init__(self):
-        object.__setattr__(self, "contacted", [])
-
-    def __getattr__(self, name):
-        self.contacted.append(name)
-        raise AssertionError(f"inference broker contacted: {name}")
 
 
 async def _tombstones(memory_id):
@@ -292,11 +285,10 @@ def test_only_the_memory_mutation_owner_originates_a_memory_mutation():
 
 # ------------------------------------------------------------------ the journey (real child)
 
-@needs_host
 @pytest.mark.asyncio
-async def test_forget_journey_seals_receipt_audit_and_tombstone_in_one_crossing(live_host, monkeypatch):
+async def test_forget_journey_seals_receipt_audit_and_tombstone_in_one_crossing(native_live_host, monkeypatch):
     from src.memory import snapshots
-    host, jobs, calls = live_host
+    host, jobs, calls = native_live_host
     broker = use_inference_broker(monkeypatch, _NoInference())
     operator = await _operator()
     memory_id = await _private_memory(operator)
@@ -383,13 +375,12 @@ async def test_forget_journey_seals_receipt_audit_and_tombstone_in_one_crossing(
         [False, True]
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_a_callback_opens_exactly_one_session(live_host, monkeypatch):
+async def test_a_callback_opens_exactly_one_session(native_live_host, monkeypatch):
     """Invariant (a): the owner never opens a second session under the writer
     (the #1276 self-lock). Counted as connection checkouts on the test engine,
     which every session of every task makes, while the callback runs."""
-    host, jobs, _ = live_host
+    host, jobs, _ = native_live_host
     operator = await _operator()
     memory_id = await _private_memory(operator)
     async with get_session() as db:
@@ -422,7 +413,6 @@ async def test_a_callback_opens_exactly_one_session(live_host, monkeypatch):
 
 # ------------------------------------------------------------------ authority before the callback
 
-@needs_host
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case,reason", [
     ("revoked_root", "native_original_root_inactive"),
@@ -431,8 +421,8 @@ async def test_a_callback_opens_exactly_one_session(live_host, monkeypatch):
     ("moved_fence", "native_original_attempt_changed"),
     ("memory_epoch", "composition_dependency_changed"),
 ])
-async def test_authority_changed_before_the_callback_blocks_typed_with_no_tombstone(live_host, case, reason):
-    host, jobs, calls = live_host
+async def test_authority_changed_before_the_callback_blocks_typed_with_no_tombstone(native_live_host, case, reason):
+    host, jobs, calls = native_live_host
     operator = await _operator()
     memory_id = await _private_memory(operator)
     real = host.request_service
@@ -472,12 +462,11 @@ async def test_authority_changed_before_the_callback_blocks_typed_with_no_tombst
         assert run.status == "blocked" and run.failure_reason == reason
 
 
-@needs_host
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case,reason", [("degraded", "native_provider_memory_unavailable"),
                                          ("facade", "native_provider_memory_facade_inactive")])
-async def test_an_unavailable_memory_provider_blocks_forget_typed(live_host, monkeypatch, case, reason):
-    host, jobs, calls = live_host
+async def test_an_unavailable_memory_provider_blocks_forget_typed(native_live_host, monkeypatch, case, reason):
+    host, jobs, calls = native_live_host
     operator = await _operator()
     memory_id = await _private_memory(operator)
     worker = attach(ProviderWorker())
@@ -499,10 +488,9 @@ async def test_an_unavailable_memory_provider_blocks_forget_typed(live_host, mon
 
 # ------------------------------------------------------------------ callback binding
 
-@needs_host
 @pytest.mark.asyncio
-async def test_a_wrong_reference_and_a_second_callback_are_denied(live_host):
-    host, jobs, calls = live_host
+async def test_a_wrong_reference_and_a_second_callback_are_denied(native_live_host):
+    host, jobs, calls = native_live_host
     operator = await _operator()
     memory_id = await _private_memory(operator)
     real = host.request_service
@@ -528,10 +516,9 @@ async def test_a_wrong_reference_and_a_second_callback_are_denied(live_host):
     assert [call["method"] for call in calls][-3:] == [FORGET, FORGET, FORGET]
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_a_memory_callback_under_a_non_memory_job_is_not_bound(live_host):
-    host, jobs, _ = live_host
+async def test_a_memory_callback_under_a_non_memory_job_is_not_bound(native_live_host):
+    host, jobs, _ = native_live_host
     operator = await _operator()
     memory_id = await _private_memory(operator)
     candidate = memory_candidate(FORGET, _request(memory_id))
@@ -552,10 +539,9 @@ async def test_a_memory_callback_under_a_non_memory_job_is_not_bound(live_host):
 
 # ------------------------------------------------------------------ after commit
 
-@needs_host
 @pytest.mark.asyncio
-async def test_a_fabricated_child_echo_after_commit_blocks_with_effect_committed(live_host):
-    host, jobs, _ = live_host
+async def test_a_fabricated_child_echo_after_commit_blocks_with_effect_committed(native_live_host):
+    host, jobs, _ = native_live_host
     operator = await _operator()
     memory_id = await _private_memory(operator)
     real = host.request_service
@@ -581,10 +567,9 @@ async def test_a_fabricated_child_echo_after_commit_blocks_with_effect_committed
     assert retry["replayed"] is True and retry["effect_committed"] is True
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_a_root_revoked_after_commit_still_completes_the_committed_effect(live_host):
-    host, jobs, _ = live_host
+async def test_a_root_revoked_after_commit_still_completes_the_committed_effect(native_live_host):
+    host, jobs, _ = native_live_host
     operator = await _operator()
     memory_id = await _private_memory(operator)
     real = host.request_service
@@ -601,10 +586,9 @@ async def test_a_root_revoked_after_commit_still_completes_the_committed_effect(
     assert value["job"]["status"] == "succeeded" and value["effect_committed"] is True
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_a_readback_mismatch_blocks_completion_and_reports_the_committed_effect(live_host):
-    host, jobs, _ = live_host
+async def test_a_readback_mismatch_blocks_completion_and_reports_the_committed_effect(native_live_host):
+    host, jobs, _ = native_live_host
     operator = await _operator()
     memory_id = await _private_memory(operator)
     real = host.request_service
@@ -626,11 +610,10 @@ async def test_a_readback_mismatch_blocks_completion_and_reports_the_committed_e
     assert len(await _tombstones(memory_id)) == 1
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_a_failed_vector_purge_is_reported_pending(live_host, monkeypatch):
+async def test_a_failed_vector_purge_is_reported_pending(native_live_host, monkeypatch):
     from src.memory import vector_store
-    host, jobs, _ = live_host
+    host, jobs, _ = native_live_host
     operator = await _operator()
     memory_id = await _private_memory(operator)
 
@@ -645,10 +628,9 @@ async def test_a_failed_vector_purge_is_reported_pending(live_host, monkeypatch)
 
 # ------------------------------------------------------------------ race with a held read
 
-@needs_host
 @pytest.mark.asyncio
-async def test_a_forget_during_a_held_memory_retrieve_withdraws_the_read(live_host):
-    host, jobs, _ = live_host
+async def test_a_forget_during_a_held_memory_retrieve_withdraws_the_read(native_live_host):
+    host, jobs, _ = native_live_host
     operator = await _operator()
     memory_id = await _private_memory(operator)
     served, forgotten = asyncio.Event(), asyncio.Event()
@@ -708,11 +690,10 @@ def test_the_memory_routes_and_the_cordis_admission_share_one_operator_gate():
     assert "is_memory_operator(operator)" in source and "CAPABILITY_EXECUTE" not in source
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_a_refused_terminal_transition_after_commit_reports_effect_committed(live_host, monkeypatch):
+async def test_a_refused_terminal_transition_after_commit_reports_effect_committed(native_live_host, monkeypatch):
     from src.workflows.job_runtime import DurableJobLeaseError
-    host, jobs, _ = live_host
+    host, jobs, _ = native_live_host
     operator = await _operator()
     memory_id = await _private_memory(operator)
     real = jobs.transition_job
@@ -736,11 +717,10 @@ async def test_a_refused_terminal_transition_after_commit_reports_effect_committ
     assert json.loads(memory.metadata_json)["derived_vector_purge"] == "covered"
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_effect_committed_reads_the_tombstone_when_the_context_is_unreadable(live_host):
+async def test_effect_committed_reads_the_tombstone_when_the_context_is_unreadable(native_live_host):
     from src.runtime_plugins.memory_mutations import effect_committed
-    host, jobs, _ = live_host
+    host, jobs, _ = native_live_host
     operator = await _operator()
     forgotten_id = await _private_memory(operator, "forgotten-memory")
     kept_id = await _private_memory(operator, "kept-memory")

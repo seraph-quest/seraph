@@ -13,7 +13,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import socket
 import threading
 
 import pytest
@@ -22,10 +21,9 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
-from sqlmodel import SQLModel
 
 from config.settings import settings
-from src.db.engine import create_database_engine, get_session, override_session_factory
+from src.db.engine import get_session, override_session_factory
 from src.db.models import AuditEvent, Goal, Memory, OperatorSession, RuntimeCompositionState, WorkflowRunState
 from src.runtime_plugins.contracts import METHOD_DOMAINS, validate_result
 from src.runtime_plugins.dispatch import (
@@ -39,7 +37,15 @@ from src.runtime_plugins.service_jobs import (
     admit_service_job, claim_service_job, execute_native_read, open_invocation, verified_task_call)
 from src.workflows.job_runtime import DurableJobLeaseError, DurableJobRepository
 from src.workspace.lifecycle import lifecycle_fence_marker
-from src.utils.background import drain_tracked_tasks, join_tracked_threads
+from tests.support.native_runtime import (  # noqa: F401 - re-exported for legacy test importers
+    create_test_engine as _engine,
+    deny_sockets as _deny_external_transport,
+    native_live_host,
+    operator_session as _operator,
+    persisted_copies as _persisted_copies,
+    replace_plugin_digest,
+    service_db,
+)
 
 NODE = os.environ.get("SERAPH_CORDIS_TEST_NODE")
 PACKAGE = Path(__file__).resolve().parents[2] / "runtime" / "cordis"
@@ -47,55 +53,6 @@ needs_host = pytest.mark.skipif(
     not NODE or not Path(NODE).is_file() or not (PACKAGE / "node_modules/cordis").is_dir()
     or not (PACKAGE / "dist/build-manifest.json").is_file(),
     reason="reviewed Cordis test node/package not built (set SERAPH_CORDIS_TEST_NODE)")
-
-
-def _deny_external_transport(monkeypatch):
-    def denied(*_args, **_kwargs):
-        raise RuntimeError("external transport denied in #1007 acceptance tests")
-    monkeypatch.setattr(socket.socket, "connect", denied)
-    monkeypatch.setattr(socket.socket, "connect_ex", denied)
-    monkeypatch.setattr(socket, "create_connection", denied)
-    monkeypatch.setattr(socket, "getaddrinfo", denied)
-
-
-def _engine(path: Path):
-    engine = create_database_engine(f"sqlite+aiosqlite:///{path}")
-
-    return engine
-
-
-@pytest_asyncio.fixture
-async def service_db(tmp_path, monkeypatch):
-    root = tmp_path / "workspace"
-    root.mkdir()
-    monkeypatch.setattr(settings, "workspace_dir", str(root))
-    monkeypatch.setattr(settings, "operator_auth_allow_unauthenticated_tests", False)
-    monkeypatch.setattr(settings, "operator_auth_secret", "isolated-1007-core")
-    monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
-    _deny_external_transport(monkeypatch)
-    db_path = root / "seraph.db"
-    engine = _engine(db_path)
-    async with engine.begin() as connection:
-        await connection.run_sync(SQLModel.metadata.create_all)
-        assert await connection.run_sync(seed_legacy_inventory_sync) == len(DOMAINS)
-        # A non-empty inventory is never reseeded or repaired.
-        assert await connection.run_sync(seed_legacy_inventory_sync) == 0
-    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    try:
-        with override_session_factory(factory):
-            yield db_path
-            # As the `db` fixture: tracked background work (runtime audits)
-            # writes to this engine, so it finishes first (#1223).
-            await drain_tracked_tasks(timeout_seconds=5.0)
-            await asyncio.to_thread(join_tracked_threads, timeout_seconds=5.0)
-    finally:
-        await engine.dispose()
-
-
-async def _operator():
-    from src.auth.service import create_session
-    _, operator = await create_session()
-    return operator
 
 
 async def _goal(operator, *, goal_id="goal-1007", description="private goal plan"):
@@ -114,30 +71,6 @@ async def _row(domain):
 def _record_mac(text: str) -> str:
     from src.runtime_plugins.dispatch import sealed_record_digest
     return sealed_record_digest(text)
-
-
-def _persisted_copies(text: str, *, root: Path | None = None) -> list[str]:
-    """Every place outside the canonical memory tables where ``text`` rests.
-
-    Scans each table of the workspace database except the memory owner's own
-    rows (whose redaction belongs to the forget path) and every other file.
-    """
-    import sqlite3
-    root = root or Path(settings.workspace_dir)
-    found = []
-    with sqlite3.connect(root / "seraph.db") as connection:
-        tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
-        for table in tables:
-            if table.startswith("memor"):
-                continue
-            for row in connection.execute(f'SELECT * FROM "{table}"'):
-                if any(text in str(cell) for cell in row):
-                    found.append(table)
-                    break
-    for path in sorted(root.rglob("*")):
-        if path.is_file() and not path.name.startswith("seraph.db") and text.encode() in path.read_bytes():
-            found.append(str(path.relative_to(root)))
-    return found
 
 
 # ------------------------------------------------------------------ ownership
@@ -419,10 +352,9 @@ async def _task_scope(host, jobs, operator, *, key="task-1", goal_id=None):
     return job, scope
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_live_task_services_forward_through_real_child(live_host):
-    host, jobs, calls = live_host
+async def test_live_task_services_forward_through_real_child(native_live_host):
+    host, jobs, calls = native_live_host
     operator = await _operator()
     goal_id = await _goal(operator)
     job, scope = await _task_scope(host, jobs, operator, goal_id=goal_id)
@@ -458,10 +390,9 @@ async def test_live_task_services_forward_through_real_child(live_host):
     assert set(snapshot["blocked_methods"]) == set(BLOCKED_METHODS)
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_idempotent_admission_replay_is_reported_through_the_child(live_host):
-    host, jobs, _ = live_host
+async def test_idempotent_admission_replay_is_reported_through_the_child(native_live_host):
+    host, jobs, _ = native_live_host
     operator = await _operator()
     kwargs = dict(operator=operator, origin_method="tasks.admit", native_branch="workflow",
                   candidate={"schema_version": 1, "checkpoint_refs": []}, idempotency_key="replay-1",
@@ -498,13 +429,12 @@ async def _expect_denied(host, scope, job_id, reason=None):
     assert after["checkpoints"] == before["checkpoints"] and after["revision"] == before["revision"]
 
 
-@needs_host
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["revoked_root", "expired_root", "stale_goal", "inactive_goal", "stale_lease",
                                   "wrong_lease_owner", "stale_epoch", "draining_owner", "cordis_owner_swap",
                                   "missing_dependency", "changed_grants"])
-async def test_wrong_revoked_stale_or_missing_owners_deny_effects_and_private_bytes(live_host, case):
-    host, jobs, _ = live_host
+async def test_wrong_revoked_stale_or_missing_owners_deny_effects_and_private_bytes(native_live_host, case):
+    host, jobs, _ = native_live_host
     operator = await _operator()
     goal_id = await _goal(operator)
     job, scope = await _task_scope(host, jobs, operator, key="deny-" + case, goal_id=goal_id)
@@ -557,10 +487,9 @@ async def test_wrong_revoked_stale_or_missing_owners_deny_effects_and_private_by
     await _expect_denied(host, scope, job["job_id"], reason)
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_stale_epoch_after_quiesced_cutover_never_revives_old_authority(live_host):
-    host, jobs, _ = live_host
+async def test_stale_epoch_after_quiesced_cutover_never_revives_old_authority(native_live_host):
+    host, jobs, _ = native_live_host
     operator = await _operator()
     job, scope = await _task_scope(host, jobs, operator, key="quiesce")
     expected = CompositionDependency("seraph.tasks.v1", "legacy", 1, legacy_composition_digest("seraph.tasks.v1"))
@@ -587,10 +516,9 @@ async def test_stale_epoch_after_quiesced_cutover_never_revives_old_authority(li
                                 reviewed_composition=host.reviewed, jobs=jobs)
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_read_job_artifact_readback_journey_records_explicit_no_learning(live_host):
-    host, jobs, calls = live_host
+async def test_read_job_artifact_readback_journey_records_explicit_no_learning(native_live_host):
+    host, jobs, calls = native_live_host
     operator = await _operator()
     async with get_session() as db:
         db.add(Memory(id="owner-memory", content="raw content never crosses", summary="kiosk summary 1007",
@@ -707,15 +635,14 @@ def _backup_archive(root: Path, name: str) -> Path:
     return Path(receipt["archive_path"])
 
 
-@needs_host
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["forget-archive", "forget-redact", "revoke"])
-async def test_memory_read_results_never_retain_text_a_forget_or_revoke_must_scrub(live_host, case, tmp_path):
+async def test_memory_read_results_never_retain_text_a_forget_or_revoke_must_scrub(native_live_host, case, tmp_path):
     """#1100: a served memory read leaves only references and digests at rest,
     so forget/revoke has no read-result copy to scrub, and neither has a
     backup taken before the forget."""
     import zipfile
-    host, jobs, _ = live_host
+    host, jobs, _ = native_live_host
     operator = await _operator()
     memory_id = await _private_memory(operator)
     value = await execute_native_read(operator=operator, candidate=_MEMORY_READ, idempotency_key="served-" + case,
@@ -742,7 +669,6 @@ async def test_memory_read_results_never_retain_text_a_forget_or_revoke_must_scr
         assert again["result"]["value"]["records"] == []
 
 
-@needs_host
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case,reason,methods", [
     ("forget-archive", "native_memory_record_withdrawn", 5),
@@ -750,11 +676,11 @@ async def test_memory_read_results_never_retain_text_a_forget_or_revoke_must_scr
     ("edit", "native_memory_record_changed", 5),
     ("revoke", "native_original_root_inactive", 2),
 ])
-async def test_memory_withdrawn_mid_journey_is_never_served_or_retained(live_host, case, reason, methods):
+async def test_memory_withdrawn_mid_journey_is_never_served_or_retained(native_live_host, case, reason, methods):
     """The completion transaction rechecks each record through the owner's
     list-safe summary path (tombstone ledger read directly) and the served
     text's keyed digest; every artifact callback rechecks the original Root."""
-    host, jobs, calls = live_host
+    host, jobs, calls = native_live_host
     operator = await _operator()
     memory_id = await _private_memory(operator)
     real = host.request_service
@@ -791,10 +717,9 @@ def test_legacy_read_context_with_a_full_payload_fails_closed():
     assert denied.value.reason_code == "native_private_context_changed"
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_revoked_root_mid_journey_denies_artifact_effects_and_blocks_job(live_host, monkeypatch):
-    host, jobs, calls = live_host
+async def test_revoked_root_mid_journey_denies_artifact_effects_and_blocks_job(native_live_host, monkeypatch):
+    host, jobs, calls = native_live_host
     operator = await _operator()
     from src.runtime_plugins import service_artifacts
     original = service_artifacts.dispatch_artifact_operation
@@ -876,64 +801,6 @@ async def test_goal_programme_authority_is_resolved_from_current_programme_not_i
 
 # ------------------------------------------------------------------ seams #1008 builds on
 
-def _top_level(body):
-    parts, depth, current = [], 0, ""
-    for char in body:
-        depth += char in "([{"
-        depth -= char in ")]}"
-        if char == "," and depth == 0:
-            parts.append(current.strip())
-            current = ""
-        else:
-            current += char
-    return [part for part in [*parts, current.strip()] if part]
-
-
-def _ts_fields(body, named):
-    """Top-level field names of a TS object literal, expanding ``...spread``."""
-    fields = set()
-    for part in _top_level(body):
-        if part.startswith("..."):
-            fields |= named[part[3:]]
-        else:
-            fields.add(part.split(":", 1)[0].strip())
-    return fields
-
-
-def _ts_schemas():
-    """Parse the closed TS inventory: method -> (input fields, output fields)."""
-    import re
-    source = (PACKAGE / "src/contracts/methods.ts").read_text()
-    named = {"artifact": _ts_fields(re.search(r"const artifact = \{(.*?)\};", source).group(1), {}),
-             "capability": _ts_fields(re.search(r"const capability = object\(\{(.*?)\}\);", source).group(1), {})}
-    block = source[source.index("const outputs = {") + len("const outputs = {"):source.index("};\nexport const serviceSchemas")]
-    outputs = {}
-    for part in _top_level(block):
-        name, _, value = part.partition(":")
-        name, value = name.strip(), value.strip()
-        if not value:  # shorthand reference to a named schema
-            outputs[name] = named[name]
-        elif value.startswith("object({"):
-            outputs[name] = _ts_fields(value[len("object({"):-len("})")], named)
-        else:
-            outputs[name] = named[value[len("object("):-1]]
-    entries = {}
-    for method, fields, output in re.findall(
-            r"'([\w-]+\.\w+)': \{input: object\(\{(.*?)\}\), output: outputs\.(\w+)\}", source):
-        entries[method] = (_ts_fields(fields, named), outputs[output])
-    return entries
-
-
-def test_ts_and_python_method_inventories_stay_in_lockstep():
-    from src.runtime_plugins.contracts import REQUESTS, RESULTS
-    entries = _ts_schemas()
-    assert set(entries) == set(REQUESTS) == set(RESULTS) == set(METHOD_DOMAINS)
-    for method in ("research.executeAccepted", "source-extraction.extract", "research.buildPlan"):
-        assert method in entries
-    for method, (inputs, outputs) in entries.items():
-        assert inputs == set(REQUESTS[method]), method
-        assert outputs == set(RESULTS[method]), method
-
 
 @pytest.mark.asyncio
 async def test_callbacks_are_gated_by_the_reviewed_closure_not_method_equality(service_db):
@@ -961,9 +828,10 @@ async def test_callbacks_are_gated_by_the_reviewed_closure_not_method_equality(s
 
 def test_python_profile_accepts_optional_providers_and_rejects_unknown_config():
     from copy import deepcopy
-    from src.runtime_plugins.composition import PACKAGE_ROOT, validate_profile
+    from src.runtime_plugins.composition import validate_profile
     from src.runtime_plugins.protocol import ProtocolError, decode_json
-    base = decode_json((PACKAGE_ROOT / "profile.json").read_bytes())
+    profile_path = Path(__file__).resolve().parents[1] / "src" / "runtime_plugins" / "profile.json"
+    base = decode_json(profile_path.read_bytes())
     optional = deepcopy(base)
     optional["plugins"] = [dict(spec, required=False) if spec["id"] == "seraph.memory.v1" else spec
                            for spec in optional["plugins"] if spec["id"] != "seraph.research.v1"]
@@ -984,30 +852,30 @@ def test_python_profile_accepts_optional_providers_and_rejects_unknown_config():
             validate_profile(broken)
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_child_reports_build_derived_plugin_digests_and_mismatch_fences(live_host):
-    host, _, _ = live_host
+async def test_native_reports_plugin_digests_and_mismatch_fences(native_live_host):
+    host, _, _ = native_live_host
     status = await host.refresh_status()
     reported = {item["id"]: item["digest"] for item in status["plugins"]}
-    assert reported == host.reviewed.plugin_digests and len(set(reported.values())) == len(reported)
-    from dataclasses import replace
-    host.reviewed = replace(host.reviewed, plugin_digests={**host.reviewed.plugin_digests,
-                                                           "seraph.tasks.v1": "0" * 64})
+    assert reported == dict(host.reviewed.plugin_digests) and len(set(reported.values())) == len(reported)
+    original_digest = host.reviewed.plugin_digests["seraph.tasks.v1"]
+    replace_plugin_digest(host, "seraph.tasks.v1", "0" * 64)
     fenced = await host.refresh_status()
     assert fenced["state"] != "ready" or fenced["readiness"]["state"] != "verified"
+    assert fenced["reason"] == "native_plugin_digest_mismatch"
+    assert host.boot_proof("seraph.tasks.v1", original_digest) is None
+    assert host.boot_proof("seraph.tasks.v1", "0" * 64) is None
 
 
 
 # ------------------------------------------------------------------ child answers are never authority
 
-@needs_host
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tampered", ["memory.retrieve", "artifacts.read", "audit.append"])
-async def test_child_fabricated_parent_results_never_settle_the_job(live_host, tampered):
+async def test_child_fabricated_parent_results_never_settle_the_job(native_live_host, tampered):
     """Regression for the critic probe: a child that performs the real callback
     but answers the parent with different schema-valid values is rejected."""
-    host, jobs, _ = live_host
+    host, jobs, _ = native_live_host
     operator = await _operator()
     async with get_session() as db:
         db.add(Memory(id="m1", content="raw", summary="real summary", source_session_id=operator.session_id))
@@ -1039,10 +907,9 @@ async def test_child_fabricated_parent_results_never_settle_the_job(live_host, t
     assert "FABRICATED" not in (run.result_summary or "") and run.result_digest is None
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_child_fabricated_task_receipt_is_rejected_against_the_durable_row(live_host):
-    host, jobs, _ = live_host
+async def test_child_fabricated_task_receipt_is_rejected_against_the_durable_row(native_live_host):
+    host, jobs, _ = native_live_host
     operator = await _operator()
     job, scope = await _task_scope(host, jobs, operator, key="task-tamper")
     real = host.request_service
@@ -1056,11 +923,10 @@ async def test_child_fabricated_task_receipt_is_rejected_against_the_durable_row
     assert denied.value.reason_code == "native_child_result_mismatch"
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_interrupted_stage_stays_visibly_unresolved_and_is_never_reexecuted(live_host, monkeypatch):
+async def test_interrupted_stage_stays_visibly_unresolved_and_is_never_reexecuted(native_live_host, monkeypatch):
     from src.work_board import input_artifacts
-    host, jobs, calls = live_host
+    host, jobs, calls = native_live_host
     operator = await _operator()
 
     def lost_disk(path, payload):
@@ -1120,11 +986,10 @@ async def test_epoch_change_visibly_blocks_unstarted_jobs_bound_to_the_old_owner
 
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_child_reused_checkpoint_receipt_or_false_admit_state_blocks_the_job(live_host):
+async def test_child_reused_checkpoint_receipt_or_false_admit_state_blocks_the_job(native_live_host):
     """Critic probe 2: answers must equal Python's row-derived value exactly."""
-    host, jobs, _ = live_host
+    host, jobs, _ = native_live_host
     operator = await _operator()
     for lie in ("checkpoint_reuse", "admit_state"):
         job, scope = await _task_scope(host, jobs, operator, key="lie-" + lie)
@@ -1156,14 +1021,13 @@ async def test_child_reused_checkpoint_receipt_or_false_admit_state_blocks_the_j
         assert "cordis-task:step-2" not in {item["checkpoint_id"] for item in after["checkpoints"]}
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_boot_proof_requires_the_domain_provider_running_in_the_live_child(live_host):
-    host, _, _ = live_host
+async def test_boot_proof_requires_the_domain_provider_running_in_the_live_host(native_live_host):
+    host, _, _ = native_live_host
     domain = "seraph.memory.v1"
     digest = host.reviewed.plugin_digests[domain]
     legacy = CompositionDependency(domain, "legacy", 1, legacy_composition_digest(domain))
-    target = CompositionDependency(domain, "cordis", 2, digest)
+    target = CompositionDependency(domain, "native", 2, digest)
     with lifecycle_fence_marker():
         async with get_session() as db:
             async with composition_writer(db):
@@ -1171,7 +1035,7 @@ async def test_boot_proof_requires_the_domain_provider_running_in_the_live_child
                                        owner_kind="legacy", epoch=1, composition_digest=legacy.composition_digest,
                                        state="draining")
                 await transition_owner(db, runtime_domain=domain, expected=legacy, expected_state="draining",
-                                       owner_kind="cordis", epoch=2, composition_digest=digest, state="blocked")
+                                       owner_kind="native", epoch=2, composition_digest=digest, state="blocked")
         saved = host._plugins
         host._plugins = [dict(item, state="blocked") if item["id"] == domain else item for item in saved]
         try:
@@ -1179,14 +1043,14 @@ async def test_boot_proof_requires_the_domain_provider_running_in_the_live_child
                 with pytest.raises(CompositionBindingError):
                     async with composition_writer(db):
                         await transition_owner(db, runtime_domain=domain, expected=target, expected_state="blocked",
-                                               owner_kind="cordis", epoch=2, composition_digest=digest,
+                                               owner_kind="native", epoch=2, composition_digest=digest,
                                                state="ready", boot_host=host)
         finally:
             host._plugins = saved
         async with get_session() as db:
             async with composition_writer(db):
                 await transition_owner(db, runtime_domain=domain, expected=target, expected_state="blocked",
-                                       owner_kind="cordis", epoch=2, composition_digest=digest, state="ready",
+                                       owner_kind="native", epoch=2, composition_digest=digest, state="ready",
                                        boot_host=host)
     assert await _row(domain) == (target, "ready")
 
@@ -1200,12 +1064,11 @@ def _hold_writer_lock(db_path):
     return holder
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_locked_database_in_one_callback_fails_only_that_call(live_host, service_db):
+async def test_locked_database_in_one_callback_fails_only_that_call(native_live_host, service_db):
     """A real SQLite writer lock held by another connection during one callback
     yields a typed per-call block; the boot keeps admitting and later calls work."""
-    host, jobs, calls = live_host
+    host, jobs, calls = native_live_host
     operator = await _operator()
     goal_id = await _goal(operator)
     job, scope = await _task_scope(host, jobs, operator, key="locked", goal_id=goal_id)
@@ -1241,10 +1104,9 @@ async def test_locked_database_in_one_callback_fails_only_that_call(live_host, s
     assert (await host.refresh_status())["readiness"]["state"] == "verified"
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_locked_database_during_a_read_journey_blocks_only_that_job(live_host, service_db):
-    host, jobs, calls = live_host
+async def test_locked_database_during_a_read_journey_blocks_only_that_job(native_live_host, service_db):
+    host, jobs, calls = native_live_host
     operator = await _operator()
     dispatcher = host.service_dispatch
     observed = dispatcher.dispatch
@@ -1278,12 +1140,11 @@ async def test_locked_database_during_a_read_journey_blocks_only_that_job(live_h
     assert fresh["job"]["status"] == "succeeded"
 
 
-@needs_host
 @pytest.mark.asyncio
-async def test_contention_after_stage_wrote_its_file_is_unproven_not_busy(live_host, service_db, monkeypatch):
+async def test_contention_after_stage_wrote_its_file_is_unproven_not_busy(native_live_host, service_db, monkeypatch):
     """A lock while settling a written stage is an unresolved effect, never busy."""
     from src.runtime_plugins import service_artifacts
-    host, jobs, calls = live_host
+    host, jobs, calls = native_live_host
     operator = await _operator()
     original_readback = service_artifacts.readback
     state = {"raised": False}

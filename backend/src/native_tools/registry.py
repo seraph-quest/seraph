@@ -122,7 +122,6 @@ TOOL_METADATA: dict[str, dict] = {
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["workspace_read"],
         "execution": _EXECUTION_PROFILES["workspace_read"],
-        "read_only": True,
     },
     "write_file": {
         "description": "Write content to a file",
@@ -135,7 +134,6 @@ TOOL_METADATA: dict[str, dict] = {
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["workspace_read"],
         "execution": _EXECUTION_PROFILES["workspace_patch"],
-        "read_only": True,
     },
     "apply_workspace_patch": {
         "description": "Apply a bounded workspace text replacement with diff receipt and rollback hashes",
@@ -153,7 +151,6 @@ TOOL_METADATA: dict[str, dict] = {
         "description": "View the soul file",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["guardian_state_read"],
-        "read_only": True,
     },
     "update_soul": {
         "description": "Update a section of the soul file",
@@ -186,7 +183,6 @@ TOOL_METADATA: dict[str, dict] = {
         "description": "Search the user's saved Coach journal records",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["guardian_state_read"],
-        "read_only": True,
     },
     "coach_save_pain": {
         "description": "Save a Coach pain reflection entry",
@@ -451,7 +447,6 @@ TOOL_METADATA: dict[str, dict] = {
         "description": "Search canonical memory (facts, episodes, and approved memories) using hybrid FTS5 retrieval",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["memory_read"],
-        "read_only": True,
     },
     "memory_propose_fact": {
         "description": "Propose a sourced entity fact for operator review without writing canonical memory silently",
@@ -641,10 +636,15 @@ def get_tool_descriptor(tool_name: str) -> ToolDescriptor | None:
 
 
 def _tool_wrapper_blocks_read_only(tool: object) -> bool:
-    """Return True if any layer in a tool wrapper chain disqualifies parallel read-only execution."""
+    """Return True (fail closed) if any layer in a tool wrapper chain disqualifies parallel read-only execution."""
     current: object | None = tool
     seen: set[int] = set()
-    while current is not None and id(current) not in seen and len(seen) < 12:
+    max_depth = 12
+    for _ in range(max_depth):
+        if current is None:
+            return False
+        if id(current) in seen:
+            return True
         seen.add(id(current))
         name = getattr(current, "name", "")
         if isinstance(name, str) and name.startswith("mcp_"):
@@ -653,10 +653,14 @@ def _tool_wrapper_blocks_read_only(tool: object) -> bool:
             return True
         if getattr(current, "seraph_source_context", None) is not None:
             return True
-        if getattr(current, "seraph_read_only", None) is False:
+        if getattr(current, "force_approval", None) is True:
             return True
-        current = vars(current).get("wrapped_tool") if hasattr(current, "__dict__") else None
-    return False
+        ro_flag = getattr(current, "seraph_read_only", None)
+        if ro_flag is not None and ro_flag is not True:
+            return True
+        current = getattr(current, "wrapped_tool", None)
+    # Fail closed if the wrapper chain exceeds max_depth.
+    return current is not None
 
 
 def is_tool_read_only(tool_name: str, *, tool: object | None = None) -> bool:
@@ -674,7 +678,12 @@ def is_tool_read_only(tool_name: str, *, tool: object | None = None) -> bool:
     descriptor = get_tool_descriptor(canonical)
     if descriptor is None or descriptor.read_only is not True:
         return False
-    if descriptor.approval_behavior == "always" or descriptor.sensitive_arguments:
+    if (
+        descriptor.approval_behavior not in (None, "never")
+        or descriptor.risk_level == "high"
+        or descriptor.policy_modes == ("full",)
+        or descriptor.sensitive_arguments
+    ):
         return False
     if tool is not None and _tool_wrapper_blocks_read_only(tool):
         return False

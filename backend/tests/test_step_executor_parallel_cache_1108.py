@@ -192,20 +192,15 @@ def test_tool_descriptor_and_read_only_fail_closed(monkeypatch: pytest.MonkeyPat
     )
     assert default_desc.read_only is False
 
-    # Verified read-only native tools are True.
+    # The 22 verified zero-write, zero-egress native tools are read_only=True.
     for ro_name in (
-        "read_file",
-        "preview_workspace_patch",
         "fill_template",
-        "view_soul",
         "get_goals",
         "get_goal_progress",
-        "coach_search_records",
         "session_search",
         "unfold_context_span",
         "get_scheduled_jobs",
         "skill_read",
-        "memory_search",
         "mail_list_connections",
         "mail_list_messages",
         "calendar_list_connections",
@@ -226,8 +221,13 @@ def test_tool_descriptor_and_read_only_fail_closed(monkeypatch: pytest.MonkeyPat
         assert desc is not None and desc.read_only is True, f"{ro_name} should be read_only=True"
         assert is_tool_read_only(ro_name) is True
 
-    # Mutating, approval-gated, shell, sensitive, stateful, MCP, and unknown tools fail closed.
+    # Mutating, approval-gated, shell, sensitive, stateful, write-locking, egress, MCP, and unknown tools fail closed.
     for unsafe_name in (
+        "memory_search",
+        "coach_search_records",
+        "read_file",
+        "preview_workspace_patch",
+        "view_soul",
         "write_file",
         "apply_workspace_patch",
         "execute_code",
@@ -257,9 +257,42 @@ def test_tool_descriptor_and_read_only_fail_closed(monkeypatch: pytest.MonkeyPat
     assert is_tool_read_only("unregistered_ro", tool=fake_self_declared) is False
 
     # Registered read-only tool with wrapper disqualification returns False.
-    assert is_tool_read_only("read_file", tool=SimpleNamespace(name="read_file", seraph_sensitive_arguments=("x",))) is False
-    assert is_tool_read_only("read_file", tool=SimpleNamespace(name="read_file", seraph_source_context={"src": "mcp"})) is False
-    assert is_tool_read_only("read_file", tool=SimpleNamespace(name="read_file", seraph_read_only=False)) is False
+    assert is_tool_read_only("fill_template", tool=SimpleNamespace(name="fill_template", seraph_sensitive_arguments=("x",))) is False
+    assert is_tool_read_only("fill_template", tool=SimpleNamespace(name="fill_template", seraph_source_context={"src": "mcp"})) is False
+    assert is_tool_read_only("fill_template", tool=SimpleNamespace(name="fill_template", seraph_read_only=False)) is False
+    assert is_tool_read_only("fill_template", tool=SimpleNamespace(name="fill_template", seraph_read_only="yes")) is False
+    assert is_tool_read_only("fill_template", tool=SimpleNamespace(name="fill_template", force_approval=True)) is False
+
+    # __slots__-based wrapper exposing disqualifying attributes is traversed and fails closed.
+    class _SlotWrapper:
+        __slots__ = ("wrapped_tool",)
+
+        def __init__(self, wrapped_tool):
+            self.wrapped_tool = wrapped_tool
+
+    slotted = _SlotWrapper(SimpleNamespace(name="fill_template", force_approval=True))
+    assert is_tool_read_only("fill_template", tool=slotted) is False
+
+    # Wrapper chain exceeding max depth (12) fails closed.
+    deep: object = SimpleNamespace(name="fill_template")
+    for _ in range(13):
+        deep = _SlotWrapper(deep)
+    assert is_tool_read_only("fill_template", tool=deep) is False
+
+    # Real ApprovalTool(force_approval=True) fails closed.
+    from src.tools.approval import ApprovalTool
+
+    class _DummyROTool(Tool):
+        name = "fill_template"
+        description = "dummy"
+        inputs = {"x": {"type": "string", "description": "x"}}
+        output_type = "string"
+
+        def forward(self, x: str) -> str:
+            return x
+
+    gated = ApprovalTool(_DummyROTool(), force_approval=True)
+    assert is_tool_read_only("fill_template", tool=gated) is False
 
     # Non-boolean truthy value fails closed.
     monkeypatch.setitem(
@@ -530,6 +563,8 @@ def test_cache_prefix_digest_flows_into_runtime_metadata_and_rejects_prompt_text
     assert _normalize_cache_prefix_digest("not-a-digest prompt leak") is None
     assert _normalize_cache_prefix_digest(valid_digest.upper()) is None
     assert _normalize_cache_prefix_digest(valid_digest[:-1]) is None
+    assert _normalize_cache_prefix_digest(valid_digest + "\n") is None
+    assert _normalize_cache_prefix_digest(" " + valid_digest) is None
     assert _normalize_cache_prefix_digest(None) is None
 
     # StepExecutor forwards agent.cache_prefix_digest to model.generate only when set.
@@ -602,17 +637,317 @@ def test_cache_prefix_digest_flows_into_runtime_metadata_and_rejects_prompt_text
     assert len(captured_own_calls) == 1
     assert captured_own_calls[0]["cache_prefix_digest"] == valid_digest
 
+    # Verify cache_prefix_digest is stripped BEFORE build_canonical_inference_context payload
+    # and invalid digest normalizes to None without altering routing/payload.
+    captured_payloads: list[dict] = []
+
+    def _fake_build_ctx(_runtime_path, *, payload, **_kwargs):
+        captured_payloads.append(payload)
+        return fake_ctx
+
+    with (
+        patch("src.llm_runtime.assert_runtime_not_revoked"),
+        patch("src.llm_runtime.reject_legacy_external_agent_model"),
+        patch("src.llm_runtime._near_tee_runtime_controls", return_value=None),
+        patch("src.llm_runtime._own_server_runtime_controls", return_value=None),
+        patch("src.llm_runtime._openrouter_runtime_controls", return_value={}),
+        patch("src.llm_runtime._current_llm_request_id", return_value="req-1108-strip"),
+        patch("src.llm_runtime._own_server_completion_sync", side_effect=_fake_own_completion),
+        patch("src.model_fabric.caller_context.is_canonical_inference_route", return_value=True),
+        patch("src.model_fabric.caller_context.build_canonical_inference_context", side_effect=_fake_build_ctx),
+        patch("src.llm_runtime.get_current_trust_principal", return_value=SimpleNamespace(session_id="s1", job_id="j1")),
+    ):
+        model.generate(
+            [{"role": "user", "content": "hi"}],
+            cache_prefix_digest="invalid-prompt-text\n",
+        )
+    assert len(captured_payloads) == 1
+    assert "cache_prefix_digest" not in captured_payloads[0]["options"]
+    assert captured_own_calls[-1]["cache_prefix_digest"] is None
+
+
+def test_parallel_batch_concurrency_cap_and_abort_receipts(monkeypatch: pytest.MonkeyPatch):
+    from src.approval.exceptions import ApprovalRequired
+    from src.auth.cancellation import RuntimeRevokedError
+
+    monkeypatch.setitem(
+        TOOL_METADATA,
+        "ro_probe",
+        {
+            "description": "ro test probe",
+            "policy_modes": ["safe", "balanced", "full"],
+            "execution_boundaries": ["local_compute"],
+            "read_only": True,
+        },
+    )
+
+    # 1. Verify MAX_PARALLEL_READ_ONLY_CALLS = 4 concurrency cap across 6 calls.
+    cap_lock = threading.Lock()
+    active_count = 0
+    max_active = 0
+    four_active = threading.Event()
+    release_all = threading.Event()
+
+    class _CapProbe(Tool):
+        name = "ro_probe"
+        description = "cap probe"
+        inputs = {"label": {"type": "string", "description": "label"}}
+        output_type = "string"
+
+        def forward(self, label: str) -> str:
+            nonlocal active_count, max_active
+            with cap_lock:
+                active_count += 1
+                max_active = max(max_active, active_count)
+                if active_count == 4:
+                    four_active.set()
+            assert four_active.wait(timeout=5.0)
+            release_all.wait(timeout=5.0)
+            with cap_lock:
+                active_count -= 1
+            return f"ok:{label}"
+
+    # Release gate as soon as 4 workers are active simultaneously.
+    def _releaser() -> None:
+        assert four_active.wait(timeout=5.0)
+        release_all.set()
+
+    releaser_thread = threading.Thread(target=_releaser, daemon=True)
+    releaser_thread.start()
+    turn_cap = _FakeTurn()
+    exec_cap = StepExecutor(turn_cap, _make_agent([_CapProbe()]))
+    exec_cap._step = 1
+    step_cap = ActionStep(step_number=1, timing=Timing(start_time=0.0))
+    items_cap = list(
+        exec_cap._process_tool_calls(
+            _msg_with_calls(*[(f"c{i}", "ro_probe", {"label": f"l{i}"}) for i in range(6)]),
+            step_cap,
+        )
+    )
+    releaser_thread.join(timeout=5.0)
+    assert max_active == 4
+    outputs_cap = [item for item in items_cap if hasattr(item, "observation")]
+    assert [o.id for o in outputs_cap] == [f"c{i}" for i in range(6)]
+    assert [o[3] for o in turn_cap.outcomes] == ["succeeded"] * 6
+
+    # 2. ApprovalRequired during batch: completed peer recorded succeeded & preserved; in-flight peer recorded unknown.
+    peer_done = threading.Event()
+    inflight_started = threading.Event()
+    release_inflight = threading.Event()
+
+    class _ApprovalBatchProbe(Tool):
+        name = "ro_probe"
+        description = "approval probe"
+        inputs = {"label": {"type": "string", "description": "label"}}
+        output_type = "string"
+
+        def forward(self, label: str) -> str:
+            if label == "ok":
+                peer_done.set()
+                return "done:ok"
+            if label == "pause":
+                assert peer_done.wait(timeout=5.0)
+                assert inflight_started.wait(timeout=5.0)
+                raise ApprovalRequired(
+                    approval_id="apr-batch",
+                    tool_name="ro_probe",
+                    risk_level="high",
+                    summary="Approve",
+                    session_id="s-1",
+                )
+            inflight_started.set()
+            assert release_inflight.wait(timeout=5.0)
+            return "late"
+
+    turn_apr = _FakeTurn()
+    exec_apr = StepExecutor(turn_apr, _make_agent([_ApprovalBatchProbe()]))
+    exec_apr._step = 1
+    step_apr = ActionStep(step_number=1, timing=Timing(start_time=0.0))
+    with pytest.raises(ApprovalRequired):
+        list(
+            exec_apr._process_tool_calls(
+                _msg_with_calls(
+                    ("c0", "ro_probe", {"label": "ok"}),
+                    ("c1", "ro_probe", {"label": "pause"}),
+                    ("c2", "ro_probe", {"label": "inflight"}),
+                ),
+                step_apr,
+            )
+        )
+    release_inflight.set()
+    assert [(o[1], o[3]) for o in turn_apr.outcomes] == [
+        (0, "succeeded"),
+        (1, "no_effect"),
+        (2, "unknown"),
+    ]
+    assert step_apr.observations == "done:ok"
+
+    # 3. RuntimeRevokedError during batch: completed peer recorded succeeded; in-flight peer recorded unknown.
+    peer_done2 = threading.Event()
+    inflight_started2 = threading.Event()
+    release_inflight2 = threading.Event()
+
+    class _RevokeBatchProbe(Tool):
+        name = "ro_probe"
+        description = "revoke probe"
+        inputs = {"label": {"type": "string", "description": "label"}}
+        output_type = "string"
+
+        def forward(self, label: str) -> str:
+            if label == "ok":
+                peer_done2.set()
+                return "done:ok"
+            if label == "revoke":
+                assert peer_done2.wait(timeout=5.0)
+                assert inflight_started2.wait(timeout=5.0)
+                raise RuntimeRevokedError("session revoked")
+            inflight_started2.set()
+            assert release_inflight2.wait(timeout=5.0)
+            return "late"
+
+    turn_rev = _FakeTurn()
+    exec_rev = StepExecutor(turn_rev, _make_agent([_RevokeBatchProbe()]))
+    exec_rev._step = 1
+    step_rev = ActionStep(step_number=1, timing=Timing(start_time=0.0))
+    with pytest.raises(RuntimeRevokedError):
+        list(
+            exec_rev._process_tool_calls(
+                _msg_with_calls(
+                    ("c0", "ro_probe", {"label": "ok"}),
+                    ("c1", "ro_probe", {"label": "revoke"}),
+                    ("c2", "ro_probe", {"label": "inflight"}),
+                ),
+                step_rev,
+            )
+        )
+    release_inflight2.set()
+    assert [(o[1], o[3]) for o in turn_rev.outcomes] == [
+        (0, "succeeded"),
+        (1, "unknown"),
+        (2, "unknown"),
+    ]
+
+    # 4. Mid-batch TimeoutError records "unknown" (never "failed") for started in-flight workers.
+    started_a = threading.Event()
+    started_b = threading.Event()
+    release_timeout = threading.Event()
+
+    class _HangingProbe(Tool):
+        name = "ro_probe"
+        description = "hanging probe"
+        inputs = {"label": {"type": "string", "description": "label"}}
+        output_type = "string"
+
+        def forward(self, label: str) -> str:
+            if label == "a":
+                started_a.set()
+            else:
+                started_b.set()
+            release_timeout.wait(timeout=5.0)
+            return f"late:{label}"
+
+    turn_to = _FakeTurn(deadline=datetime.now(timezone.utc) + timedelta(seconds=60))
+    exec_to = StepExecutor(turn_to, _make_agent([_HangingProbe()]))
+    exec_to._step = 1
+    step_to = ActionStep(step_number=1, timing=Timing(start_time=0.0))
+
+    def _wait_after_start(fs, timeout=None, return_when=None):
+        del timeout, return_when
+        assert started_a.wait(timeout=5.0)
+        assert started_b.wait(timeout=5.0)
+        return set(), set(fs)
+
+    with (
+        patch("src.runtime_plugins.step_executor.wait_futures", side_effect=_wait_after_start),
+        pytest.raises(TimeoutError, match="agent_turn_deadline_expired"),
+    ):
+        list(
+            exec_to._process_tool_calls(
+                _msg_with_calls(
+                    ("c0", "ro_probe", {"label": "a"}),
+                    ("c1", "ro_probe", {"label": "b"}),
+                ),
+                step_to,
+            )
+        )
+    release_timeout.set()
+    assert [(o[1], o[3]) for o in turn_to.outcomes] == [(0, "unknown"), (1, "unknown")]
+
+    # 5. executor.submit() raising records no_effect for all reserved unstarted intents.
+    turn_sub = _FakeTurn()
+    exec_sub = StepExecutor(turn_sub, _make_agent([_BarrierReadTool()]))
+    exec_sub._step = 1
+    step_sub = ActionStep(step_number=1, timing=Timing(start_time=0.0))
+    with (
+        patch("src.runtime_plugins.step_executor.ThreadPoolExecutor.submit", side_effect=RuntimeError("pool full")),
+        pytest.raises(RuntimeError, match="pool full"),
+    ):
+        list(
+            exec_sub._process_tool_calls(
+                _msg_with_calls(
+                    ("c0", "ro_probe", {"label": "a"}),
+                    ("c1", "ro_probe", {"label": "b"}),
+                ),
+                step_sub,
+            )
+        )
+    assert [(o[1], o[3]) for o in turn_sub.outcomes] == [(0, "no_effect"), (1, "no_effect")]
+
+
+def test_structured_error_observation_hardened_redaction():
+    turn = _FakeTurn()
+    executor = StepExecutor(turn, _make_agent([]))
+    secret_hint = "hint " + ("x" * 400) + " github_pat_1234567890abcdef"
+    raw_msg = (
+        '\x1b[31m\u202e{"api_key": "raw_json_secret_99"}\x1b[0m '
+        "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c "
+        "gcp=AIzaSyDummyKeyValue1234567890 "
+        "aws=AKIAIOSFODNN7EXAMPLE "
+        "https://api.telegram.org/bot123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11/sendMessage"
+    )
+    obs = executor._build_error_observation(
+        "tool\x1b[31m\u202e_api_key=name_secret_42",
+        error_code=ToolErrorCode.EXECUTION_FAILED,
+        retryable=True,
+        message=raw_msg,
+        recovery_hint=secret_hint,
+    )
+    rendered = obs.render()
+    for forbidden in (
+        "\x1b",
+        "\u202e",
+        "raw_json_secret_99",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "AIzaSyDummyKeyValue1234567890",
+        "AKIAIOSFODNN7EXAMPLE",
+        "ABC-DEF1234ghIkl-zyx57W2v1u123ew11",
+        "name_secret_42",
+        "github_pat_1234567890abcdef",
+    ):
+        assert forbidden not in rendered, f"leaked {forbidden!r} in {rendered!r}"
+    assert len(obs.recovery_hint) <= 240
+
 
 def test_folded_span_compaction_preserves_prefix_digest_across_turns():
     # With keep_first=2, keep_recent=4, compaction_step=4:
     # len 10..13 align middle_end to 6 (span:2-6); len 14 advances deterministically to 10 (span:2-10).
     base_messages = [
-        {"role": "user" if i % 2 == 0 else "assistant", "content": f"Turn {i}: " + ("payload " * 40), "id": f"m{i}"}
+        {
+            "role": "user" if i % 2 == 0 else "assistant",
+            "content": (
+                "Goal: preserve folded prefix stability. "
+                if i == 0
+                else "Decision: keep compaction deterministic. "
+                if i == 1
+                else f"Turn {i}: " + ("payload " * 40)
+            ),
+            "id": f"m{i}",
+        }
         for i in range(10)
     ]
     w10 = build_structured_context_window(
         base_messages,
-        token_budget=220,
+        token_budget=600,
         keep_first=2,
         keep_recent=4,
         use_llm_summary=False,
@@ -620,10 +955,10 @@ def test_folded_span_compaction_preserves_prefix_digest_across_turns():
     )
     assert len(w10.folded_spans) == 1
     assert w10.prefix_digest
-    # Folded summary precedes volatile context graph block.
+    # Folded summary unconditionally precedes volatile context graph block.
     block_kinds = [b.kind for b in w10.blocks]
-    if ContextBlockKind.CONTEXT_GRAPH in block_kinds:
-        assert block_kinds.index(ContextBlockKind.FOLDED_SUMMARY) < block_kinds.index(ContextBlockKind.CONTEXT_GRAPH)
+    assert ContextBlockKind.CONTEXT_GRAPH in block_kinds
+    assert block_kinds.index(ContextBlockKind.FOLDED_SUMMARY) < block_kinds.index(ContextBlockKind.CONTEXT_GRAPH)
 
     # Adding 1, 2, 3 more turns (including semantic graph triggers) preserves span_id, summary, and prefix_digest!
     for extra in range(1, 4):
@@ -640,7 +975,7 @@ def test_folded_span_compaction_preserves_prefix_digest_across_turns():
         ]
         wn = build_structured_context_window(
             extended,
-            token_budget=220,
+            token_budget=600,
             keep_first=2,
             keep_recent=4,
             use_llm_summary=False,
@@ -658,7 +993,7 @@ def test_folded_span_compaction_preserves_prefix_digest_across_turns():
     ]
     w14 = build_structured_context_window(
         extended_14,
-        token_budget=220,
+        token_budget=600,
         keep_first=2,
         keep_recent=4,
         use_llm_summary=False,

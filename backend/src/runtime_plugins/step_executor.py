@@ -73,11 +73,37 @@ from src.utils.clock import get_clock
 STOP_SEQUENCES = ("Observation:", "Calling tools:")
 MAX_PARALLEL_READ_ONLY_CALLS = 4
 _MAX_ERROR_MESSAGE_CHARS = 240
+_MAX_RECOVERY_HINT_CHARS = 240
+_HEX_DIGITS = frozenset("0123456789abcdef")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_CONTROL_CHAR_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+)
 _CREDENTIAL_KV_RE = re.compile(
-    r"(?i)\b(api[_-]?key|token|secret|password|passwd|passphrase|credential|authorization|cookie)"
+    r"(?i)(['\"]?)(?<![A-Za-z0-9])(api[_-]?key|token|secret|password|passwd|passphrase|credential|authorization|cookie)\1"
     r"\s*([:=])\s*(?:'[^']*'|\"[^\"]*\"|[^\s,;}\]]+)"
 )
+_EXTRA_TOKEN_RE = re.compile(
+    r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"
+    r"|AIza[0-9A-Za-z_-]{16,}"
+    r"|github_pat_[A-Za-z0-9_]{12,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|(?<=/bot)\d{5,}:[A-Za-z0-9_-]{16,}(?=/|$)"
+)
 logger = logging.getLogger(__name__)
+
+
+class _ParallelCallState(StrEnum):
+    PENDING = "pending"
+    STARTED = "started"
+    CANCELLED = "cancelled"
+
+
+class _SkippedBeforeStart:
+    """Sentinel returned when a worker loses the start/cancel transition or sees cancellation before invoke."""
+
+
+_SKIPPED_BEFORE_START = _SkippedBeforeStart()
 
 
 class SkippedCallReason(StrEnum):
@@ -124,14 +150,15 @@ class StructuredToolErrorObservation(BaseModel):
 
 
 def _strip_control_chars(text: str) -> str:
-    return (
-        text.replace("\r", " ")
-        .replace("\n", " ")
-        .replace("\t", " ")
-        .replace("\u2028", " ")
-        .replace("\u2029", " ")
-        .strip()
-    )
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    cleaned = _CONTROL_CHAR_RE.sub(" ", cleaned)
+    return cleaned.strip()
+
+
+def _cap_text(text: str, limit: int) -> str:
+    if len(text) > limit:
+        return text[: max(1, limit - 3)].rstrip() + "..."
+    return text
 
 
 def _classify_tool_error(exc: BaseException, *, is_managed_agent: bool = False) -> tuple[ToolErrorCode, bool, str]:
@@ -294,18 +321,17 @@ You have been provided with these additional arguments, that you can access dire
 
     def _generate_kwargs(self) -> dict[str, Any]:
         digest = getattr(self.agent, "cache_prefix_digest", None)
-        if isinstance(digest, str) and digest:
+        if isinstance(digest, str) and len(digest) == 64 and all(ch in _HEX_DIGITS for ch in digest):
             return {"cache_prefix_digest": digest}
         return {}
 
-    def _redact_error_text(self, text: str) -> str:
+    def _redact_error_text(self, text: str, *, limit: int = _MAX_ERROR_MESSAGE_CHARS) -> str:
         scrubbed = self.sensitive.scrub_text(text)
         scrubbed = sanitize_inline_secrets(scrubbed)
-        scrubbed = _CREDENTIAL_KV_RE.sub(r"\1\2[redacted]", scrubbed)
+        scrubbed = _EXTRA_TOKEN_RE.sub("[redacted]", scrubbed)
+        scrubbed = _CREDENTIAL_KV_RE.sub(r"\1\2\1\3[redacted]", scrubbed)
         cleaned = _strip_control_chars(scrubbed)
-        if len(cleaned) > _MAX_ERROR_MESSAGE_CHARS:
-            return cleaned[: _MAX_ERROR_MESSAGE_CHARS - 3].rstrip() + "..."
-        return cleaned
+        return _cap_text(cleaned, limit)
 
     def _build_error_observation(
         self,
@@ -316,9 +342,9 @@ You have been provided with these additional arguments, that you can access dire
         message: str,
         recovery_hint: str,
     ) -> StructuredToolErrorObservation:
-        safe_tool = _strip_control_chars(str(tool_name))[:80] or "unknown"
-        safe_message = self._redact_error_text(message) or f"{error_code.value}"
-        safe_hint = _strip_control_chars(recovery_hint)
+        safe_tool = self._redact_error_text(str(tool_name), limit=80) or "unknown"
+        safe_message = self._redact_error_text(message, limit=_MAX_ERROR_MESSAGE_CHARS) or error_code.value
+        safe_hint = self._redact_error_text(recovery_hint, limit=_MAX_RECOVERY_HINT_CHARS)
         return StructuredToolErrorObservation(
             error_code=error_code,
             tool_name=safe_tool,
@@ -394,6 +420,14 @@ You have been provided with these additional arguments, that you can access dire
         Call indices and ``tool_intent`` receipts are reserved sequentially on the
         calling thread before workers start. All ``turn`` calls, ``agent.state``
         writes, and ``tool_outcome`` receipts stay on the calling thread.
+
+        Each call transitions ``PENDING -> STARTED | CANCELLED`` under a per-call
+        lock before invoking the tool, so ``no_effect`` is recorded only when a
+        call is proven never to have started. Because Python cannot preempt hung
+        synchronous worker threads, aborting on deadline expiry, interrupt, or
+        revocation exits via ``shutdown(wait=False, cancel_futures=True)`` and
+        records ``outcome="unknown"`` for any worker that already entered
+        ``STARTED`` and has not yet returned.
         """
         from src.agent.tool_calling_agent import control_flow_interrupt, runtime_revocation
         from src.tools.sensitive_arguments import active_binding
@@ -410,42 +444,74 @@ You have been provided with these additional arguments, that you can access dire
             )
             reserved.append((step_index, call_index, context, tool_call))
 
+        def _record_outcome_safe(
+            step_index: int,
+            call_index: int,
+            tool_name: str,
+            outcome: str,
+            details: dict[str, Any] | None = None,
+        ) -> None:
+            try:
+                turn.run_sync(
+                    turn.tool_outcome(
+                        step_index=step_index,
+                        call_index=call_index,
+                        tool_name=tool_name,
+                        outcome=outcome,
+                        details=details,
+                    )
+                )
+            except Exception:
+                logger.warning(
+                    "Turn %s could not record %s receipt for %s:%s (%s)",
+                    turn.job_id, outcome, step_index, call_index, tool_name, exc_info=True,
+                )
+
         deadline_seconds = self._remaining_deadline_seconds()
         if deadline_seconds is not None and deadline_seconds <= 0:
             for step_index, call_index, _context, tool_call in reserved:
-                try:
-                    turn.run_sync(
-                        turn.tool_outcome(
-                            step_index=step_index,
-                            call_index=call_index,
-                            tool_name=tool_call.name,
-                            outcome="no_effect",
-                            details={
-                                "skipped_not_started": True,
-                                "skipped_reason": SkippedCallReason.DEADLINE_EXPIRED.value,
-                            },
-                        )
-                    )
-                except Exception:
-                    logger.warning(
-                        "Turn %s could not record deadline no_effect receipt for %s:%s (%s)",
-                        turn.job_id, step_index, call_index, tool_call.name, exc_info=True,
-                    )
-                    break
+                _record_outcome_safe(
+                    step_index,
+                    call_index,
+                    tool_call.name,
+                    "no_effect",
+                    {
+                        "skipped_not_started": True,
+                        "skipped_reason": SkippedCallReason.DEADLINE_EXPIRED.value,
+                    },
+                )
             return [], TimeoutError("agent_turn_deadline_expired")
 
-        started_flags = [threading.Event() for _ in reserved]
+        call_locks = [threading.Lock() for _ in reserved]
+        call_states = [_ParallelCallState.PENDING for _ in reserved]
+        abort_event = threading.Event()
         sensitive = self.sensitive
 
+        def _cancel_pending(idx: int) -> bool:
+            with call_locks[idx]:
+                if call_states[idx] is _ParallelCallState.PENDING:
+                    call_states[idx] = _ParallelCallState.CANCELLED
+                    return True
+                return False
+
         def _worker(idx: int, ctx: Context, tc: ToolCall) -> Any:
-            started_flags[idx].set()
+            with call_locks[idx]:
+                if call_states[idx] is not _ParallelCallState.PENDING:
+                    return _SKIPPED_BEFORE_START
+                rem = self._remaining_deadline_seconds()
+                if abort_event.is_set() or (rem is not None and rem <= 0):
+                    call_states[idx] = _ParallelCallState.CANCELLED
+                    return _SKIPPED_BEFORE_START
+                call_states[idx] = _ParallelCallState.STARTED
             tool_arguments = tc.arguments or {}
             agent.logger.log(
                 f"Calling tool: '{tc.name}' with arguments: {tool_arguments}", level=LogLevel.INFO
             )
+
             def _run_in_ctx() -> Any:
                 with active_binding(sensitive):
                     return self._call_tool(tc.name, tool_arguments)
+
             return ctx.run(_run_in_ctx)
 
         max_workers = max(1, min(len(reserved), MAX_PARALLEL_READ_ONLY_CALLS))
@@ -461,145 +527,153 @@ You have been provided with these additional arguments, that you can access dire
 
         try:
             for idx, (_step_index, _call_index, context, tool_call) in enumerate(reserved):
-                fut = executor.submit(_worker, idx, context, tool_call)
+                try:
+                    fut = executor.submit(_worker, idx, context, tool_call)
+                except BaseException as exc:  # noqa: BLE001 - clean up unstarted intents and re-raise
+                    abort_event.set()
+                    fatal_error = exc
+                    for j in range(idx, len(reserved)):
+                        _cancel_pending(j)
+                    for prev_idx, prev_fut in enumerate(futures):
+                        if prev_fut.cancel():
+                            _cancel_pending(prev_idx)
+                    break
                 futures.append(fut)
                 future_to_index[fut] = idx
 
-            pending: set[Future[Any]] = set(futures)
-            deadline_at = (
-                get_clock().monotonic() + deadline_seconds
-                if deadline_seconds is not None
-                else None
-            )
-            while pending:
-                if deadline_at is not None:
-                    remaining = deadline_at - get_clock().monotonic()
-                    if remaining <= 0:
-                        fatal_error = TimeoutError("agent_turn_deadline_expired")
-                        for fut in pending:
-                            fut.cancel()
-                        break
-                    done, pending = wait_futures(pending, timeout=remaining, return_when=FIRST_COMPLETED)
-                    if not done:
-                        fatal_error = TimeoutError("agent_turn_deadline_expired")
-                        for fut in pending:
-                            fut.cancel()
+            if fatal_error is None:
+                pending: set[Future[Any]] = set(futures)
+                deadline_at = (
+                    get_clock().monotonic() + deadline_seconds
+                    if deadline_seconds is not None
+                    else None
+                )
+                while pending:
+                    if deadline_at is not None:
+                        remaining = deadline_at - get_clock().monotonic()
+                        if remaining <= 0:
+                            abort_event.set()
+                            fatal_error = TimeoutError("agent_turn_deadline_expired")
+                            for fut in pending:
+                                fut.cancel()
+                                _cancel_pending(future_to_index[fut])
+                            break
+                        done, pending = wait_futures(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+                        if not done:
+                            abort_event.set()
+                            fatal_error = TimeoutError("agent_turn_deadline_expired")
+                            for fut in pending:
+                                fut.cancel()
+                                _cancel_pending(future_to_index[fut])
+                            break
+                    else:
+                        done, pending = wait_futures(pending, return_when=FIRST_COMPLETED)
+
+                    for fut in done:
+                        idx = future_to_index[fut]
+                        try:
+                            value = fut.result()
+                            if value is _SKIPPED_BEFORE_START:
+                                results[idx] = (_SKIPPED_BEFORE_START, None, False)
+                            else:
+                                results[idx] = (value, None, True)
+                        except BaseException as exc:  # noqa: BLE001 - classified below
+                            results[idx] = (None, exc, True)
+                            if (
+                                control_flow_interrupt(exc) is not None
+                                or runtime_revocation(exc) is not None
+                                or not isinstance(exc, AgentError)
+                            ):
+                                abort_event.set()
+                                fatal_error = exc if fatal_error is None else fatal_error
+                                for other in pending:
+                                    other.cancel()
+                                    _cancel_pending(future_to_index[other])
+                    if fatal_error is not None:
                         break
                 else:
-                    done, pending = wait_futures(pending, return_when=FIRST_COMPLETED)
-
-                for fut in done:
-                    idx = future_to_index[fut]
-                    try:
-                        value = fut.result()
-                        results[idx] = (value, None, True)
-                    except BaseException as exc:  # noqa: BLE001 - classified below
-                        results[idx] = (None, exc, True)
-                        if (
-                            control_flow_interrupt(exc) is not None
-                            or runtime_revocation(exc) is not None
-                            or not isinstance(exc, AgentError)
-                        ):
-                            fatal_error = exc if fatal_error is None else fatal_error
-                            for other in pending:
-                                other.cancel()
-                if fatal_error is not None:
-                    break
-            else:
-                all_done = True
+                    all_done = True
         finally:
             executor.shutdown(wait=all_done, cancel_futures=not all_done)
 
-        # Record tool outcomes accurately for every call on the calling thread in input order.
-        is_fatal_unwind = (
+        is_fatal_non_interrupt = (
             fatal_error is not None
             and not isinstance(fatal_error, AgentError)
             and control_flow_interrupt(fatal_error) is None
+            and not isinstance(fatal_error, TimeoutError)
         )
         outcomes_recorded: list[tuple[ToolCall, ToolOutput | None, BaseException | None]] = []
         first_error: BaseException | None = None
 
+        # First pass: record truthful receipts for every reserved call in input order.
         for idx, (step_index, call_index, _context, tool_call) in enumerate(reserved):
             value, item_exc, completed = results[idx]
             if completed and item_exc is None:
-                if not is_fatal_unwind:
-                    turn.run_sync(
-                        turn.tool_outcome(
-                            step_index=step_index,
-                            call_index=call_index,
-                            tool_name=tool_call.name,
-                            outcome="succeeded",
-                        )
-                    )
-                if first_error is None and fatal_error is None:
-                    tool_output = self._format_tool_output(tool_call, value)
-                    outcomes_recorded.append((tool_call, tool_output, None))
+                # Always record succeeded for completed peers, even when another peer revoked/paused.
+                _record_outcome_safe(step_index, call_index, tool_call.name, "succeeded")
             elif completed and item_exc is not None:
-                no_effect = control_flow_interrupt(item_exc) is not None
-                if not (
-                    not isinstance(item_exc, AgentError) and not no_effect
-                ):
-                    try:
-                        turn.run_sync(
-                            turn.tool_outcome(
-                                step_index=step_index,
-                                call_index=call_index,
-                                tool_name=tool_call.name,
-                                outcome="no_effect" if no_effect else "failed",
-                            )
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Turn %s could not record outcome receipt for %s:%s (%s)",
-                            turn.job_id, step_index, call_index, tool_call.name, exc_info=True,
-                        )
-                if first_error is None:
-                    first_error = item_exc
-                    outcomes_recorded.append((tool_call, None, item_exc))
+                if control_flow_interrupt(item_exc) is not None:
+                    _record_outcome_safe(step_index, call_index, tool_call.name, "no_effect")
+                elif isinstance(item_exc, AgentError):
+                    _record_outcome_safe(step_index, call_index, tool_call.name, "failed")
+                else:
+                    _record_outcome_safe(
+                        step_index,
+                        call_index,
+                        tool_call.name,
+                        "unknown",
+                        {"in_flight_error": type(item_exc).__name__},
+                    )
             else:
-                # Did not complete before deadline/cancel.
-                if not started_flags[idx].is_set() and (
-                    isinstance(fatal_error, TimeoutError)
-                    or (fatal_error is not None and control_flow_interrupt(fatal_error) is not None)
-                ):
+                with call_locks[idx]:
+                    state = call_states[idx]
+                if state is _ParallelCallState.CANCELLED:
                     reason = (
                         SkippedCallReason.DEADLINE_EXPIRED
                         if isinstance(fatal_error, TimeoutError)
                         else SkippedCallReason.APPROVAL_OR_CLARIFICATION_PAUSE
+                        if fatal_error is not None and control_flow_interrupt(fatal_error) is not None
+                        else SkippedCallReason.STREAM_ABORTED
                     )
-                    try:
-                        turn.run_sync(
-                            turn.tool_outcome(
-                                step_index=step_index,
-                                call_index=call_index,
-                                tool_name=tool_call.name,
-                                outcome="no_effect",
-                                details={
-                                    "skipped_not_started": True,
-                                    "skipped_reason": reason.value,
-                                },
-                            )
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Turn %s could not record skipped receipt for %s:%s (%s)",
-                            turn.job_id, step_index, call_index, tool_call.name, exc_info=True,
-                        )
-                elif started_flags[idx].is_set() and isinstance(fatal_error, TimeoutError):
-                    try:
-                        turn.run_sync(
-                            turn.tool_outcome(
-                                step_index=step_index,
-                                call_index=call_index,
-                                tool_name=tool_call.name,
-                                outcome="failed",
-                            )
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Turn %s could not record timeout outcome for %s:%s (%s)",
-                            turn.job_id, step_index, call_index, tool_call.name, exc_info=True,
-                        )
+                    _record_outcome_safe(
+                        step_index,
+                        call_index,
+                        tool_call.name,
+                        "no_effect",
+                        {"skipped_not_started": True, "skipped_reason": reason.value},
+                    )
+                else:
+                    # Transitioned to STARTED and still running on abort/timeout/interrupt: never "failed".
+                    abort_reason = (
+                        SkippedCallReason.DEADLINE_EXPIRED.value
+                        if isinstance(fatal_error, TimeoutError)
+                        else SkippedCallReason.APPROVAL_OR_CLARIFICATION_PAUSE.value
+                        if fatal_error is not None and control_flow_interrupt(fatal_error) is not None
+                        else type(fatal_error).__name__ if fatal_error is not None else "unknown"
+                    )
+                    _record_outcome_safe(
+                        step_index,
+                        call_index,
+                        tool_call.name,
+                        "unknown",
+                        {"in_flight_at_abort": True, "abort_reason": abort_reason},
+                    )
+
+        # Second pass: build emitted outputs in exact input order, preserving completed peers
+        # before raising AgentError or control-flow interrupts so resume context stays accurate.
+        if not is_fatal_non_interrupt:
+            for idx, (_step_index, _call_index, _context, tool_call) in enumerate(reserved):
+                value, item_exc, completed = results[idx]
+                if completed and item_exc is None:
+                    tool_output = self._format_tool_output(tool_call, value)
+                    outcomes_recorded.append((tool_call, tool_output, None))
+            for idx, (_step_index, _call_index, _context, tool_call) in enumerate(reserved):
+                _value, item_exc, completed = results[idx]
+                if completed and item_exc is not None:
+                    if first_error is None:
+                        first_error = item_exc
+                        outcomes_recorded.append((tool_call, None, item_exc))
+                        break
 
         return outcomes_recorded, (fatal_error if fatal_error is not None else first_error)
 
@@ -953,12 +1027,15 @@ You have been provided with these additional arguments, that you can access dire
         agent = self.agent
         available_tools = {**agent.tools, **agent.managed_agents}
         if tool_name not in available_tools:
+            sorted_names = sorted(available_tools)
+            shown = sorted_names[:12]
+            suffix = f" (+{len(sorted_names) - 12} more)" if len(sorted_names) > 12 else ""
             obs = self._build_error_observation(
                 tool_name,
                 error_code=ToolErrorCode.UNKNOWN_TOOL,
                 retryable=False,
                 message=f"Unknown tool '{tool_name}'.",
-                recovery_hint=f"Choose one of the available tools: {', '.join(sorted(available_tools))}.",
+                recovery_hint=f"Choose one of the available tools: {', '.join(shown)}{suffix}.",
             )
             raise AgentToolExecutionError(obs.render(), agent.logger)
         tool = available_tools[tool_name]
@@ -978,7 +1055,7 @@ You have been provided with these additional arguments, that you can access dire
                 tool_name,
                 error_code=ToolErrorCode.INVALID_ARGUMENTS,
                 retryable=True,
-                message=f"{type(e).__name__}: {e}",
+                message=f"{type(e).__name__}: invalid arguments for tool schema.",
                 recovery_hint="Check required argument names and types for this tool and retry.",
             )
             raise AgentToolCallError(obs.render(), agent.logger) from e

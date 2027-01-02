@@ -2966,13 +2966,12 @@ _HEX_DIGITS = frozenset("0123456789abcdef")
 
 
 def _normalize_cache_prefix_digest(value: object) -> str | None:
-    """Accept only a 64-char lowercase SHA-256 hex digest for observability metadata."""
+    """Accept only an exact 64-char lowercase SHA-256 hex digest for observability metadata."""
     if not isinstance(value, str):
         return None
-    normalized = value.strip()
-    if len(normalized) != 64 or not all(ch in _HEX_DIGITS for ch in normalized):
+    if len(value) != 64 or not all(ch in _HEX_DIGITS for ch in value):
         return None
-    return normalized
+    return value
 
 
 def _near_tee_completion_sync(

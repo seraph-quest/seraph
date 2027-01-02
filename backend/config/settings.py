@@ -239,6 +239,16 @@ class Settings(BaseSettings):
     # ADR-035 amendment #1178: background, informational re-read of NEAR's
     # public catalog for enabled NEAR TEE slots (never blocks dispatch).
     near_tee_catalog_refresh_enabled: bool = True
+    # ADR-042 (#1472): explicit opt-in NEAR TEE cryptographic attestation and
+    # operator-pinned offline trust-anchor paths (zero OS trust-store fallback,
+    # zero network fetch, zero ambient credentials).
+    near_attestation_enabled: bool = False
+    near_attestation_intel_root_ca_path: str | None = None
+    near_attestation_tdx_collateral_path: str | None = None
+    near_attestation_nras_jwks_path: str | None = None
+    near_attestation_nras_issuer: str | None = None
+    near_attestation_expected_mr_td: str | None = None
+    near_attestation_expected_rtmrs_path: str | None = None
     proactivity_level: int = 3  # 1-5 scale
     morning_briefing_hour: int = 8
     evening_review_hour: int = 21

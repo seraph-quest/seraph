@@ -9,7 +9,7 @@ recipient before it can dispatch.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from hashlib import sha256
 from hmac import compare_digest
@@ -236,6 +236,64 @@ class TcbPolicyEvaluation:
             raise NearAttestationDenied("near_attestation_tcb_rejected")
 
 
+_INSPECTED_PAYLOAD_TOKEN = object()
+
+
+@dataclass(frozen=True)
+class PayloadSensitivityAttestation:
+    """Content-free proof that a request payload was inspected locally.
+
+    Only ``inspect_payload_sensitivity`` stamps the module-private token so
+    callers cannot forge a non-sensitive verdict to bypass TCB policy checks.
+    """
+
+    task_class: str | None
+    runtime_path: str | None
+    is_sensitive: bool
+    _token: object = field(default=None, repr=False, compare=False)
+
+    def is_valid_non_sensitive(
+        self,
+        *,
+        task_class: str | None,
+        runtime_path: str | None,
+    ) -> bool:
+        return (
+            self._token is _INSPECTED_PAYLOAD_TOKEN
+            and self.is_sensitive is False
+            and self.task_class == task_class
+            and self.runtime_path == runtime_path
+            and isinstance(task_class, str)
+            and task_class in OUTDATED_TCB_ELIGIBLE_TASK_CLASSES
+            and isinstance(runtime_path, str)
+            and runtime_path in OUTDATED_TCB_ELIGIBLE_RUNTIME_PATHS
+        )
+
+
+def inspect_payload_sensitivity(
+    task_class: str | None,
+    *,
+    payload_text: str | None = None,
+    payload: object | None = None,
+    secret_markers: Iterable[str] | None = None,
+    runtime_path: str | None = None,
+) -> PayloadSensitivityAttestation:
+    """Inspect a payload locally and return a content-free sensitivity attestation."""
+    sensitive = is_non_overridable_sensitive_route(
+        task_class,
+        payload_text=payload_text,
+        payload=payload,
+        secret_markers=secret_markers,
+        runtime_path=runtime_path,
+    )
+    return PayloadSensitivityAttestation(
+        task_class=task_class,
+        runtime_path=runtime_path,
+        is_sensitive=bool(sensitive),
+        _token=_INSPECTED_PAYLOAD_TOKEN,
+    )
+
+
 def evaluate_tcb_policy(
     raw_tcb_status: str | TcbVerificationStatus,
     *,
@@ -246,6 +304,7 @@ def evaluate_tcb_policy(
     payload: object | None = None,
     secret_markers: Iterable[str] | None = None,
     runtime_path: str | None = None,
+    payload_inspection: PayloadSensitivityAttestation | None = None,
 ) -> TcbPolicyEvaluation:
     """Enforce fail-closed UpToDate default and closed sensitive-route override gate."""
     if debug_enabled is not False:
@@ -267,7 +326,19 @@ def evaluate_tcb_policy(
                 "near_attestation_tcb_rejected",
                 operator_message=OUTDATED_TCB_REFUSAL_MESSAGE,
             )
-        if is_non_overridable_sensitive_route(
+        if payload_text is None and payload is None and isinstance(payload_inspection, PayloadSensitivityAttestation):
+            if (
+                contains_secret_markers(secret_markers=secret_markers)
+                or not payload_inspection.is_valid_non_sensitive(
+                    task_class=task_class,
+                    runtime_path=runtime_path,
+                )
+            ):
+                raise NearAttestationDenied(
+                    "near_attestation_tcb_sensitive_route_denied",
+                    operator_message=OUTDATED_TCB_REFUSAL_MESSAGE,
+                )
+        elif is_non_overridable_sensitive_route(
             task_class,
             payload_text=payload_text,
             payload=payload,
@@ -493,6 +564,7 @@ def _check_quote(
     payload: object | None = None,
     secret_markers: Iterable[str] | None = None,
     runtime_path: str | None = None,
+    payload_inspection: PayloadSensitivityAttestation | None = None,
 ) -> TcbPolicyEvaluation:
     evaluation = evaluate_tcb_policy(
         quote.tcb_status,
@@ -503,6 +575,7 @@ def _check_quote(
         payload=payload,
         secret_markers=secret_markers,
         runtime_path=runtime_path,
+        payload_inspection=payload_inspection,
     )
     if len(nonce) != 32 or len(quote.report_data) != 64:
         raise NearAttestationDenied("near_attestation_report_data_invalid")
@@ -531,6 +604,7 @@ def check_gateway_binding(
     payload: object | None = None,
     secret_markers: Iterable[str] | None = None,
     runtime_path: str | None = None,
+    payload_inspection: PayloadSensitivityAttestation | None = None,
 ) -> TcbPolicyEvaluation:
     """Check the Ed25519 gateway's signed binding to the observed TLS SPKI."""
     if len(signer) != 32:
@@ -549,6 +623,7 @@ def check_gateway_binding(
         payload=payload,
         secret_markers=secret_markers,
         runtime_path=runtime_path,
+        payload_inspection=payload_inspection,
     )
 
 
@@ -570,6 +645,7 @@ def check_model_binding(
     payload: object | None = None,
     secret_markers: Iterable[str] | None = None,
     runtime_path: str | None = None,
+    payload_inspection: PayloadSensitivityAttestation | None = None,
 ) -> TcbPolicyEvaluation:
     """Check the Ed25519 model key, requested identity and GPU challenge.
 
@@ -600,6 +676,7 @@ def check_model_binding(
         payload=payload,
         secret_markers=secret_markers,
         runtime_path=runtime_path,
+        payload_inspection=payload_inspection,
     )
     if gpu.overall_passed is not True:
         raise NearAttestationDenied("near_attestation_gpu_rejected")

@@ -13,7 +13,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import socket
 import threading
 
 import pytest
@@ -22,10 +21,9 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
-from sqlmodel import SQLModel
 
 from config.settings import settings
-from src.db.engine import create_database_engine, get_session, override_session_factory
+from src.db.engine import get_session, override_session_factory
 from src.db.models import AuditEvent, Goal, Memory, OperatorSession, RuntimeCompositionState, WorkflowRunState
 from src.runtime_plugins.contracts import METHOD_DOMAINS, validate_result
 from src.runtime_plugins.dispatch import (
@@ -55,15 +53,6 @@ needs_host = pytest.mark.skipif(
     not NODE or not Path(NODE).is_file() or not (PACKAGE / "node_modules/cordis").is_dir()
     or not (PACKAGE / "dist/build-manifest.json").is_file(),
     reason="reviewed Cordis test node/package not built (set SERAPH_CORDIS_TEST_NODE)")
-
-
-def _deny_external_transport(monkeypatch):
-    def denied(*_args, **_kwargs):
-        raise RuntimeError("external transport denied in #1007 acceptance tests")
-    monkeypatch.setattr(socket.socket, "connect", denied)
-    monkeypatch.setattr(socket.socket, "connect_ex", denied)
-    monkeypatch.setattr(socket, "create_connection", denied)
-    monkeypatch.setattr(socket, "getaddrinfo", denied)
 
 
 async def _goal(operator, *, goal_id="goal-1007", description="private goal plan"):
@@ -871,10 +860,11 @@ async def test_native_reports_plugin_digests_and_mismatch_fences(native_live_hos
     assert reported == dict(host.reviewed.plugin_digests) and len(set(reported.values())) == len(reported)
     original_digest = host.reviewed.plugin_digests["seraph.tasks.v1"]
     replace_plugin_digest(host, "seraph.tasks.v1", "0" * 64)
-    assert host.boot_proof("seraph.tasks.v1", original_digest) is None
     fenced = await host.refresh_status()
-    fenced_digests = {item["id"]: item["digest"] for item in fenced["plugins"]}
-    assert fenced_digests["seraph.tasks.v1"] == "0" * 64
+    assert fenced["state"] != "ready" or fenced["readiness"]["state"] != "verified"
+    assert fenced["reason"] == "native_plugin_digest_mismatch"
+    assert host.boot_proof("seraph.tasks.v1", original_digest) is None
+    assert host.boot_proof("seraph.tasks.v1", "0" * 64) is None
 
 
 

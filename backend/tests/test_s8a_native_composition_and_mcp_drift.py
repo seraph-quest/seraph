@@ -332,8 +332,15 @@ async def test_native_composition_host_lifecycle_refresh_restart_and_rust_edge_p
     assert refreshed["readiness"]["state"] == "verified"
     assert refreshed["readiness"]["checked_at"] is not None
 
-    # restart_deferred rejects mismatched boot_nonce and restarts on matching nonce
+    # restart_deferred rejects non-deferred READY hosts, mismatched boot_nonce,
+    # and restarts only a BLOCKED/PROVIDER_HANDSHAKE_DEFERRED boot matching nonce.
+    from src.runtime_plugins.bridge import PROVIDER_HANDSHAKE_DEFERRED
+
     original_nonce = host.boot_nonce
+    assert await host.restart_deferred(original_nonce) is False
+    assert host.boot_nonce == original_nonce
+    host.state = NativeHostState.BLOCKED.value
+    host.reason = PROVIDER_HANDSHAKE_DEFERRED
     assert await host.restart_deferred("wrong-nonce") is False
     assert host.boot_nonce == original_nonce
     assert await host.restart_deferred(original_nonce) is True

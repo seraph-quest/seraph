@@ -613,13 +613,26 @@ class NativeCompositionHost:
         reports: list[dict[str, Any]],
         *,
         require_worker_domains: bool = False,
+        existing_plugins: Sequence[Mapping[str, Any]] | None = None,
     ) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
-        """Store provider reports (preserving duplicates) and compute per-domain readiness."""
+        """Store provider reports (preserving duplicates) and compute per-domain readiness.
+
+        When ``existing_plugins`` is provided (e.g. ``refresh_status``), any
+        plugin whose running digest differs from ``reviewed.plugin_digests``
+        fences the host immediately instead of overwriting the recorded digest.
+        """
         grouped: dict[str, list[dict[str, Any]]] = {}
         for idx, item in enumerate(reports):
             key = str(item.get("domain") or item.get("provider") or idx)
             grouped.setdefault(key, []).append(item)
         self._provider_reports = grouped
+
+        existing_digests: dict[str, Any] = {}
+        if existing_plugins is not None:
+            for existing in existing_plugins:
+                existing_id = existing.get("id")
+                if isinstance(existing_id, str) and existing_id:
+                    existing_digests[existing_id] = existing.get("digest")
 
         required_domains = _worker_reported_domains() if require_worker_domains else frozenset()
         spec_by_domain = {spec.domain: spec for spec in reviewed.services}
@@ -627,6 +640,20 @@ class NativeCompositionHost:
         blocked_pinned: list[tuple[str, str]] = []
         for domain in reviewed.topological_order:
             spec = spec_by_domain[domain]
+            expected_digest = reviewed.plugin_digests[domain]
+            if domain in existing_digests and existing_digests[domain] != expected_digest:
+                mismatch_reason = "native_plugin_digest_mismatch"
+                blocked_pinned.append((domain, mismatch_reason))
+                plugins.append({
+                    "id": domain,
+                    "state": NativeHostState.BLOCKED.value,
+                    "reason": mismatch_reason,
+                    "digest": existing_digests[domain],
+                    "bundle": spec.bundle,
+                    "pinned": spec.pinned,
+                    "provider": spec.provider,
+                })
+                continue
             healthy, failure_reason = _evaluate_provider_report(
                 grouped.get(domain),
                 required=domain in required_domains,
@@ -643,7 +670,7 @@ class NativeCompositionHost:
                 "id": domain,
                 "state": plugin_state,
                 "reason": plugin_reason,
-                "digest": reviewed.plugin_digests[domain],
+                "digest": expected_digest,
                 "bundle": spec.bundle,
                 "pinned": spec.pinned,
                 "provider": spec.provider,
@@ -677,15 +704,12 @@ class NativeCompositionHost:
             self.reason = exc.reason_code
             return self.snapshot()
 
-        # Allocate 64-hex-char boot_nonce (matching CordisHost / contracts.SHA)
-        # before reading provider reports so worker handshake windows and
-        # OriginalServiceInvocation witnesses bind to this exact boot.
-        from .bridge import PROVIDER_HANDSHAKE_DEFERRED
+        # Snapshot sources once per boot before awaiting so a teardown clearing
+        # them mid-start cannot admit a boot without its reports/facades.
+        from .bridge import ProviderHandshakeDeferred
 
-        self._boot_sources = (
-            self.provider_reports_source is not None,
-            self.facade_activation_source is not None,
-        )
+        reports_source, activation_source = self.provider_reports_source, self.facade_activation_source
+        self._boot_sources = (reports_source is not None, activation_source is not None)
         self.boot_nonce = secrets.token_hex(32)
         self.reviewed = reviewed
         if self._native_services and self.service_dispatch is None:
@@ -700,11 +724,21 @@ class NativeCompositionHost:
         self._out_seq = 0
         self._unresolved = 0
         try:
-            reports = await self._collect_provider_reports()
+            reports = await self._collect_provider_reports(source=reports_source)
+        except asyncio.CancelledError:
+            self.reviewed = None
+            self.boot_nonce = None
+            self._boot_sources = (False, False)
+            self._plugins = []
+            self._provider_reports.clear()
+            self._facade_activations.clear()
+            self.state = NativeHostState.BLOCKED.value
+            self.reason = "native_start_cancelled"
+            raise
         except Exception as exc:
             reason = _failure_reason_for(exc, "native_provider_reports_failed")
             self.reviewed = None
-            if reason != PROVIDER_HANDSHAKE_DEFERRED:
+            if not isinstance(exc, ProviderHandshakeDeferred):
                 self.boot_nonce = None
             self._plugins = []
             self._provider_reports.clear()
@@ -716,7 +750,7 @@ class NativeCompositionHost:
         self._plugins, blocked_pinned = self._apply_provider_reports(
             reviewed,
             reports,
-            require_worker_domains=self.provider_reports_source is not None,
+            require_worker_domains=reports_source is not None,
         )
         self._readiness_checked_at = int(get_clock().time() * 1000)
         if blocked_pinned:
@@ -729,16 +763,28 @@ class NativeCompositionHost:
         self.state = NativeHostState.READY.value
         self.reason = None
 
-        activation_source = self.facade_activation_source
         if activation_source is not None:
             try:
                 activated = activation_source(self)
                 if inspect.isawaitable(activated):
                     await activated
+            except asyncio.CancelledError:
+                self.reviewed = None
+                self.boot_nonce = None
+                self._boot_sources = (False, False)
+                self._plugins = [
+                    {**item, "state": NativeHostState.BLOCKED.value, "reason": "native_start_cancelled"}
+                    for item in self._plugins
+                ]
+                self._provider_reports.clear()
+                self._facade_activations.clear()
+                self.state = NativeHostState.BLOCKED.value
+                self.reason = "native_start_cancelled"
+                raise
             except Exception as exc:
                 reason = _failure_reason_for(exc, "native_facade_activation_failed")
                 self.reviewed = None
-                if reason != PROVIDER_HANDSHAKE_DEFERRED:
+                if not isinstance(exc, ProviderHandshakeDeferred):
                     self.boot_nonce = None
                 self._plugins = [
                     {**item, "state": NativeHostState.BLOCKED.value, "reason": reason}
@@ -919,7 +965,7 @@ class NativeCompositionHost:
         async with self._lifecycle_lock:
             if boot_nonce is None or self.boot_nonce is None or boot_nonce != self.boot_nonce:
                 return False
-            if self.state == NativeHostState.BLOCKED.value and self.reason != PROVIDER_HANDSHAKE_DEFERRED:
+            if self.state != NativeHostState.BLOCKED.value or self.reason != PROVIDER_HANDSHAKE_DEFERRED:
                 return False
             if self._boot_sources != (
                 self.provider_reports_source is not None,
@@ -980,6 +1026,7 @@ class NativeCompositionHost:
                 original_reviewed,
                 reports,
                 require_worker_domains=source is not None,
+                existing_plugins=self._plugins,
             )
             if blocked_pinned:
                 self.state = NativeHostState.BLOCKED.value

@@ -146,6 +146,27 @@ async def test_a_transition_never_switches_under_a_live_legacy_turn(accounting_d
             assert closed.value.reason_code == "composition_transition_in_progress"
         moved = await transition_domain(AGENT_LOOP_DOMAIN, "native", host=host, actor="operator:test")
         assert moved["owner_kind"] == "native" and moved["state"] == "ready"
+        # Boot migration also defers while a legacy turn is live.
+        from src.db.engine import get_session
+        from src.db.models import RuntimeCompositionState
+        from sqlalchemy import update
+
+        async with get_session() as db:
+            await db.execute(
+                update(RuntimeCompositionState)
+                .where(RuntimeCompositionState.runtime_domain == AGENT_LOOP_DOMAIN)
+                .values(owner_kind="cordis", epoch=moved["epoch"] + 1)
+            )
+        legacy_turns.enter(AGENT_LOOP_DOMAIN)
+        try:
+            receipts = _by_domain(await run_boot_cutover(host))
+        finally:
+            legacy_turns.leave(AGENT_LOOP_DOMAIN)
+        assert receipts[AGENT_LOOP_DOMAIN] == {
+            "runtime_domain": AGENT_LOOP_DOMAIN,
+            "action": "deferred",
+            "reason": "composition_not_quiescent",
+        }
 
 
 async def test_operator_api_requires_auth_confirmation_and_a_manifest_domain(accounting_db, real_auth, monkeypatch):  # noqa: F811

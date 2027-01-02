@@ -132,6 +132,10 @@ async def test_restart_deferred_only_touches_the_boot_that_was_deferred():
     assert await host.restart_deferred(None) is False
     assert await host.restart_deferred("5" * 64) is False
     assert host.state == NativeHostState.STOPPED.value and not host.admitting
+    host.state, host.reason, host.boot_nonce = NativeHostState.STOPPED.value, None, "5" * 64
+    assert await host.restart_deferred("5" * 64) is False and host.boot_nonce == "5" * 64
+    host.state, host.reason, host.boot_nonce = NativeHostState.READY.value, None, "5" * 64
+    assert await host.restart_deferred("5" * 64) is False and host.boot_nonce == "5" * 64
     host.state, host.reason, host.boot_nonce = NativeHostState.BLOCKED.value, "native_provider_reports_failed", "5" * 64
     assert await host.restart_deferred("5" * 64) is False and not host.admitting
     host.reason = PROVIDER_HANDSHAKE_DEFERRED
@@ -418,6 +422,7 @@ async def test_a_teardown_while_the_restart_waits_never_admits_a_boot_without_it
     await worker._handshake_recovery
     await stopping[0]
     assert not host.admitting
+    assert host.boot_nonce is None
     assert host.state == NativeHostState.STOPPED.value
     assert host.snapshot()["cleanup"]["process_reaped"] is True
     assert windows == [deferred_boot]

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 import inspect
 import json
@@ -83,17 +83,19 @@ async def service_db(tmp_path: Path, monkeypatch: Any) -> AsyncIterator[Path]:
     deny_sockets(monkeypatch)
     db_path = root / "seraph.db"
     engine = create_test_engine(db_path)
-    async with engine.begin() as connection:
-        await connection.run_sync(SQLModel.metadata.create_all)
-        assert await connection.run_sync(seed_legacy_inventory_sync) == len(DOMAINS)
-        # A non-empty inventory is never reseeded or repaired.
-        assert await connection.run_sync(seed_legacy_inventory_sync) == 0
-    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     try:
+        async with engine.begin() as connection:
+            await connection.run_sync(SQLModel.metadata.create_all)
+            assert await connection.run_sync(seed_legacy_inventory_sync) == len(DOMAINS)
+            # A non-empty inventory is never reseeded or repaired.
+            assert await connection.run_sync(seed_legacy_inventory_sync) == 0
+        factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
         with override_session_factory(factory):
-            yield db_path
-            await drain_tracked_tasks(timeout_seconds=5.0)
-            await asyncio.to_thread(join_tracked_threads, timeout_seconds=5.0)
+            try:
+                yield db_path
+            finally:
+                await drain_tracked_tasks(timeout_seconds=5.0)
+                await asyncio.to_thread(join_tracked_threads, timeout_seconds=5.0)
     finally:
         await engine.dispose()
 
@@ -415,7 +417,7 @@ def persisted_copies(text_value: str, *, root: Path | None = None) -> list[str]:
     """Every place outside the canonical memory tables where ``text_value`` rests."""
     workspace = root or Path(settings.workspace_dir)
     found: list[str] = []
-    with sqlite3.connect(workspace / "seraph.db") as connection:
+    with closing(sqlite3.connect(workspace / "seraph.db")) as connection:
         tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
         for table in tables:
             if table.startswith("memor"):

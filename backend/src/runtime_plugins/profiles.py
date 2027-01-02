@@ -238,19 +238,29 @@ def reviewed_native_connector_pins(connectors_dir: Path | None = None) -> Mappin
     return MappingProxyType(pins)
 
 
-def reviewed_connector_pins(root: Path | None = None) -> Mapping[str, str]:
-    """Connector id -> pinned manifest digest, from the reviewed Cordis profile, validated.
+REVIEWED_PROFILE_PATH = Path(__file__).resolve().parent / "profile.json"
+REVIEWED_CONNECTOR_ROOT = Path(__file__).resolve().parents[1]
 
-    Reads ``profile.json`` once and checks it with ``composition.validate_profile``
-    (each pinned manifest present, valid and unchanged), the same check boot
-    makes. ``compose_profile`` calls this once per composition and records the
-    result on the ``ComposedProfile``. An unreadable or invalid profile pins
-    none (fail closed).
+
+def reviewed_connector_pins(root: Path | None = None) -> Mapping[str, str]:
+    """Connector id -> pinned manifest digest, from the reviewed profile, validated.
+
+    Reads ``backend/src/runtime_plugins/profile.json`` (or ``root / "profile.json"``
+    when an explicit ``root`` is given) once and checks it with
+    ``composition.validate_profile`` (each pinned manifest present, valid and
+    unchanged), the same check boot makes. ``compose_profile`` calls this once
+    per composition and records the result on the ``ComposedProfile``. An
+    unreadable or invalid profile pins none (fail closed).
     """
     from . import composition
-    base = composition.PACKAGE_ROOT if root is None else root
+    if root is None:
+        profile_path = REVIEWED_PROFILE_PATH
+        manifest_root = REVIEWED_CONNECTOR_ROOT
+    else:
+        profile_path = root / "profile.json"
+        manifest_root = root
     try:
-        profile = composition.validate_profile(decode_json((base / "profile.json").read_bytes()), root=base)
+        profile = composition.validate_profile(decode_json(profile_path.read_bytes()), root=manifest_root)
         spec = next((item for item in profile["plugins"] if item.get("id") == composition.CONNECTORS_PLUGIN), None)
         providers = {} if spec is None else dict(spec["config"]["providers"])
     except (OSError, ProtocolError, composition.CompositionBlocked, KeyError, TypeError, AttributeError,

@@ -1,5 +1,6 @@
 """Private Coach HTTP turns through Cordis and an intercepted own-server transport."""
 
+from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 
@@ -14,7 +15,6 @@ from src.runtime_plugins import bridge, coach_seam as coach_runtime
 from src.runtime_plugins.cutover import run_boot_cutover
 from src.runtime_plugins.profiles import OPERATOR_PATCH_FILE, PATCH_SCHEMA, boot_profile, release_profile
 from src.workflows.job_runtime import DurableJobRepository
-from tests.cordis_research import needs_cordis, research_host
 from tests.support.accounting import accounting_db  # noqa:F401
 from tests.support.application import serving_app
 from tests.support.brokers import use_inference_broker
@@ -23,7 +23,25 @@ from tests.test_own_server_text_slot import OwnServer, no_real_network  # noqa:F
 from tests.test_own_server_verticals import own_server_text_slot
 
 
-@needs_cordis
+@asynccontextmanager
+async def _native_coach_host(jobs):
+    from src.db.engine import get_session
+    from src.runtime_plugins.dispatch import NativeServiceDispatcher
+    from src.runtime_plugins.native_host import NativeCompositionHost
+    from src.runtime_plugins.ownership import seed_legacy_inventory_sync
+
+    async with get_session() as db:
+        await db.run_sync(lambda session: seed_legacy_inventory_sync(session.connection()))
+    host = NativeCompositionHost(service_dispatch=NativeServiceDispatcher(jobs=jobs))
+    try:
+        snapshot = await host.start()
+        assert snapshot["state"] == "ready", snapshot
+        yield host
+    finally:
+        await host.stop()
+        assert host.snapshot()["cleanup"]["process_reaped"] is True
+
+
 async def test_coach_own_server_route_runs_once_and_confirms_exact_proposal(
     accounting_db, monkeypatch, no_real_network, real_process_sandbox_gate,
 ):
@@ -49,26 +67,16 @@ async def test_coach_own_server_route_runs_once_and_confirms_exact_proposal(
         "schema": PATCH_SCHEMA, "rows": [{"id": "seraph.coach.v1#enabled", "value": True}],
     }))
     patch.chmod(0o600)
-    from src.runtime_plugins.tree_channel import SpawnedTree
-
-    class TestManagedCoachTree(SpawnedTree):
-        async def open_session(self, argv, *, cwd, env):
-            # Production opt-in is accepted only by the supervisor's private
-            # tree, never by the standalone diagnostics CLI. Exercise the
-            # same server entry with the selected digest on owned test pipes.
-            program = (
-                'import {serveTree} from "./dist/src/bootstrap.js"; '
-                'await serveTree(process.stdin, process.stdout);'
-            )
-            return await super().open_session((argv[0], "--input-type=module", "-e", program), cwd=cwd, env=env)
-
-    monkeypatch.setattr(bridge, "inherited_channel", TestManagedCoachTree)
     profile = boot_profile()
     monkeypatch.setattr(coach_runtime, "state_gate", lambda: ("active", None))
     seam = coach_runtime.coach_seam
     try:
-        async with research_host(jobs) as host:
+        async with _native_coach_host(jobs) as host:
+            from src.runtime_plugins.cutover import transition_domain
+            from src.runtime_plugins.trust import COACH_DOMAIN
             monkeypatch.setattr(bridge, "cordis_host", host)
+            for domain in ("seraph.agent-presets.v1", "seraph.agent-loop.v1", COACH_DOMAIN):
+                await transition_domain(domain, "native", host=host, actor="operator:test")
             await run_boot_cutover(host)
             await seam.attach(host, bundles=profile.profile.bundles, audit=False)
             try:

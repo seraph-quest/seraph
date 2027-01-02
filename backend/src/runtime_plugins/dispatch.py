@@ -41,14 +41,12 @@ SUPPORTED_METHODS = frozenset({
     "memory.forget", "memory.applyReviewed", "memory.propose",
     "artifacts.stage", "artifacts.adopt", "artifacts.read", "audit.append",
     # #1018 governed executors (CapabilityExecutionHost, model fabric + shared broker).
-    "capabilities.invoke", "inference.request", "connections.invokeBoundAdapter"})
+    "capabilities.invoke", "inference.request", "connections.invokeBoundAdapter",
+    # #1026 native Python owners for guardian research & source extraction.
+    "research.buildPlan", "research.executeAccepted", "source-extraction.extract"})
 # Operator-visible reasons for every method without a native owner here.
 BLOCKED_METHODS = MappingProxyType({
     "tasks.settle": "native_settlement_python_owner_only",
-    # Cordis owns research planning/execution (#1008); Python originates these
-    # calls and never serves them as callbacks.
-    "research.buildPlan": "native_research_plan_not_bound",
-    "research.executeAccepted": "native_research_execution_not_bound",
     "conversation.accept": "native_turn_producer_not_bound",
     "conversation.append": "native_turn_producer_not_bound",
     "conversation.read": "native_turn_producer_not_bound",
@@ -62,10 +60,12 @@ BLOCKED_METHODS = MappingProxyType({
     "scheduler.register": "native_scheduler_not_bound",
     "scheduler.disable": "native_scheduler_not_bound",
     "scheduler.dispatchDue": "native_scheduler_not_bound",
-    "source-extraction.extract": "native_research_execution_not_bound",
 })
+# Native research planning/execution and source extraction, served by native_research.py (#1026).
+RESEARCH_METHODS = frozenset({"research.buildPlan", "research.executeAccepted", "source-extraction.extract"})
 # Operator-admitted memory mutations, served by memory_mutations.py (#1064).
 MEMORY_MUTATION_METHODS = frozenset({"memory.forget", "memory.applyReviewed", "memory.propose"})
+assert RESEARCH_METHODS <= SUPPORTED_METHODS
 assert MEMORY_MUTATION_METHODS <= SUPPORTED_METHODS
 assert SUPPORTED_METHODS | set(BLOCKED_METHODS) == set(METHOD_DOMAINS)
 assert not SUPPORTED_METHODS & set(BLOCKED_METHODS)
@@ -493,6 +493,10 @@ class NativeServiceDispatcher:
                 # Any provider this method depends on that is degraded or failed, or a
                 # Cordis-owned facade without this boot's activation (#1024), blocks typed.
                 return blocked(unavailable)
+            if method in RESEARCH_METHODS:
+                # #1026: native deterministic owners for research planning/execution and extraction.
+                from .native_research import dispatch_native_research
+                return await dispatch_native_research(self, frame, payload, called_scope)
             if scope.binding.native_branch == "base" and method in MEMORY_MUTATION_METHODS:
                 # #1064: operator-admitted memory mutations have their own owner.
                 from .memory_mutations import dispatch_memory_mutation

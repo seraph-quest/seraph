@@ -428,12 +428,25 @@ def build_native_composition(
         if services is not None
         else default_native_service_specs(bundles=resolved_bundles)
     )
+    reviewed_profile, root = _discover_reviewed_connectors_profile()
+    profile_plugins = list(reviewed_profile.get("plugins") or ()) if isinstance(reviewed_profile, dict) else []
+    profile_configs = {
+        item["id"]: item.get("config") or {}
+        for item in profile_plugins
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    }
+
     topological_order = validate_service_dag(resolved_services)
     spec_by_domain = {spec.domain: spec for spec in resolved_services}
-    plugin_digests = {
-        domain: compute_native_service_digest(spec_by_domain[domain])
-        for domain in topological_order
-    }
+    plugin_digests: dict[str, str] = {}
+    for domain in topological_order:
+        base_digest = compute_native_service_digest(spec_by_domain[domain])
+        if domain == "seraph.source-extraction.v1" and domain in profile_configs:
+            plugin_digests[domain] = hashlib.sha256(
+                _canonical_json({"base": base_digest, "config": profile_configs[domain]}).encode("ascii")
+            ).hexdigest()
+        else:
+            plugin_digests[domain] = base_digest
 
     package_payload = {
         "schema": "seraph-native-package.v1",
@@ -453,15 +466,15 @@ def build_native_composition(
         "topological_order": list(topological_order),
         "plugin_digests": plugin_digests,
         "package_digest": package_digest,
+        "profile_plugins": profile_plugins,
     }
     composition_digest = hashlib.sha256(_canonical_json(composition_payload).encode("ascii")).hexdigest()
 
-    reviewed_profile, root = _discover_reviewed_connectors_profile()
     profile_payload: dict[str, Any] = {
         "profile_id": resolved_profile_id,
         "host_kind": CompositionHostKind.NATIVE_PYTHON_RUST.value,
         "bundles": list(resolved_bundles),
-        "plugins": list(reviewed_profile.get("plugins") or ()) if isinstance(reviewed_profile, dict) else [],
+        "plugins": profile_plugins,
     }
 
     return NativeReviewedComposition(
@@ -865,9 +878,12 @@ class NativeCompositionHost:
                 original_boot,
             )
             remaining = max(0.0, (deadline - int(get_clock().time() * 1000)) / 1000)
+            from .native_research import bind_active_host
+
             try:
                 async with get_clock().timeout(remaining):
-                    result = await self.service_dispatch.dispatch(frame, called_scope=called_scope)
+                    with bind_active_host(self):
+                        result = await self.service_dispatch.dispatch(frame, called_scope=called_scope)
             except TimeoutError as exc:
                 raise HostBlocked("deadline_expired") from exc
             if self.boot_nonce != original_boot or not self.admitting or self.reviewed is None:

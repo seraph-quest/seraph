@@ -54,7 +54,7 @@ def test_the_adapter_rows_are_optional_domains_and_proof_gated():
 
 
 def test_the_reviewed_cordis_profile_lists_both_plugins_as_optional():
-    profile = json.loads((Path(__file__).resolve().parents[2] / "runtime/cordis/profile.json").read_text())
+    profile = json.loads((Path(__file__).resolve().parents[1] / "src/runtime_plugins/profile.json").read_text())
     specs = {spec["id"]: spec for spec in profile["plugins"]}
     for domain in ADAPTER_DOMAINS:
         assert specs[domain] == {"id": domain, "required": False, "dependencies": [], "config": {}}

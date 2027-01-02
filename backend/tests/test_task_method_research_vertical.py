@@ -18,14 +18,12 @@ from tests.near_tee_support import RESEARCH_REQUEST_BOUND_MICROUSD, prepare_near
 from tests.support.network import answer_dns
 from tests.test_inference_accounting import accounting_db
 from tests.test_research_native_vertical import real_auth, ResponseBytes
-from tests.cordis_research import needs_cordis
 from tests.test_goal_discovery_vertical import research_cordis  # noqa: F401
 from src.auth.middleware import OperatorAuthMiddleware
 from src.workflows.job_runtime import DurableJobRepository
 from src.db.task_method_models import TaskMethodActive
 
 
-@needs_cordis
 @pytest.mark.asyncio
 @pytest.mark.parametrize("termination", ["default_baseline", "completed", "tombstone", "programme_revoked", "identity_revoked"])
 async def test_genuine_research_producer_signed_adoption_discovery_and_pinned_rollback(accounting_db, real_auth, research_cordis, monkeypatch, termination):

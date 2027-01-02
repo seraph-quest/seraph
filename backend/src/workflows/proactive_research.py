@@ -233,6 +233,7 @@ class InboxCaptureItem(BaseModel):
     content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     captured_at: str
     redacted: bool = False
+    owner_principal_id: str | None = None
     metadata: dict[str, str] = Field(default_factory=dict)
 
 
@@ -279,6 +280,7 @@ class DailyResearchDossier(BaseModel):
 
     dossier_id: str = Field(min_length=1, max_length=128, pattern=r"^[a-z0-9][a-z0-9._-]{0,127}$")
     dossier_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    owner_principal_id: str | None = None
     title: str = Field(min_length=1, max_length=240)
     generated_at: str
     push_summary: str = Field(min_length=1, max_length=500)
@@ -660,6 +662,7 @@ class InboxCaptureStore:
         self,
         req: InboxCaptureRequest,
         *,
+        owner_principal_id: str | None = None,
         metadata: Mapping[str, str] | None = None,
     ) -> InboxCaptureItem:
         """Redact secrets and atomically append a captured signal item."""
@@ -687,6 +690,11 @@ class InboxCaptureStore:
                 meta_redacted = meta_redacted or changed
                 safe_metadata[cleaned_key] = cleaned_val
 
+        clean_owner = (
+            owner_principal_id.strip()
+            if isinstance(owner_principal_id, str) and owner_principal_id.strip()
+            else None
+        )
         content_sha256 = _canonical_sha256(
             {
                 "source": req.source.value,
@@ -695,6 +703,7 @@ class InboxCaptureStore:
                 "url": safe_url,
                 "tags": safe_tags,
                 "no_learning": req.no_learning,
+                **({"owner_principal_id": clean_owner} if clean_owner is not None else {}),
             }
         )
         item = InboxCaptureItem(
@@ -708,6 +717,7 @@ class InboxCaptureStore:
             content_sha256=content_sha256,
             captured_at=_utc_now_iso(),
             redacted=title_redacted or content_redacted or url_redacted or tags_redacted or meta_redacted,
+            owner_principal_id=clean_owner,
             metadata=safe_metadata,
         )
         with self._file_lock():
@@ -716,11 +726,30 @@ class InboxCaptureStore:
             self._save_unlocked(existing)
         return item
 
-    def list_captures(self, *, limit: int = 50) -> tuple[list[InboxCaptureItem], int]:
-        """Return bounded recent captures (newest first) and total stored count."""
+    def list_captures(
+        self,
+        *,
+        limit: int = 50,
+        owner_principal_id: str | None = None,
+    ) -> tuple[list[InboxCaptureItem], int]:
+        """Return bounded recent captures (newest first) and total matching count.
+
+        When ``owner_principal_id`` is supplied, only captures strictly owned by
+        that principal are returned (untagged and foreign entries are omitted).
+        """
         bounded_limit = max(1, min(limit, 200))
         with self._file_lock():
             raw_items = self._load_unlocked()
+        if owner_principal_id is not None:
+            clean_owner = owner_principal_id.strip()
+            if not clean_owner:
+                return [], 0
+            filtered: list[dict[str, Any]] = []
+            for entry in raw_items:
+                entry_owner = entry.get("owner_principal_id")
+                if isinstance(entry_owner, str) and entry_owner.strip() == clean_owner:
+                    filtered.append(entry)
+            raw_items = filtered
         total = len(raw_items)
         recent = list(reversed(raw_items[-bounded_limit:]))
         return [InboxCaptureItem.model_validate(entry) for entry in recent], total
@@ -879,10 +908,16 @@ def build_and_persist_daily_dossier(
     inbox_captures: Sequence[InboxCaptureItem] = (),
     title: str | None = None,
     synthesizer: DossierSynthesizer | None = None,
+    owner_principal_id: str | None = None,
 ) -> DailyResearchDossier:
     """Build deterministic Markdown + JSON daily Work + Research dossiers and register artifacts."""
     root = Path(workspace_dir or settings.workspace_dir)
     effective_date = _validate_iso_date(dossier_date or _utc_now().strftime("%Y-%m-%d"))
+    clean_owner = (
+        owner_principal_id.strip()
+        if isinstance(owner_principal_id, str) and owner_principal_id.strip()
+        else None
+    )
 
     sections: list[DossierSection] = []
     changed_receipt_items = 0
@@ -948,6 +983,7 @@ def build_and_persist_daily_dossier(
         "title": effective_title,
         "sections": [sec.model_dump(mode="json") for sec in sections],
         "action_cards": [card.model_dump(mode="json") for card in action_cards],
+        **({"owner_principal_id": clean_owner} if clean_owner is not None else {}),
     }
     dossier_id = f"dossier-{effective_date}-{_canonical_sha256(digest_seed)[:12]}"
     generated_at = _utc_now_iso()
@@ -955,6 +991,7 @@ def build_and_persist_daily_dossier(
     base_dossier = DailyResearchDossier(
         dossier_id=dossier_id,
         dossier_date=effective_date,
+        owner_principal_id=clean_owner,
         title=effective_title,
         generated_at=generated_at,
         push_summary=push_summary,
@@ -1031,8 +1068,15 @@ def list_persisted_dossiers(
     workspace_dir: str | Path | None = None,
     dossier_date: str | None = None,
     limit: int = 20,
+    owner_principal_id: str | None = None,
 ) -> list[DailyResearchDossier]:
-    """List persisted daily research dossiers safely without following symlinks."""
+    """List persisted daily research dossiers safely without following symlinks.
+
+    When ``owner_principal_id`` is provided, strictly omit untagged and foreign dossiers.
+    """
+    if owner_principal_id is not None and not owner_principal_id.strip():
+        return []
+    clean_owner = owner_principal_id.strip() if owner_principal_id is not None else None
     root = Path(workspace_dir or settings.workspace_dir)
     if _check_safe_existing_dir(root, label="workspace_root") is None:
         return []
@@ -1083,6 +1127,8 @@ def list_persisted_dossiers(
             except Exception:
                 continue
             if parsed.dossier_date != date_dir.name or parsed.dossier_id != json_file.stem:
+                continue
+            if clean_owner is not None and parsed.owner_principal_id != clean_owner:
                 continue
             md_rel = f"artifacts/research-dossiers/{date_dir.name}/{json_file.stem}.md"
             json_rel = f"artifacts/research-dossiers/{date_dir.name}/{json_file.stem}.json"
@@ -1164,6 +1210,7 @@ class DailyDossierRunResult(BaseModel):
     source_receipts: list[SourceCollectionReceipt] = Field(default_factory=list)
 
 
+_TELEGRAM_DELIVERY_STATE_KEY_RE = re.compile(r"\A(?:[0-9a-f]{16}:)?\d{4}-\d{2}-\d{2}\Z")
 _TELEGRAM_DELIVERY_STATE_FILENAME = "telegram_delivery_state.json"
 _TELEGRAM_DELIVERY_LOCK_FILENAME = ".telegram_delivery.lock"
 _MAX_TELEGRAM_DELIVERY_STATE_BYTES = 256 * 1024
@@ -1244,6 +1291,7 @@ def _finalize_daily_dossier_run(
     evaluated_count: int,
     skipped_count: int,
     failed_instances: list[FailedBlueprintInstance],
+    owner_principal_id: str | None = None,
 ) -> DailyDossierRunResult:
     dossier = build_and_persist_daily_dossier(
         workspace_dir=root,
@@ -1252,6 +1300,7 @@ def _finalize_daily_dossier_run(
         inbox_captures=captures,
         title=title,
         synthesizer=None,
+        owner_principal_id=owner_principal_id,
     )
     markdown = _render_dossier_markdown(dossier)
     return DailyDossierRunResult(
@@ -1274,6 +1323,7 @@ def run_enabled_research_blueprints_and_build_dossier(
     max_captures: int = 50,
     signal_payloads: Mapping[str, Any] | None = None,
     source_collector: ResearchSourceCollector | None = None,
+    owner_principal_id: str | None = None,
     dry_run: bool = False,
 ) -> DailyDossierRunResult:
     """Evaluate all enabled research blueprints deterministically (zero LLM) and persist the daily dossier."""
@@ -1282,7 +1332,10 @@ def run_enabled_research_blueprints_and_build_dossier(
     collector = source_collector if source_collector is not None else ResearchSourceCollector()
     captures: list[InboxCaptureItem] = []
     if include_inbox_captures:
-        captures, _ = InboxCaptureStore(workspace_dir=root).list_captures(limit=max_captures)
+        captures, _ = InboxCaptureStore(workspace_dir=root).list_captures(
+            limit=max_captures,
+            owner_principal_id=owner_principal_id,
+        )
 
     templates_by_id = {tpl.template_id: tpl for tpl in engine.list_templates()}
     instances = engine.list_instances()
@@ -1346,6 +1399,7 @@ def run_enabled_research_blueprints_and_build_dossier(
         evaluated_count=evaluated_count,
         skipped_count=skipped_count,
         failed_instances=failed_instances,
+        owner_principal_id=owner_principal_id,
     )
 
 
@@ -1359,6 +1413,7 @@ async def run_enabled_research_blueprints_and_build_dossier_async(
     signal_payloads: Mapping[str, Any] | None = None,
     source_collector: ResearchSourceCollector | None = None,
     allowed_connectors: frozenset[str] | None = None,
+    owner_principal_id: str | None = None,
     dry_run: bool = False,
 ) -> DailyDossierRunResult:
     """Async counterpart avoiding nested `asyncio.run` loops over shared async DB engines."""
@@ -1372,6 +1427,7 @@ async def run_enabled_research_blueprints_and_build_dossier_async(
         captures, _ = await asyncio.to_thread(
             InboxCaptureStore(workspace_dir=root).list_captures,
             limit=max_captures,
+            owner_principal_id=owner_principal_id,
         )
 
     templates_by_id = {tpl.template_id: tpl for tpl in await asyncio.to_thread(engine.list_templates)}
@@ -1438,6 +1494,7 @@ async def run_enabled_research_blueprints_and_build_dossier_async(
         evaluated_count=evaluated_count,
         skipped_count=skipped_count,
         failed_instances=failed_instances,
+        owner_principal_id=owner_principal_id,
     )
 
 
@@ -1445,8 +1502,13 @@ def read_dossier_markdown(
     *,
     dossier_id: str,
     workspace_dir: str | Path | None = None,
+    owner_principal_id: str | None = None,
 ) -> str:
-    """Safely read a persisted dossier's Markdown file without following symlinks."""
+    """Safely read a persisted dossier's Markdown file without following symlinks.
+
+    When ``owner_principal_id`` is provided, validate the sibling JSON record
+    strictly belongs to that owner (missing, untagged, or foreign returns 404).
+    """
     cleaned_id = dossier_id.strip()
     if not _DOSSIER_ID_RE.match(cleaned_id):
         raise ProactiveResearchError(
@@ -1454,6 +1516,9 @@ def read_dossier_markdown(
             "Invalid dossier identifier.",
             status_code=422,
         )
+    if owner_principal_id is not None and not owner_principal_id.strip():
+        raise ProactiveResearchError("dossier_not_found", f"Dossier '{cleaned_id}' not found.", status_code=404)
+    clean_owner = owner_principal_id.strip() if owner_principal_id is not None else None
     root = Path(workspace_dir or settings.workspace_dir)
     if _check_safe_existing_dir(root, label="workspace_root") is None:
         raise ProactiveResearchError("dossier_not_found", f"Dossier '{cleaned_id}' not found.", status_code=404)
@@ -1475,6 +1540,15 @@ def read_dossier_markdown(
             raw = _read_bounded_regular_file(md_file, max_bytes=_MAX_DOSSIER_BYTES)
         except FileNotFoundError:
             continue
+        if clean_owner is not None:
+            json_file = date_dir / f"{cleaned_id}.json"
+            try:
+                json_raw = _read_bounded_regular_file(json_file, max_bytes=_MAX_DOSSIER_BYTES)
+                parsed_json = DailyResearchDossier.model_validate(json.loads(json_raw.decode("utf-8")))
+            except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                raise ProactiveResearchError("dossier_not_found", f"Dossier '{cleaned_id}' not found.", status_code=404) from None
+            if parsed_json.owner_principal_id != clean_owner:
+                raise ProactiveResearchError("dossier_not_found", f"Dossier '{cleaned_id}' not found.", status_code=404)
         try:
             return raw.decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -1554,7 +1628,7 @@ def _load_telegram_delivery_state_unlocked(root: Path) -> dict[str, dict[str, st
         )
     result: dict[str, dict[str, str]] = {}
     for date_key, entry in parsed["sent_by_date"].items():
-        if not isinstance(date_key, str) or not _DATE_RE.match(date_key) or not isinstance(entry, dict):
+        if not isinstance(date_key, str) or _TELEGRAM_DELIVERY_STATE_KEY_RE.fullmatch(date_key) is None or not isinstance(entry, dict):
             raise ProactiveResearchError(
                 "telegram_delivery_state_corrupt",
                 "Telegram delivery state contains invalid entry.",
@@ -1603,12 +1677,27 @@ async def send_dossier_telegram_summary(
     """
     root = Path(workspace_dir or settings.workspace_dir)
     dossier_date = _validate_iso_date(dossier.dossier_date)
-    idempotency_key = f"research-dossier-daily:{dossier_date}"
+    effective_owner = (
+        expected_owner_principal_id.strip()
+        if isinstance(expected_owner_principal_id, str) and expected_owner_principal_id.strip()
+        else (
+            dossier.owner_principal_id.strip()
+            if isinstance(dossier.owner_principal_id, str) and dossier.owner_principal_id.strip()
+            else None
+        )
+    )
+    if effective_owner is not None:
+        owner_hash = hashlib.sha256(effective_owner.encode("utf-8")).hexdigest()[:16]
+        state_key = f"{owner_hash}:{dossier_date}"
+        idempotency_key = f"research-dossier-daily:{owner_hash}:{dossier_date}"
+    else:
+        state_key = dossier_date
+        idempotency_key = f"research-dossier-daily:{dossier_date}"
 
     async with _get_telegram_delivery_lock(root):
         with _telegram_delivery_file_lock(root):
             sent_by_date = _load_telegram_delivery_state_unlocked(root)
-            existing = sent_by_date.get(dossier_date)
+            existing = sent_by_date.get(state_key)
             if existing is not None:
                 existing_status = existing.get("status", "sent")
                 reason = "in_flight_for_date" if existing_status == "in_flight" else "already_sent_for_date"
@@ -1620,11 +1709,12 @@ async def send_dossier_telegram_summary(
                     reason=reason,
                     external_message_id=existing.get("external_message_id"),
                 )
-            sent_by_date[dossier_date] = {
+            sent_by_date[state_key] = {
                 "status": "in_flight",
                 "dossier_id": dossier.dossier_id,
                 "idempotency_key": idempotency_key,
                 "claimed_at": _utc_now_iso(),
+                **({"owner_principal_id": effective_owner} if effective_owner is not None else {}),
             }
             _save_telegram_delivery_state_unlocked(root, sent_by_date)
 
@@ -1657,11 +1747,12 @@ async def send_dossier_telegram_summary(
             ext_id_str = str(ext_id) if ext_id is not None else None
             with _telegram_delivery_file_lock(root):
                 merged = _load_telegram_delivery_state_unlocked(root)
-                merged[dossier_date] = {
+                merged[state_key] = {
                     "status": "sent",
                     "dossier_id": dossier.dossier_id,
                     "idempotency_key": idempotency_key,
                     "sent_at": _utc_now_iso(),
+                    **({"owner_principal_id": effective_owner} if effective_owner is not None else {}),
                     **({"external_message_id": ext_id_str} if ext_id_str is not None else {}),
                 }
                 _save_telegram_delivery_state_unlocked(root, merged)
@@ -1676,9 +1767,9 @@ async def send_dossier_telegram_summary(
         # Release the in_flight claim on non-delivered outcome so a later retry can succeed.
         with _telegram_delivery_file_lock(root):
             merged = _load_telegram_delivery_state_unlocked(root)
-            current_entry = merged.get(dossier_date)
+            current_entry = merged.get(state_key)
             if current_entry is not None and current_entry.get("status") == "in_flight":
-                merged.pop(dossier_date, None)
+                merged.pop(state_key, None)
                 _save_telegram_delivery_state_unlocked(root, merged)
 
         if failure_status is not None:

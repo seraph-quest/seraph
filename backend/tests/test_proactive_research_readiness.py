@@ -29,9 +29,14 @@ from src.db.engine import get_session
 from src.db.models import (
     GitHubFollowthroughConnection,
     GoogleServiceConnection,
+    MailReadConsent,
     OperatorIdentity,
     OperatorSession,
     TelegramTransportState,
+)
+from src.scheduler.jobs.research_dossier_daily import (
+    register_dossier_schedule_grant,
+    reset_dossier_schedule_grants,
 )
 from src.nodes.mesh import (
     DeviceMeshSnapshot,
@@ -274,15 +279,27 @@ async def test_readiness_endpoint_reads_real_legacy_connector_rows_and_all_ready
                 consent_revoked_at=None,
             )
         )
+        gmail_conn = GoogleServiceConnection(
+            owner_principal_id=operator.principal.principal_id,
+            owner_session_id=operator.session_id,
+            service="gmail_readonly",
+            label="operator@example.com",
+            vault_secret_key="vault:gmail:test-1",
+            setup_idempotency_key="setup-gmail-1",
+            state="active",
+        )
+        session.add(gmail_conn)
+        await session.flush()
         session.add(
-            GoogleServiceConnection(
+            MailReadConsent(
                 owner_principal_id=operator.principal.principal_id,
                 owner_session_id=operator.session_id,
-                service="gmail_readonly",
-                label="operator@example.com",
-                vault_secret_key="vault:gmail:test-1",
-                setup_idempotency_key="setup-gmail-1",
+                connection_id=gmail_conn.connection_id,
+                connection_revision=gmail_conn.revision,
+                goal_id="goal-readiness-test",
                 state="active",
+                source_read_allowed=True,
+                expires_at=now + timedelta(days=7),
             )
         )
         session.add(
@@ -313,7 +330,12 @@ async def test_readiness_endpoint_reads_real_legacy_connector_rows_and_all_ready
             )
         )
 
-    # 4. Daily loop: enabled blueprint instance + scheduler jobs + persisted dossier
+    # 4. Daily loop: enabled blueprint instance + scheduler jobs + active schedule grant + persisted dossier
+    register_dossier_schedule_grant(
+        owner_principal_id=operator.principal.principal_id,
+        operator_session_id=operator.session_id,
+        expires_at=now + timedelta(days=7),
+    )
     engine = build_research_blueprint_engine(workspace_dir=tmp_path)
     engine.upsert_instance(
         instance_id="daily-inbox-digest",
@@ -338,15 +360,18 @@ async def test_readiness_endpoint_reads_real_legacy_connector_rows_and_all_ready
     monkeypatch.setattr(readiness_api, "get_scheduler", lambda: _FakeScheduler())
 
     app = serving_app()
-    async with AsyncClient(
-        transport=ASGITransport(app=app),
-        base_url="http://test",
-        cookies=cookies,
-    ) as client:
-        resp = await client.get(
-            "/api/proactive-research/readiness",
-            headers={"Origin": ORIGIN},
-        )
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+            cookies=cookies,
+        ) as client:
+            resp = await client.get(
+                "/api/proactive-research/readiness",
+                headers={"Origin": ORIGIN},
+            )
+    finally:
+        reset_dossier_schedule_grants()
 
     assert resp.status_code == 200
     assert resp.headers.get("cache-control") == "no-store"

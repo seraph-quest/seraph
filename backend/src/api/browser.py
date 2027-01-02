@@ -820,7 +820,17 @@ async def list_dedicated_browser_profile_handoffs(
     response: Response,
     include_resolved: bool = Query(default=False),
 ):
+    from src.auth.coach_phone import CoachPhoneOperator, require_current_coach_phone_owner
+    from src.auth.service import AuthFailure
+    from src.db.engine import get_session
+
     operator = _dedicated_profile_operator(request)
+    if isinstance(operator, CoachPhoneOperator):
+        try:
+            async with get_session() as db:
+                await require_current_coach_phone_owner(db, operator)
+        except AuthFailure as exc:
+            raise HTTPException(status_code=401, detail={"code": exc.code}) from None
     response.headers["Cache-Control"] = "no-store"
     try:
         handoffs = await asyncio.to_thread(
@@ -840,8 +850,36 @@ async def resolve_dedicated_browser_profile_handoff(
     handoff_id: str,
     body: DedicatedProfileHandoffResolveRequest,
 ):
+    from sqlalchemy import text
+
+    from src.auth.coach_phone import CoachPhoneOperator, require_current_coach_phone_owner
+    from src.auth.service import AuthFailure
+    from src.db.engine import get_session
+
     operator = _dedicated_profile_operator(request)
     response.headers["Cache-Control"] = "no-store"
+    if isinstance(operator, CoachPhoneOperator):
+        # Phone resolutions always require the exact challenge digest for both cleared and cancelled.
+        if not body.expected_challenge_digest:
+            raise HTTPException(422, detail={"code": "browser_handoff_digest_required"})
+        try:
+            async with get_session() as db:
+                # Hold BEGIN IMMEDIATE so revoke_coach_phone cannot interleave between
+                # pairing verification and persisting the handoff resolution.
+                await db.execute(text("BEGIN IMMEDIATE"))
+                try:
+                    await require_current_coach_phone_owner(db, operator)
+                except AuthFailure as exc:
+                    raise HTTPException(status_code=401, detail={"code": exc.code}) from None
+                return await asyncio.to_thread(
+                    browser_phone_handoff_service.resolve_handoff,
+                    operator,
+                    handoff_id,
+                    resolution=body.resolution,
+                    expected_challenge_digest=body.expected_challenge_digest,
+                )
+        except BrowserPhoneHandoffError as exc:
+            raise HTTPException(exc.status_code, detail={"code": exc.code}) from None
     try:
         return await asyncio.to_thread(
             browser_phone_handoff_service.resolve_handoff,

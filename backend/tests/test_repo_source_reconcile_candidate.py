@@ -74,6 +74,8 @@ async def test_genuine_sameboot_candidate_selects_original_and_preserves_public_
             assert source._repository_record(root, "repository:terminal:v1")["no_learning"] is True
 
 
+# ADR-043 Principle 4 keeps this legacy ADR-032 non-boot-orphan reconcile
+# candidate held behind HTTP 503 pending Slice 8 full-service acceptance (#1063).
 @pytest.mark.skip(reason="exercises the unreleased managed-recovery reconcile candidate (no production caller; "
     "public Source recovery is held at 503); tracked by the managed-recovery follow-up #1063")
 @pytest.mark.asyncio

@@ -178,7 +178,8 @@ describe("ConnectorsTab", () => {
     expect(screen.getByText("alice@example.com")).toBeTruthy();
     expect(screen.getByText("Notes MCP")).toBeTruthy();
 
-    // Packaged MCP card controls are read-only / disabled
+    // Packaged MCP card lives in the + Add Connection drawer (disabled/off) and its controls are read-only
+    fireEvent.click(screen.getByTestId("add-connection-btn"));
     const extCard = screen.getByTestId("mcp-card-ext-mcp");
     expect(within(extCard).getByText("Packaged")).toBeTruthy();
     expect((within(extCard).getByRole("button", { name: "Turn On" }) as HTMLButtonElement).disabled).toBe(true);
@@ -253,7 +254,7 @@ describe("ConnectorsTab", () => {
       expect(JSON.parse(call!.body!)).toEqual({ expected_revision: 2 });
     });
 
-    // MCP install card
+    // MCP install card (drawer is already open)
     fireEvent.change(screen.getByLabelText("MCP Server Name"), { target: { value: "docs-mcp" } });
     fireEvent.change(screen.getByLabelText("MCP Server URL"), { target: { value: "http://127.0.0.1:9001/mcp" } });
     fireEvent.click(screen.getByRole("button", { name: "Install Card" }));
@@ -305,6 +306,8 @@ describe("ConnectorsTab", () => {
     await waitFor(() => expect(screen.getByTestId("connector-card-calendar")).toBeTruthy());
     const calCard = screen.getByTestId("connector-card-calendar");
     await waitFor(() => expect(within(calCard).getByText(/Seraph server is starting up or unreachable/i)).toBeTruthy());
+    // Unconfigured Telegram is inside + Add Connection drawer
+    fireEvent.click(screen.getByTestId("add-connection-btn"));
     expect(screen.getByTestId("connector-card-telegram")).toBeTruthy();
     expect(within(screen.getByTestId("connector-card-telegram")).getByText("Not Connected")).toBeTruthy();
   });
@@ -361,6 +364,7 @@ describe("ConnectorsTab", () => {
     });
 
     render(<ConnectorsTab bridge={makeBridge({ apiFetch })} />);
+    fireEvent.click(await screen.findByTestId("add-connection-btn"));
     await waitFor(() => expect(screen.getByTestId("telegram-step-1")).toBeTruthy());
 
     fireEvent.change(screen.getByLabelText("Telegram Bot Token"), {
@@ -465,10 +469,12 @@ describe("ConnectorsTab", () => {
       // Non-runtime oauth2_imported gmail must NOT render a broken Connect Gmail button.
       expect(within(gmailCard).queryByRole("button", { name: "Connect Gmail" })).toBeNull();
 
-      const reviewedList = await screen.findByTestId("reviewed-connectors-list");
-      expect(within(reviewedList).getAllByText("Not connected").length).toBeGreaterThanOrEqual(1);
+      // Open + Add Connection drawer for unconfigured Slack and Forgejo
+      fireEvent.click(screen.getByTestId("add-connection-btn"));
+      const optionalList = await screen.findByTestId("optional-reviewed-connectors-list");
+      expect(within(optionalList).getAllByText("Not connected").length).toBeGreaterThanOrEqual(1);
 
-      const connectBtn = await within(reviewedList).findByRole("button", { name: "Connect" });
+      const connectBtn = await within(optionalList).findByRole("button", { name: "Connect" });
       fireEvent.click(connectBtn);
       await waitFor(() =>
         expect(
@@ -486,10 +492,11 @@ describe("ConnectorsTab", () => {
         "noopener,noreferrer",
       );
 
+      // Test write-only Forgejo token paste (clears state immediately) AND Advanced vault_key path
       fireEvent.change(screen.getByLabelText("Forgejo Vault Key"), {
         target: { value: "forgejo.credentials" },
       });
-      fireEvent.click(screen.getByRole("button", { name: "Connect Forgejo" }));
+      fireEvent.click(screen.getByRole("button", { name: "Use Vault Key" }));
       await waitFor(() =>
         expect(
           calls.some(
@@ -497,6 +504,22 @@ describe("ConnectorsTab", () => {
               c.path === "/api/capabilities/forgejo/connection"
               && c.method === "PUT"
               && c.body === JSON.stringify({ vault_key: "forgejo.credentials", expected_revision: 0 }),
+          ),
+        ).toBe(true),
+      );
+
+      fireEvent.change(screen.getByLabelText("Forgejo Username"), { target: { value: "alice" } });
+      const tokenInput = screen.getByLabelText("Forgejo Access Token") as HTMLInputElement;
+      fireEvent.change(tokenInput, { target: { value: "super-secret-fj-token" } });
+      fireEvent.click(screen.getByRole("button", { name: "Connect Forgejo" }));
+      expect(tokenInput.value).toBe("");
+      await waitFor(() =>
+        expect(
+          calls.some(
+            (c) =>
+              c.path === "/api/capabilities/forgejo/connection"
+              && c.method === "PUT"
+              && c.body === JSON.stringify({ user_name: "alice", token: "super-secret-fj-token", expected_revision: 0 }),
           ),
         ).toBe(true),
       );
@@ -578,7 +601,9 @@ describe("ConnectorsTab", () => {
       expect(within(reviewedList).getByText("Reconnect needed")).toBeTruthy();
       expect(within(reviewedList).getByText("Revoked")).toBeTruthy();
 
-      fireEvent.click(within(reviewedList).getByRole("button", { name: "Connect" }));
+      fireEvent.click(screen.getByTestId("add-connection-btn"));
+      const optionalList = await screen.findByTestId("optional-reviewed-connectors-list");
+      fireEvent.click(within(optionalList).getByRole("button", { name: "Connect" }));
       await waitFor(() =>
         expect(screen.getByText(/Invalid or unsupported sign-in URL/i)).toBeTruthy(),
       );
@@ -714,7 +739,7 @@ describe("ConnectorsTab", () => {
     const onOpenAccountRecovery = vi.fn();
     render(<ConnectorsTab bridge={bridge} onOpenAccountRecovery={onOpenAccountRecovery} />);
     const guidance = await screen.findByTestId("github-ownership-guidance");
-    expect(guidance.textContent).toContain("Set up account ownership");
+    expect(guidance.textContent).toContain("Link your account recovery");
     expect(guidance.textContent).not.toContain("bar above the cockpit");
 
     fireEvent.click(screen.getByTestId("github-setup-ownership-btn"));
@@ -760,6 +785,7 @@ describe("ConnectorsTab", () => {
     });
 
     const { unmount } = render(<ConnectorsTab bridge={httpsBridge} />);
+    fireEvent.click(await screen.findByTestId("add-connection-btn"));
     const gmailBtn = await screen.findByTestId("gmail-desktop-oauth-btn");
     const calBtn = await screen.findByTestId("calendar-desktop-oauth-btn");
     await waitFor(() => expect((gmailBtn as HTMLButtonElement).disabled).toBe(false));
@@ -767,7 +793,7 @@ describe("ConnectorsTab", () => {
 
     fireEvent.click(gmailBtn);
     expect(openSpy).toHaveBeenCalledWith(
-      "https://jupyter.ts.net/?settings=connectors",
+      "https://jupyter.ts.net/?settings=connectors&focus=gmail",
       "_blank",
       "noopener,noreferrer",
     );
@@ -796,8 +822,187 @@ describe("ConnectorsTab", () => {
       }),
     });
     render(<ConnectorsTab bridge={httpBridge} />);
+    fireEvent.click(await screen.findByTestId("add-connection-btn"));
     const disabledBtn = await screen.findByTestId("gmail-desktop-oauth-btn");
     expect((disabledBtn as HTMLButtonElement).disabled).toBe(true);
     openSpy.mockRestore();
+  });
+
+  it("supports MCP research template setup with write-only token clearing, URL editing, and copyable gh auth login", async () => {
+    const calls: Array<{ path: string; method: string; body?: string }> = [];
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      calls.push({ path, method, body: typeof init?.body === "string" ? init.body : undefined });
+      if (path === "/api/connectors") return jsonResp({ connectors: [] });
+      if (path === "/api/connectors/mcp" && method === "GET") {
+        return jsonResp({
+          cards: [
+            {
+              server: "gleanly-research",
+              connector_id: "mcp_gleanly_research",
+              display_name: "Gleanly Research",
+              url: "https://mcp.gleanly.example/mcp",
+              credential_configured: false,
+              state: McpCardState.OnNoTools,
+              enabled: true,
+              connected: true,
+              card_managed: true,
+              sends_always_ask: true,
+              packaged: false,
+              allowed_count: 0,
+              tools: [],
+            },
+          ],
+        });
+      }
+      if (path === "/api/connectors/mcp" && method === "POST") return jsonResp({ card: {} });
+      if (path === "/api/connectors/mcp/leitro-research/credential" && method === "POST") {
+        return jsonResp({ card: {}, credential_configured: true });
+      }
+      if (path === "/api/mcp/servers/gleanly-research" && method === "PUT") {
+        return jsonResp({ status: "updated", name: "gleanly-research" });
+      }
+      if (path === "/api/connectors/mcp/gleanly-research/credential" && method === "POST") {
+        return jsonResp({ card: {}, credential_configured: true });
+      }
+      if (path === "/api/capabilities/mail/connections") return jsonResp({ connections: [] });
+      if (path === "/api/capabilities/mail/read-consents") return jsonResp({ consents: [] });
+      if (path === "/api/calendar/connections") return jsonResp({ connections: [] });
+      if (path === "/api/capabilities/github/activity") {
+        return jsonResp({ source: { state: "active", revision: 1, identity_login: "alice" } });
+      }
+      if (path === "/api/capabilities/forgejo/connection") return jsonResp({ configured: false, revision: 0, state: "configured" });
+      if (path === "/api/telegram/status") return jsonResp({ configured: false, pairing_state: "unpaired" });
+      if (path === "/api/telegram/outbox") return jsonResp({ outbox: [] });
+      return jsonResp({}, 200);
+    });
+
+    render(<ConnectorsTab bridge={makeBridge({ apiFetch })} />);
+
+    // Copyable gh auth login command on active GitHub card
+    fireEvent.click(await screen.findByTestId("github-copy-gh-cmd"));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("gh auth login"));
+
+    // Active MCP card supports in-place URL edit and write-only token paste (state cleared immediately)
+    const gleanlyCard = await screen.findByTestId("mcp-card-gleanly-research");
+    fireEvent.change(within(gleanlyCard).getByLabelText("MCP URL for gleanly-research"), {
+      target: { value: "https://gleanly.internal/mcp" },
+    });
+    fireEvent.click(within(gleanlyCard).getByRole("button", { name: "Save URL" }));
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) =>
+            c.path === "/api/mcp/servers/gleanly-research"
+            && c.method === "PUT"
+            && c.body === JSON.stringify({ url: "https://gleanly.internal/mcp" }),
+        ),
+      ).toBe(true),
+    );
+    const gleanlyToken = within(gleanlyCard).getByLabelText("MCP Token for gleanly-research") as HTMLInputElement;
+    fireEvent.change(gleanlyToken, { target: { value: "gln-secret-999" } });
+    fireEvent.click(within(gleanlyCard).getByRole("button", { name: "Save Token" }));
+    expect(gleanlyToken.value).toBe("");
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) =>
+            c.path === "/api/connectors/mcp/gleanly-research/credential"
+            && c.method === "POST"
+            && c.body === JSON.stringify({ token: "gln-secret-999" }),
+        ),
+      ).toBe(true),
+    );
+
+    // Drawer offers uninstalled leitro-research template with URL + optional token
+    fireEvent.click(screen.getByTestId("add-connection-btn"));
+    const leitroTpl = await screen.findByTestId("mcp-template-leitro-research");
+    fireEvent.change(within(leitroTpl).getByLabelText("Leitro Research URL"), {
+      target: { value: "https://leitro.internal/mcp" },
+    });
+    const leitroToken = within(leitroTpl).getByLabelText("Leitro Research Token") as HTMLInputElement;
+    fireEvent.change(leitroToken, { target: { value: "ltr-secret-123" } });
+    fireEvent.click(within(leitroTpl).getByRole("button", { name: "Add Leitro Research" }));
+    expect(leitroToken.value).toBe("");
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.path === "/api/connectors/mcp"
+            && c.method === "POST"
+            && c.body === JSON.stringify({
+              name: "leitro-research",
+              url: "https://leitro.internal/mcp",
+              description: "Read-only research notes from your Leitro MCP server.",
+            }),
+        ),
+      ).toBe(true);
+      expect(
+        calls.some(
+          (c) =>
+            c.path === "/api/connectors/mcp/leitro-research/credential"
+            && c.method === "POST"
+            && c.body === JSON.stringify({ token: "ltr-secret-123" }),
+        ),
+      ).toBe(true);
+    });
+  });
+
+  it("hides URL/token edit controls on non-editable MCP cards and clears unsaved tokens when closing drawer", async () => {
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/connectors") return jsonResp({ connectors: [] });
+      if (path === "/api/connectors/mcp") {
+        return jsonResp({
+          cards: [
+            {
+              server: "managed-mcp",
+              connector_id: "mcp_managed_mcp",
+              display_name: "Managed MCP",
+              url: "https://managed.example/mcp",
+              credential_configured: true,
+              state: McpCardState.On,
+              enabled: true,
+              connected: true,
+              card_managed: true,
+              sends_always_ask: true,
+              packaged: false,
+              store_source: "pack_managed",
+              editable: false,
+              allowed_count: 1,
+              tools: [],
+            },
+          ],
+        });
+      }
+      if (path === "/api/capabilities/mail/connections") return jsonResp({ connections: [] });
+      if (path === "/api/capabilities/mail/read-consents") return jsonResp({ consents: [] });
+      if (path === "/api/calendar/connections") return jsonResp({ connections: [] });
+      if (path === "/api/capabilities/github/activity") return jsonResp({ source: { state: "stopped", revision: 0 } });
+      if (path === "/api/capabilities/forgejo/connection") return jsonResp({ configured: false, revision: 0, state: "configured" });
+      if (path === "/api/telegram/status") return jsonResp({ configured: false, pairing_state: "unpaired" });
+      if (path === "/api/telegram/outbox") return jsonResp({ outbox: [] });
+      return jsonResp({}, 200);
+    });
+
+    render(<ConnectorsTab bridge={makeBridge({ apiFetch })} />);
+    const managedCard = await screen.findByTestId("mcp-card-managed-mcp");
+    expect(within(managedCard).getByText("Managed")).toBeTruthy();
+    expect(within(managedCard).queryByLabelText("MCP URL for managed-mcp")).toBeNull();
+    expect(within(managedCard).queryByLabelText("MCP Token for managed-mcp")).toBeNull();
+
+    // Unsaved token typed inside drawer clears on drawer close
+    fireEvent.click(screen.getByTestId("add-connection-btn"));
+    const tgInput = (await screen.findByLabelText("Telegram Bot Token")) as HTMLInputElement;
+    fireEvent.change(tgInput, { target: { value: "unsaved-tg-secret" } });
+    expect(tgInput.value).toBe("unsaved-tg-secret");
+    fireEvent.click(screen.getByTestId("add-connection-btn"));
+    fireEvent.click(screen.getByTestId("add-connection-btn"));
+    const reopenedTgInput = (await screen.findByLabelText("Telegram Bot Token")) as HTMLInputElement;
+    expect(reopenedTgInput.value).toBe("");
   });
 });

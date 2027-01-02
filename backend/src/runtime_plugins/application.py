@@ -500,6 +500,8 @@ async def _run_adr043_boot_recovery(source: object) -> None:
                 job_id=job_id,
                 task_id=task_id,
                 attempt_id=attempt_id,
+                source_service=source,
+                jobs=getattr(source, "jobs", None),
             )
             log.info(
                 "ADR-043 boot recovery reconciled job_id=%s outcome=%s reason=%s",
@@ -805,8 +807,8 @@ async def _full_services(app: FastAPI):
                         logging.getLogger(__name__).exception("Legacy owner retirement not prepared")
                     cutover_ran = False
                     try:
-                        # Default Cordis owner cutover (#1019): once per workspace and domain,
-                        # forward-only; in native mode domains remain Python-owned.
+                        # Default owner cutover (#1019/#1026): forward-only; in native mode
+                        # upgraded cordis rows migrate forward to owner_kind='native'.
                         from src.runtime_plugins.cutover import FACADE_CUTOVER_DOMAINS, run_boot_cutover
                         receipts = await run_boot_cutover(active_host)
                         cutover_ran = True
@@ -817,6 +819,8 @@ async def _full_services(app: FastAPI):
                             # #1211: a facade domain moved in this boot, after the host asked its facades;
                             # ask again so the provider serves under the new owner now, not next start.
                             await app.state.provider_worker.activate_facades(active_host)
+                            if hasattr(active_host, "refresh_status"):
+                                await active_host.refresh_status()
                     except Exception:
                         logging.getLogger(__name__).exception("Cordis owner cutover deferred")
                     try:

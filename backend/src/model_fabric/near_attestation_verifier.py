@@ -20,9 +20,12 @@ from enum import StrEnum
 from hashlib import sha256
 from hmac import compare_digest
 import math
+import os
+from pathlib import Path
 import re
+import stat
 import struct
-from typing import TypeGuard
+from typing import Any, TypeGuard
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
@@ -65,6 +68,7 @@ TD_DEBUG_ATTR_MASK = 0x01
 MAX_TDX_QUOTE_BYTES = 256 * 1024
 MAX_PCK_CHAIN_CERTS = 8
 MAX_NRAS_JWT_BYTES = 64 * 1024
+MAX_ANCHOR_FILE_BYTES = 1024 * 1024
 MIN_RSA_KEY_BITS = 2048
 
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
@@ -1144,6 +1148,207 @@ def build_pinned_attestation_verifiers(
     )
 
 
+def _read_bounded_anchor_file(raw_path: str | None, *, max_bytes: int = MAX_ANCHOR_FILE_BYTES) -> bytes:
+    """Read one operator-configured trust-anchor file via O_NOFOLLOW fd; fail closed."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+    path = Path(raw_path.strip())
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd: int | None = None
+    try:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_bytes:
+            raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)
+    except OSError:
+        raise NearAttestationDenied("attestation_trust_anchors_unconfigured") from None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if not raw or len(raw) > max_bytes:
+        raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+    return raw
+
+
+def _parse_fixed_anchor_hex(raw: object, *, byte_length: int) -> bytes:
+    if not isinstance(raw, str):
+        raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+    norm = raw.strip().lower().removeprefix("0x")
+    if len(norm) != byte_length * 2 or _HEX_RE.fullmatch(norm) is None:
+        raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+    return bytes.fromhex(norm)
+
+
+def parse_tdx_collateral_json(raw: bytes) -> TdxTcbCollateral:
+    """Parse an offline Intel TDX TCB collateral JSON bundle; fail closed on malformed data."""
+    try:
+        decoded = strict_json_object(raw)
+    except (ValueError, UnicodeError, RecursionError):
+        raise NearAttestationDenied("attestation_trust_anchors_unconfigured") from None
+    if not isinstance(decoded, dict):
+        raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+
+    raw_rules = decoded.get("tcb_status_rules")
+    if not isinstance(raw_rules, list) or not raw_rules:
+        raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+    rules: list[TdxTcbLevelRule] = []
+    for entry in raw_rules:
+        if not isinstance(entry, dict):
+            raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+        svn = _parse_fixed_anchor_hex(entry.get("tee_tcb_svn"), byte_length=_TEE_TCB_SVN_BYTES)
+        raw_status = entry.get("status")
+        if not isinstance(raw_status, str):
+            raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+        try:
+            status = TcbVerificationStatus(raw_status)
+        except ValueError:
+            raise NearAttestationDenied("attestation_trust_anchors_unconfigured") from None
+        try:
+            rules.append(TdxTcbLevelRule(tee_tcb_svn=svn, status=status))
+        except NearAttestationDenied:
+            raise NearAttestationDenied("attestation_trust_anchors_unconfigured") from None
+
+    revoked_serials: list[int] = []
+    raw_revoked = decoded.get("revoked_pck_serials")
+    if raw_revoked is not None:
+        if not isinstance(raw_revoked, list):
+            raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+        for serial in raw_revoked:
+            if not isinstance(serial, int) or isinstance(serial, bool) or serial < 0:
+                raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+            revoked_serials.append(serial)
+
+    crl_pems: list[bytes] = []
+    raw_crls = decoded.get("crl_pems")
+    if raw_crls is not None:
+        if not isinstance(raw_crls, list):
+            raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+        for pem in raw_crls:
+            if not isinstance(pem, str) or not pem.strip():
+                raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+            pem_bytes = pem.encode("utf-8")
+            try:
+                x509.load_pem_x509_crl(pem_bytes)
+            except ValueError:
+                raise NearAttestationDenied("attestation_trust_anchors_unconfigured") from None
+            crl_pems.append(pem_bytes)
+
+    expires_at_unix: float | None = None
+    if "expires_at_unix" in decoded and decoded["expires_at_unix"] is not None:
+        try:
+            expires_at_unix = _coerce_finite_timestamp(
+                decoded["expires_at_unix"],
+                error_code="attestation_trust_anchors_unconfigured",
+            )
+        except NearAttestationDenied:
+            raise NearAttestationDenied("attestation_trust_anchors_unconfigured") from None
+
+    try:
+        return TdxTcbCollateral(
+            tcb_status_rules=tuple(rules),
+            revoked_pck_serials=frozenset(revoked_serials),
+            crl_pems=tuple(crl_pems),
+            expires_at_unix=expires_at_unix,
+        )
+    except NearAttestationDenied:
+        raise NearAttestationDenied("attestation_trust_anchors_unconfigured") from None
+
+
+def _parse_expected_rtmrs_json(raw: bytes) -> dict[int, bytes]:
+    try:
+        decoded = strict_json_object(raw)
+    except (ValueError, UnicodeError, RecursionError):
+        raise NearAttestationDenied("attestation_trust_anchors_unconfigured") from None
+    if not isinstance(decoded, dict) or not decoded:
+        raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+    result: dict[int, bytes] = {}
+    for key, value in decoded.items():
+        if key not in {"0", "1", "2", "3"}:
+            raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+        result[int(key)] = _parse_fixed_anchor_hex(value, byte_length=_MEASUREMENT_BYTES)
+    return result
+
+
+def load_pinned_attestation_verifiers_from_settings(
+    cfg: Any | None = None,
+    *,
+    clock_fn: Callable[[], float] | None = None,
+) -> PinnedAttestationVerifiers:
+    """Load operator-pinned offline attestation trust anchors from settings.
+
+    Fails closed with ``NearAttestationDenied("attestation_trust_anchors_unconfigured")``
+    whenever any required anchor path/issuer is missing, unreadable, empty, oversized,
+    or malformed. Performs zero network requests and never falls back to the OS trust store.
+    """
+    if cfg is None:
+        from config.settings import settings as _settings
+
+        cfg = _settings
+
+    intel_root_ca_path = getattr(cfg, "near_attestation_intel_root_ca_path", None)
+    tdx_collateral_path = getattr(cfg, "near_attestation_tdx_collateral_path", None)
+    nras_jwks_path = getattr(cfg, "near_attestation_nras_jwks_path", None)
+    expected_nras_issuer = getattr(cfg, "near_attestation_nras_issuer", None)
+    if (
+        not isinstance(intel_root_ca_path, str)
+        or not intel_root_ca_path.strip()
+        or not isinstance(tdx_collateral_path, str)
+        or not tdx_collateral_path.strip()
+        or not isinstance(nras_jwks_path, str)
+        or not nras_jwks_path.strip()
+        or not isinstance(expected_nras_issuer, str)
+        or not expected_nras_issuer.strip()
+    ):
+        raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+
+    root_ca_pem = _read_bounded_anchor_file(intel_root_ca_path)
+    collateral_raw = _read_bounded_anchor_file(tdx_collateral_path)
+    jwks_raw = _read_bounded_anchor_file(nras_jwks_path)
+
+    collateral = parse_tdx_collateral_json(collateral_raw)
+
+    raw_expected_mr_td = getattr(cfg, "near_attestation_expected_mr_td", None)
+    expected_mr_td: bytes | None = None
+    if raw_expected_mr_td is not None:
+        if not isinstance(raw_expected_mr_td, str) or not raw_expected_mr_td.strip():
+            raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+        expected_mr_td = _parse_fixed_anchor_hex(raw_expected_mr_td, byte_length=_MEASUREMENT_BYTES)
+
+    raw_rtmrs_path = getattr(cfg, "near_attestation_expected_rtmrs_path", None)
+    expected_rtmrs: dict[int, bytes] | None = None
+    if raw_rtmrs_path is not None:
+        if not isinstance(raw_rtmrs_path, str) or not raw_rtmrs_path.strip():
+            raise NearAttestationDenied("attestation_trust_anchors_unconfigured")
+        expected_rtmrs = _parse_expected_rtmrs_json(_read_bounded_anchor_file(raw_rtmrs_path))
+
+    try:
+        parsed_jwks = parse_nras_jwks(jwks_raw)
+        return build_pinned_attestation_verifiers(
+            intel_root_ca_pems=(root_ca_pem,),
+            tdx_collateral=collateral,
+            nras_jwks=parsed_jwks,
+            expected_mr_td=expected_mr_td,
+            expected_rtmrs=expected_rtmrs,
+            expected_nras_issuer=expected_nras_issuer.strip(),
+            clock_fn=clock_fn,
+        )
+    except NearAttestationDenied:
+        raise NearAttestationDenied("attestation_trust_anchors_unconfigured") from None
+
+
 __all__ = [
     "NrasJwtAlgorithm",
     "NrasTrustedJwks",
@@ -1162,7 +1367,9 @@ __all__ = [
     "TdxTcbCollateral",
     "TdxTcbLevelRule",
     "build_pinned_attestation_verifiers",
+    "load_pinned_attestation_verifiers_from_settings",
     "parse_nras_jwks",
+    "parse_tdx_collateral_json",
     "parse_tdx_v4_quote",
     "verify_nras_verdict",
     "verify_tdx_v4_quote",

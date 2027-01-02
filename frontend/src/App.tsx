@@ -141,13 +141,15 @@ function AuthenticatedApp({ mode }: { mode: "console" | "hud" }) {
     // #1309: a connector's sign-in comes back to /connectors/callback once.
     if (typeof window === "undefined") return;
     void handleConnectorCallback();
-    // #1761: support deep-link /?settings=connectors (e.g. Desktop Google OAuth handoff).
+    // #1761/#1607: support deep-link /?settings=connectors&focus=gmail|calendar (e.g. Desktop Google OAuth handoff).
     const params = new URLSearchParams(window.location.search);
     const requestedSettings = params.get("settings");
+    const rawFocus = params.get("focus")?.trim().toLowerCase() ?? "";
+    const requestedFocus = /^[a-z0-9_-]{1,64}$/.test(rawFocus) ? rawFocus : undefined;
     if (requestedSettings) {
       const knownTab = resolveKnownSettingsDrawerTab(requestedSettings);
       if (knownTab) {
-        handleOpenSettings(knownTab);
+        handleOpenSettings(knownTab, requestedFocus);
       }
     }
   }, [handleOpenSettings]);

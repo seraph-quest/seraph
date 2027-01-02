@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from enum import StrEnum
 from typing import Any, get_args
 
@@ -16,6 +16,19 @@ from src.llm_runtime import (
 )
 from src.model_fabric.caller_context import build_canonical_inference_context
 from src.model_fabric.contracts import NoCompliantModelRouteError
+from src.model_fabric.near_attestation_policy import (
+    OUTDATED_TCB_REFUSAL_MESSAGE,
+    AttestedNearRecipient,
+    NearAttestationDenied,
+    StreamVerificationState,
+    TcbVerificationStatus,
+    is_non_overridable_sensitive_route,
+)
+from src.model_fabric.near_tee import (
+    AttestedStreamEvent,
+    assert_near_streaming_mode_supported,
+    emit_attested_stream_event,
+)
 from src.models.schemas import ChatUIContext, ChatUISection
 
 
@@ -424,6 +437,68 @@ def _direct_local_chat_messages(
     ]
 
 
+def _enforce_direct_chat_attestation_policy(
+    *,
+    runtime_path: str,
+    context: Any,
+    messages: list[dict[str, str]],
+    attested_recipient: AttestedNearRecipient | None,
+    streaming: bool,
+    e2ee_v4: bool,
+) -> None:
+    """Enforce E2EE streaming support and TCB / sensitive-route policy before dispatch."""
+    if streaming:
+        assert_near_streaming_mode_supported(e2ee_v4=e2ee_v4)
+    if attested_recipient is None:
+        return
+    if attested_recipient.tcb_status is TcbVerificationStatus.UP_TO_DATE:
+        return
+    if attested_recipient.tcb_status is not TcbVerificationStatus.OUT_OF_DATE:
+        raise NearAttestationDenied("near_attestation_tcb_rejected")
+    from src.model_fabric.configuration import near_tee_slot, read_model_fabric_configuration
+
+    try:
+        configured = read_model_fabric_configuration()
+        active_slot = near_tee_slot(configured, "text")
+    except Exception:
+        active_slot = None
+    if active_slot is None or active_slot.allow_outdated_tcb is not True:
+        raise NearAttestationDenied(
+            "near_attestation_tcb_rejected",
+            operator_message=OUTDATED_TCB_REFUSAL_MESSAGE,
+        )
+    requirements = getattr(context, "requirements", None)
+    task_class = getattr(requirements, "task_class", None)
+    if is_non_overridable_sensitive_route(
+        task_class,
+        payload=messages,
+        runtime_path=runtime_path,
+    ):
+        raise NearAttestationDenied(
+            "near_attestation_tcb_sensitive_route_denied",
+            operator_message=OUTDATED_TCB_REFUSAL_MESSAGE,
+        )
+
+
+def _emit_empty_unverified_failure(
+    *,
+    on_verification_event: Callable[[Any], None] | None,
+    already_terminal: bool,
+    reason_code: str = "near_tee_empty_unverified_output",
+) -> None:
+    if already_terminal:
+        return
+    failure_event = AttestedStreamEvent(
+        verification_state=StreamVerificationState.RECEIPT_FAILED,
+        is_terminal=True,
+        retract_stream=True,
+        reason_code=reason_code,
+    )
+    emit_attested_stream_event(failure_event)
+    if on_verification_event is not None:
+        on_verification_event(failure_event)
+
+
 async def run_direct_local_chat(
     message: str,
     *,
@@ -432,6 +507,10 @@ async def run_direct_local_chat(
     session_id: str = "",
     request_id: str | None = None,
     ui_context: ChatUIContext | None = None,
+    attested_recipient: AttestedNearRecipient | None = None,
+    on_verification_event: Callable[[Any], None] | None = None,
+    read_receipt: Callable[[str], Any] | None = None,
+    e2ee_v4: bool = False,
 ) -> str:
     """Run one bounded governed completion without invoking the tool loop."""
     messages = _direct_local_chat_messages(
@@ -443,6 +522,43 @@ async def run_direct_local_chat(
     task_context = await session_manager.get_task_continuity_context(session_id)
     if task_context:
         messages[0]["content"] += "\n\n" + task_context
+    context = _retired_safe_context(
+        runtime_path,
+        payload=messages,
+        output_tokens=min(settings.model_max_tokens, 512),
+        timeout_seconds=direct_chat_context_timeout(runtime_path),
+        session_id=session_id,
+        request_id=request_id or "",
+    )
+    _enforce_direct_chat_attestation_policy(
+        runtime_path=runtime_path,
+        context=context,
+        messages=messages,
+        attested_recipient=attested_recipient,
+        streaming=False,
+        e2ee_v4=e2ee_v4,
+    )
+    saw_attested_event = False
+    saw_terminal_event = False
+
+    def _observe_event(event: Any) -> None:
+        nonlocal saw_attested_event, saw_terminal_event
+        if isinstance(event, AttestedStreamEvent):
+            saw_attested_event = True
+            if event.is_terminal:
+                saw_terminal_event = True
+        if on_verification_event is not None:
+            on_verification_event(event)
+
+    attestation_kwargs: dict[str, Any] = {}
+    if attested_recipient is not None:
+        attestation_kwargs["attested_recipient"] = attested_recipient
+    if on_verification_event is not None:
+        attestation_kwargs["on_verification_event"] = _observe_event
+    if read_receipt is not None:
+        attestation_kwargs["read_receipt"] = read_receipt
+    if e2ee_v4:
+        attestation_kwargs["e2ee_v4"] = True
     response = await asyncio.to_thread(
         completion_with_fallback_sync,
         messages=messages,
@@ -450,16 +566,24 @@ async def run_direct_local_chat(
         max_tokens=min(settings.model_max_tokens, 512),
         runtime_path=runtime_path,
         request_id=request_id,
-        request_context=_retired_safe_context(
-            runtime_path,
-            payload=messages,
-            output_tokens=min(settings.model_max_tokens, 512),
-            timeout_seconds=direct_chat_context_timeout(runtime_path),
-            session_id=session_id,
-            request_id=request_id or "",
-        ),
+        request_context=context,
+        **attestation_kwargs,
     )
     content = _message_content(response)
+    attestation_active = (
+        attested_recipient is not None
+        or on_verification_event is not None
+        or read_receipt is not None
+        or e2ee_v4
+        or saw_attested_event
+        or bool(getattr(settings, "near_attestation_enabled", False))
+    )
+    if not content and attestation_active:
+        _emit_empty_unverified_failure(
+            on_verification_event=on_verification_event,
+            already_terminal=saw_terminal_event,
+        )
+        raise NearAttestationDenied("near_tee_empty_unverified_output")
     return content or "I am here. What should we focus on first?"
 
 
@@ -470,6 +594,10 @@ async def stream_direct_local_chat(
     is_onboarding: bool,
     session_id: str = "",
     ui_context: ChatUIContext | None = None,
+    attested_recipient: AttestedNearRecipient | None = None,
+    on_verification_event: Callable[[Any], None] | None = None,
+    read_receipt: Callable[[str], Any] | None = None,
+    e2ee_v4: bool = False,
 ) -> AsyncGenerator[str, None]:
     """Yield governed model token deltas for a lightweight turn."""
     if not _uses_openrouter_profile(runtime_path):
@@ -494,6 +622,35 @@ async def stream_direct_local_chat(
         session_id=session_id,
         streaming=True,
     )
+    _enforce_direct_chat_attestation_policy(
+        runtime_path=runtime_path,
+        context=context,
+        messages=messages,
+        attested_recipient=attested_recipient,
+        streaming=True,
+        e2ee_v4=e2ee_v4,
+    )
+    saw_attested_event = False
+    saw_terminal_event = False
+
+    def _observe_event(event: Any) -> None:
+        nonlocal saw_attested_event, saw_terminal_event
+        if isinstance(event, AttestedStreamEvent):
+            saw_attested_event = True
+            if event.is_terminal:
+                saw_terminal_event = True
+        if on_verification_event is not None:
+            on_verification_event(event)
+
+    attestation_kwargs: dict[str, Any] = {}
+    if attested_recipient is not None:
+        attestation_kwargs["attested_recipient"] = attested_recipient
+    if on_verification_event is not None:
+        attestation_kwargs["on_verification_event"] = _observe_event
+    if read_receipt is not None:
+        attestation_kwargs["read_receipt"] = read_receipt
+    if e2ee_v4:
+        attestation_kwargs["e2ee_v4"] = True
     parts: list[str] = []
     from contextlib import aclosing
     # aclosing: a turn that stops early closes the provider stream in this
@@ -505,11 +662,26 @@ async def stream_direct_local_chat(
         runtime_path=runtime_path,
         request_context=context,
         request_id=context.request_id,
+        **attestation_kwargs,
     )) as stream:
         async for delta in stream:
             parts.append(delta)
             yield delta
 
     if not parts:
+        attestation_active = (
+            attested_recipient is not None
+            or on_verification_event is not None
+            or read_receipt is not None
+            or e2ee_v4
+            or saw_attested_event
+            or bool(getattr(settings, "near_attestation_enabled", False))
+        )
+        if attestation_active:
+            _emit_empty_unverified_failure(
+                on_verification_event=on_verification_event,
+                already_terminal=saw_terminal_event,
+            )
+            raise NearAttestationDenied("near_tee_empty_unverified_output")
         fallback = "I am here. What should we focus on first?"
         yield fallback

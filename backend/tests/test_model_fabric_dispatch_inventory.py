@@ -353,7 +353,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "model_fabric/near_tee.py",
-        635,
+        684,
         "near_tee_attested_completion",
         "client.send",
         "canonical_adapter",
@@ -380,7 +380,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "llm_runtime.py",
-        5434,
+        5723,
         "stream_completion_with_fallback.default_transport",
         "client.stream",
         "canonical_adapter",

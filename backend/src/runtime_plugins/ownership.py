@@ -125,9 +125,9 @@ DOMAIN_INTRODUCTIONS = {"seraph.agent-presets.v1": "1020", "seraph.guardian.v1":
 PRESETS_DOMAIN = "seraph.agent-presets.v1"
 STATES = frozenset({"ready", "draining", "blocked"})
 OWNER_KINDS = frozenset({"legacy", "cordis", "native"})
-# Only Coach currently implements a native-owned service seam; every other
-# domain treats non-"cordis" owners as legacy in downstream gates.
-NATIVE_OWNER_DOMAINS = frozenset({COACH_DOMAIN})
+# All transferable (non-pinned) domains support native ownership (#1026);
+# pinned ``seraph-trust`` domains remain strictly ``legacy``/``python`` (ADR-036 §3).
+NATIVE_OWNER_DOMAINS = frozenset(domain for domain in DOMAINS if not is_pinned_domain(domain))
 # Where a domain's implementation runs (design #1026 §4, decision D2 on #1026):
 # a column of its own, never part of ``owner_kind``, the dependency vector or
 # any binding digest, so recording it changes no in-flight or Unknown job's
@@ -918,7 +918,8 @@ def domain_ready_predicate(runtime_domain: str, owner_kind: str, epoch: int, com
         state.composition_digest == composition_digest, state.state == "ready").exists()
 
 
-def _boot_proved(runtime_domain: str, owner_kind: str, composition_digest: str, boot_host) -> bool:
+def _boot_proved(runtime_domain: str, owner_kind: str, composition_digest: str, boot_host, *,
+                 allow_facade_upgrade: bool = False) -> bool:
     if owner_kind == "legacy":
         return composition_digest == legacy_composition_digest(runtime_domain)
     if owner_kind == "native":
@@ -927,10 +928,31 @@ def _boot_proved(runtime_domain: str, owner_kind: str, composition_digest: str, 
         running = [plugin for plugin in getattr(boot_host, "_plugins", ())
                    if plugin.get("id") == runtime_domain and plugin.get("state") == "ready"
                    and plugin.get("digest") == composition_digest]
-        return (type(boot_host) is NativeCompositionHost and boot_host.admitting and reviewed is not None
+        if (type(boot_host) is NativeCompositionHost and boot_host.admitting and reviewed is not None
                 and (reviewed.plugin_digests or {}).get(runtime_domain) == composition_digest
                 and len(running) == 1
-                and boot_host.boot_proof(runtime_domain, composition_digest) is not None)
+                and boot_host.boot_proof(runtime_domain, composition_digest) is not None):
+            return True
+        if allow_facade_upgrade and type(boot_host) is NativeCompositionHost:
+            from .cutover import FACADE_CUTOVER_DOMAINS
+            if runtime_domain not in FACADE_CUTOVER_DOMAINS:
+                return False
+            reports: list[dict] = list(
+                (getattr(boot_host, "_provider_reports", None) or {}).get(runtime_domain) or []
+            )
+            facade_wait_reasons = {"provider_facade_not_activated", "provider_facade_digest_mismatch"}
+            matching = [plugin for plugin in getattr(boot_host, "_plugins", ())
+                        if plugin.get("id") == runtime_domain and plugin.get("digest") == composition_digest]
+            return (boot_host.admitting and reviewed is not None
+                    and (reviewed.plugin_digests or {}).get(runtime_domain) == composition_digest
+                    and len(matching) == 1
+                    and matching[0].get("state") == "blocked"
+                    and matching[0].get("reason") in facade_wait_reasons
+                    and len(reports) == 1
+                    and reports[0].get("domain") == runtime_domain
+                    and reports[0].get("state") == "degraded"
+                    and reports[0].get("reason_code") in facade_wait_reasons)
+        return False
     if owner_kind == "cordis":
         from .bridge import CordisHost
         reviewed = getattr(boot_host, "reviewed", None)
@@ -967,7 +989,7 @@ def _phase(prior_epoch: int, epoch: int, state: str) -> str:
 
 async def transition_owner(db, *, runtime_domain: str, expected: CompositionDependency, expected_state: str,
                            owner_kind: str, epoch: int, composition_digest: str, state: str,
-                           boot_host=None) -> str:
+                           boot_host=None, allow_facade_upgrade: bool = False) -> str:
     """Exact fenced CAS of one domain owner; returns the recovery receipt id.
 
     Allowed moves: ready -> draining (same epoch, stop new admission);
@@ -1001,7 +1023,8 @@ async def transition_owner(db, *, runtime_domain: str, expected: CompositionDepe
         allowed = epoch > expected.epoch and expected_state in {"draining", "blocked"}
     else:
         allowed = (expected_state == "blocked" and epoch == expected.epoch
-                   and _boot_proved(runtime_domain, owner_kind, composition_digest, boot_host))
+                   and _boot_proved(runtime_domain, owner_kind, composition_digest, boot_host,
+                                    allow_facade_upgrade=allow_facade_upgrade))
     if not allowed:
         raise CompositionBindingError("composition_transition_not_allowed")
     rows = await inventory(db)

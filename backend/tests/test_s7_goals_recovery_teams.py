@@ -1667,6 +1667,24 @@ async def test_adr043_pre_commit_fence_mismatch_preserves_staging_dir_and_api_ac
         def release(self) -> None:
             released_lanes.append(True)
 
+    from src.api import work_board as work_board_api
+    from src.work_board.general_task import GeneralTaskService
+    from src.workflows.repo_repair import RepoRepairService
+
+    def _make_boot_orphan_dispatcher(orphans: frozenset[str]) -> Any:
+        fake_source = object.__new__(RepoRepairService)
+        fake_source._restart_orphans = orphans
+        fake_source._iterative_lanes = {}
+        fake_source._iterative_process_callbacks = {}
+        fake_source._iterative_model_callbacks = {}
+        fake_source._iterative_process_jobs = {}
+        fake_source.jobs = object()
+        fake_tasks = object.__new__(GeneralTaskService)
+        fake_tasks.started = True
+        fake_tasks.repository_source_service = fake_source
+        return type("_FakeDispatcher", (), {"general_tasks": fake_tasks})()
+
+    monkeypatch.setattr(work_board_api, "dispatcher", _make_boot_orphan_dispatcher(frozenset({"job-iso-1", "job-adopt-1"})))
     monkeypatch.setattr(
         reconciler_mod,
         "repo_restart_reconciler",
@@ -1721,7 +1739,8 @@ async def test_adr043_pre_commit_fence_mismatch_preserves_staging_dir_and_api_ac
         assert not stage_iso.exists()
         assert released_lanes == [True, True]
 
-    # Case B: Valid clock-free restart completion with subreaper cleanup proof -> ADOPTED_RESULT,
+    # Case B: Valid clock-free restart completion with subreaper cleanup proof -> ADOPTED_RESULT
+    # delegated to canonical completion writer (never synthetic checkpoints!),
     # while negative-cleanup-only action refuses adoption!
     reg_adopt, _, _ = _seed_producer_registration(
         tmp_path / "case_adopt",
@@ -1755,12 +1774,33 @@ async def test_adr043_pre_commit_fence_mismatch_preserves_staging_dir_and_api_ac
             {"manifest.json": b"{}"},
         )
 
+    async def _fake_completion_publisher(**kwargs: Any):
+        from src.db import engine as db_engine
+        from src.db.models import WorkBoardStatus, WorkBoardTask, WorkflowRunState
+        from sqlalchemy import select as sa_select
+
+        async with db_engine.get_session() as s:
+            run_row = (
+                await s.execute(sa_select(WorkflowRunState).where(WorkflowRunState.run_identity == kwargs["job_id"]))
+            ).scalar_one()
+            task_row = (
+                await s.execute(sa_select(WorkBoardTask).where(WorkBoardTask.task_id == "task-adopt-1"))
+            ).scalar_one()
+            run_row.status = "succeeded"
+            run_row.revision += 1
+            task_row.status = WorkBoardStatus.review
+            task_row.task_revision += 1
+            s.add(run_row)
+            s.add(task_row)
+        return {"status": "succeeded"}
+
     monkeypatch.setattr(
         reconciler_mod,
         "repo_restart_reconciler",
         RepoRestartReconciler(
             observe_producer=lambda facts, *, boot_reader=..., lane="retain": process_gone.Gone("boot_changed"),
             verify_completion=_fake_verify_completion,
+            completion_publisher=_fake_completion_publisher,
             workspace_root=tmp_path / "case_adopt",
         ),
     )

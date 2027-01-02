@@ -15,7 +15,7 @@ use seraph_daemon::desktop_accessibility::{
     native_desktop_driver_diagnostic,
 };
 use seraph_daemon::edge_rpc::{
-    EdgeRpcConfig, handle_edge_mcp_call_tool, handle_edge_probe_capabilities,
+    EdgeRpcConfig, handle_edge_mcp_call_tool, handle_edge_probe_capabilities, probe_bridge_health,
 };
 use seraph_daemon::platform::{NativePlatformAdapter, PlatformAdapter};
 use seraph_protocol::edge::{
@@ -177,7 +177,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             let edge_rpc_cfg = EdgeRpcConfig {
                 plugins_config: plugins_config.clone(),
-                bridge_url,
+                bridge_url: bridge_url.clone(),
                 bridge_token,
                 desktop_control_opt_in,
             };
@@ -213,6 +213,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 capture_interval,
                 idle_timeout,
                 plugins_config.as_deref(),
+                &bridge_url,
                 desktop_control_opt_in,
             )
             .await;
@@ -288,6 +289,7 @@ async fn run_loop(
     capture_interval: u64,
     idle_timeout: u64,
     plugins_config: Option<&std::path::Path>,
+    bridge_url: &str,
     desktop_control_opt_in: bool,
 ) {
     let mut last_window = String::new();
@@ -344,10 +346,13 @@ async fn run_loop(
             let edge_servers = plugins_config
                 .map(enabled_edge_mcp_server_names)
                 .unwrap_or_default();
-            // `seraph-daemon run` does not own an embedded `mcp-bridge` server,
-            // so report edge MCP servers as Offline unless bridge liveness is confirmed.
-            let announcements =
-                build_edge_capability_announcements(&edge_servers, false, desktop_control_opt_in);
+            // Bounded loopback-only `/health` probe (no redirects, no proxy, zero secrets).
+            let bridge_running = probe_bridge_health(bridge_url).await;
+            let announcements = build_edge_capability_announcements(
+                &edge_servers,
+                bridge_running,
+                desktop_control_opt_in,
+            );
             if let Err(e) = client
                 .post_heartbeat_with_capabilities(
                     &edge_servers,

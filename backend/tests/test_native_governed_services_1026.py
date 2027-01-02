@@ -816,3 +816,362 @@ def test_recovery_copy_leads_with_native_mode():
     assert "runtime/cordis" in RESEARCH_RECOVERY
     assert "native_research_plan_not_bound" in OPERATOR_REASONS
     assert "native_research_execution_not_bound" in OPERATOR_REASONS
+
+
+async def test_upgrade_901_migrates_all_transferable_cordis_rows_to_native_and_fences_old_jobs(
+    native_db, monkeypatch
+):
+    from datetime import timedelta
+    from sqlalchemy import text
+    from src.coach import conversation as coach_conversation
+    from src.db.engine import LEGACY_RETIRED_SCHEMA, set_state_gate
+    from src.runtime_plugins import native_host as native_host_mod, profiles
+    from src.runtime_plugins.agent_turns import (
+        AGENT_LOOP_DOMAIN,
+        LOOP_NAMES,
+        chat_route,
+        chat_runtime_status,
+    )
+    from src.runtime_plugins.coach_seam import coach_seam
+    from src.runtime_plugins.cutover import cutover_manifest
+    from src.runtime_plugins.dispatch import NativeTurnSequencer
+    from src.runtime_plugins.ownership import (
+        PRESETS_DOMAIN,
+        RuntimeCompositionBinding,
+        validate_invocation,
+    )
+    from src.runtime_plugins.trust import COACH_BUNDLE, PINNED_DOMAINS
+    from src.workflows.job_runtime import DurableJobIdentity, DurableJobSpec
+
+    composed = profiles.compose_profile(
+        "local",
+        deployment_environment="development",
+        local_no_login=False,
+        operator_patch=[{"id": profiles.OPT_IN_BUNDLES[COACH_BUNDLE], "value": True}],
+        connector_pins={},
+    )
+    monkeypatch.setattr(profiles, "_booted", composed)
+    set_state_gate("active")
+
+    manifest_domains = [entry.domain for entry in cutover_manifest()]
+    assert COACH_DOMAIN in manifest_domains
+    assert not (set(manifest_domains) & set(PINNED_DOMAINS))
+
+    operator = await _operator()
+    jobs = DurableJobRepository()
+    old_binding: RuntimeCompositionBinding | None = None
+    old_job_id = "cordis-pre-upgrade-job-1026"
+
+    async with get_session() as session:
+        await session.execute(text(f"PRAGMA user_version = {int(LEGACY_RETIRED_SCHEMA)}"))
+        await session.execute(
+            update(RuntimeCompositionState)
+            .where(RuntimeCompositionState.runtime_domain.in_(manifest_domains))
+            .values(owner_kind="cordis", epoch=2, composition_digest="c" * 64, state="ready")
+        )
+        old_binding = await bind_invocation(
+            session, method="tasks.inspect", native_branch="base", goal_bound=False
+        )
+        assert any(
+            dep.runtime_domain == "seraph.capabilities.v1" and dep.owner_kind == "cordis"
+            for dep in old_binding.dependency_vector
+        ) is False
+        old_step_binding = await bind_invocation(
+            session, method="agent-loop.startTurn", native_branch="agent_loop", goal_bound=False
+        )
+        assert any(
+            dep.runtime_domain == AGENT_LOOP_DOMAIN
+            and dep.owner_kind == "cordis"
+            and dep.epoch == 2
+            for dep in old_step_binding.dependency_vector
+        )
+        await session.commit()
+
+    # Pre-existing unstarted durable job bound to the old cordis epoch=2 vector.
+    spec = DurableJobSpec(
+        identity=DurableJobIdentity(
+            job_id=old_job_id,
+            owner_kind="user",
+            owner_principal_id=operator.principal.principal_id,
+            job_kind="cordis_turn_step_v1",
+            capability_version="1",
+            idempotency_scope="upgrade-1026",
+            idempotency_key="pre-upgrade-1026",
+        ),
+        inputs={"schema_version": 1, "kind": "final_answer"},
+        session_id=operator.session_id,
+        operator_session_id=operator.session_id,
+        declared_authority={
+            "principal": operator.principal.principal_id,
+            "owner_kind": "user",
+            "session_id": operator.session_id,
+            "grants": [],
+        },
+        deadline_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        max_attempts=1,
+        composition_binding=old_step_binding,
+        run_fingerprint="f" * 64,
+    )
+    admitted = await jobs.admit_job(spec)
+    assert admitted["status"] == "accepted"
+
+    upgraded_host = NativeCompositionHost(services=default_native_service_specs())
+    await upgraded_host.start()
+    monkeypatch.setattr(native_host_mod, "native_host", upgraded_host)
+    monkeypatch.setattr(coach_conversation, "_provider_reason", lambda: None)
+    try:
+        receipts = await migrate_cordis_rows_for_native_host(upgraded_host)
+        by_domain = {item["runtime_domain"]: item for item in receipts}
+        assert set(by_domain) == set(manifest_domains)
+        for domain in manifest_domains:
+            assert by_domain[domain]["action"] == "migrated_to_native", domain
+            assert by_domain[domain]["owner_kind"] == "native", domain
+            assert by_domain[domain]["epoch"] == 3, domain
+            assert by_domain[domain]["state"] == "ready", domain
+            assert by_domain[domain]["target"] == "native", domain
+            assert by_domain[domain]["prior"]["owner_kind"] == "cordis", domain
+            assert by_domain[domain]["prior"]["epoch"] == 2, domain
+
+        # Second migration pass is a clean no-op with unchanged monotonic epochs.
+        assert await migrate_cordis_rows_for_native_host(upgraded_host) == []
+
+        async with get_session() as session:
+            user_version = (await session.execute(text("PRAGMA user_version"))).scalar_one()
+            assert user_version == LEGACY_RETIRED_SCHEMA
+            rows = {
+                row.runtime_domain: row
+                for row in (await session.execute(select(RuntimeCompositionState))).scalars()
+            }
+            for domain in manifest_domains:
+                assert (rows[domain].owner_kind, rows[domain].epoch, rows[domain].state) == (
+                    "native",
+                    3,
+                    "ready",
+                ), domain
+            for pinned in PINNED_DOMAINS:
+                assert (rows[pinned].owner_kind, rows[pinned].epoch, rows[pinned].state) == (
+                    "legacy",
+                    1,
+                    "ready",
+                ), pinned
+            events = (
+                await session.execute(
+                    select(AuditEvent.details_json).where(
+                        AuditEvent.event_type == NATIVE_MIGRATION_EVENT
+                    )
+                )
+            ).scalars().all()
+            audited_domains = {
+                payload["runtime_domain"]
+                for raw in events
+                if (payload := json.loads(raw)).get("owner_kind") == "native"
+                and payload.get("epoch") == 3
+            }
+            assert set(manifest_domains) <= audited_domains
+
+            # Pre-existing job binding is now rejected on validation.
+            with pytest.raises(Exception, match="composition_dependency_changed"):
+                await validate_invocation(session, old_step_binding)
+
+        # Pre-existing unstarted durable job was visibly fenced by transition_owner.
+        old_job = await jobs.get_job(old_job_id)
+        assert old_job["status"] == "blocked"
+        assert old_job["failure_reason"] == "composition_owner_changed"
+
+        # Runtime status reports native.agent-loop.v1 and routes through turn admission.
+        status = await chat_runtime_status(upgraded_host)
+        assert status["loop"] == LOOP_NAMES["native"] == "native.agent-loop.v1"
+        assert status["owner_kind"] == "native"
+        assert status["owner_epoch"] == 3
+        assert chat_route(status) == "cordis"
+
+        # Coach seam + conversation_status() report available with native loop.
+        coach_state = await coach_seam.attach(
+            upgraded_host, bundles=composed.profile.bundles, audit=False
+        )
+        assert coach_state["state"] == "active"
+        assert coach_state["owner_kind"] == "native"
+        conv_status = await coach_conversation.conversation_status()
+        assert conv_status.available is True
+        assert conv_status.reason is None
+        assert conv_status.privacy == "own_server"
+
+        # External RPC remains blocked while in-process NativeTurnSequencer succeeds.
+        from src.agent.presets import preset_digest, preset_max_steps
+
+        preset_id = "chat.agent"
+        projection = {
+            "schema_version": 1,
+            "kind": "final_answer",
+            "call_count": 0,
+            "step_index": 1,
+            "max_steps": preset_max_steps(preset_id),
+            "output_ref": "turn-output:" + "a" * 48,
+            "preset_id": preset_id,
+            "preset_digest": preset_digest(preset_id),
+        }
+        step_candidate = {
+            "schema_version": 1,
+            "method": "agent-loop.startTurn",
+            "turn_ref": "cordis-turn:native-seq-1026",
+            "projection": projection,
+        }
+        step_job, replayed = await admit_service_job(
+            operator=operator,
+            origin_method="agent-loop.startTurn",
+            native_branch="agent_loop",
+            candidate=step_candidate,
+            idempotency_key="native-seq-step-1026",
+            reviewed_composition=upgraded_host.reviewed,
+            jobs=jobs,
+        )
+        step_owner, step_fence = await claim_service_job(step_job, host=upgraded_host, jobs=jobs)
+        step_scope = await open_invocation(
+            job_id=step_job["job_id"],
+            owner=step_owner,
+            fence=step_fence,
+            host=upgraded_host,
+            admission_replayed=replayed,
+            candidate=step_candidate,
+            jobs=jobs,
+        )
+        blocked_rpc = await upgraded_host.request_service(
+            "agent-loop.startTurn", {"turn_ref": step_job["job_id"]}, original_scope=step_scope
+        )
+        assert blocked_rpc["status"] == "blocked"
+        assert blocked_rpc["reason_code"] == "native_turn_producer_not_bound"
+
+        seq_result = await NativeTurnSequencer().sequence_step(
+            host=upgraded_host,
+            jobs=jobs,
+            scope=step_scope,
+            origin_method="agent-loop.startTurn",
+            candidate=step_candidate,
+            expected=["settlement"],
+            effect_type="cordis_turn_step",
+            owner=step_owner,
+            fence=step_fence,
+            result_summary="Native sequencer step decided; no_learning",
+        )
+        assert seq_result.decisions == ("settlement",)
+        finished_step = await jobs.get_job(step_job["job_id"])
+        assert finished_step["status"] == "succeeded"
+        assert any(
+            eff.get("effect_id") == seq_result.readback_effect_id
+            and eff.get("receipt_kind") == "readback"
+            and eff.get("status") == "succeeded"
+            and eff.get("fencing_token") == step_fence
+            for eff in finished_step["effects"]
+        )
+        # Ensure presets domain is native@3 in the bound vector.
+        assert any(
+            dep.runtime_domain == PRESETS_DOMAIN and dep.owner_kind == "native" and dep.epoch == 3
+            for dep in step_scope.binding.dependency_vector
+        )
+    finally:
+        await coach_seam.detach()
+        await upgraded_host.stop()
+
+
+def test_native_composition_dump_validates_all_four_relocated_connector_manifests(tmp_path):
+    from src.runtime_plugins.composition_dump import offline_composition_dump
+    from src.runtime_plugins.native_host import build_native_composition
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    reviewed = build_native_composition()
+    assert reviewed.root is not None
+    assert reviewed.root.name == "src"
+
+    dump = offline_composition_dump(workspace, composition_mode="native")
+    connectors = dump["connectors"]
+    assert connectors["read"] is True
+    by_id = {item["connector_id"]: item for item in connectors["providers"]}
+    assert set(by_id) == {"gmail", "google_calendar", "github", "forgejo"}
+    for connector_id, entry in by_id.items():
+        assert entry["manifest_state"] == "valid", f"{connector_id}: {entry}"
+
+
+def test_check_dependencies_rejects_legacy_prereq_on_cordis_to_native():
+    from types import SimpleNamespace
+    from src.runtime_plugins.cutover import _check_dependencies
+    from src.runtime_plugins.ownership import CompositionBindingError
+
+    rows = {
+        "seraph.settings.v1": SimpleNamespace(owner_kind="legacy"),
+        "seraph.http.v1": SimpleNamespace(owner_kind="cordis"),
+    }
+    with pytest.raises(CompositionBindingError, match="composition_prerequisite_not_native"):
+        _check_dependencies(rows, "seraph.http.v1", "native")
+
+
+async def test_allow_facade_upgrade_rejects_non_facade_failures(native_db):
+    from src.runtime_plugins.ownership import _boot_proved
+
+    host, _workspace = native_db
+    domain = "seraph.goals.v1"
+    assert host.reviewed is not None
+    digest = host.reviewed.plugin_digests[domain]
+
+    orig_plugins = list(host._plugins)
+    orig_reports = dict(host._provider_reports)
+    try:
+        # Non-facade report reason (e.g. missing DB table) must still fail closed.
+        host._plugins = [
+            {**item, "state": "blocked", "reason": "goals_tables_missing"}
+            if item.get("id") == domain else item
+            for item in orig_plugins
+        ]
+        host._provider_reports = {
+            domain: [{"domain": domain, "state": "degraded", "reason_code": "goals_tables_missing"}]
+        }
+        assert _boot_proved(domain, "native", digest, host, allow_facade_upgrade=True) is False
+
+        # Mismatched report domain must fail closed even with a facade-wait reason code.
+        host._plugins = [
+            {**item, "state": "blocked", "reason": "provider_facade_digest_mismatch"}
+            if item.get("id") == domain else item
+            for item in orig_plugins
+        ]
+        host._provider_reports = {
+            domain: [{"domain": "seraph.memory.v1", "state": "degraded", "reason_code": "provider_facade_digest_mismatch"}]
+        }
+        assert _boot_proved(domain, "native", digest, host, allow_facade_upgrade=True) is False
+
+        # Non-blocked plugin state must fail closed under allow_facade_upgrade.
+        host._plugins = [
+            {**item, "state": "stopped", "reason": "provider_facade_digest_mismatch"}
+            if item.get("id") == domain else item
+            for item in orig_plugins
+        ]
+        host._provider_reports = {
+            domain: [{"domain": domain, "state": "degraded", "reason_code": "provider_facade_digest_mismatch"}]
+        }
+        assert _boot_proved(domain, "native", digest, host, allow_facade_upgrade=True) is False
+
+        # Exact matching blocked plugin + degraded report with facade-wait reason passes.
+        host._plugins = [
+            {**item, "state": "blocked", "reason": "provider_facade_digest_mismatch"}
+            if item.get("id") == domain else item
+            for item in orig_plugins
+        ]
+        host._provider_reports = {
+            domain: [{"domain": domain, "state": "degraded", "reason_code": "provider_facade_digest_mismatch"}]
+        }
+        assert _boot_proved(domain, "native", digest, host, allow_facade_upgrade=True) is True
+        # Non-facade domain never gets allow_facade_upgrade relaxation.
+        assert _boot_proved("seraph.browser.v1", "native", host.reviewed.plugin_digests["seraph.browser.v1"],
+                            host, allow_facade_upgrade=True) is True  # ready plugin passes normally
+        host._plugins = [
+            {**item, "state": "blocked", "reason": "provider_facade_digest_mismatch"}
+            if item.get("id") == "seraph.browser.v1" else item
+            for item in host._plugins
+        ]
+        host._provider_reports["seraph.browser.v1"] = [
+            {"domain": "seraph.browser.v1", "state": "degraded", "reason_code": "provider_facade_digest_mismatch"}
+        ]
+        assert _boot_proved("seraph.browser.v1", "native", host.reviewed.plugin_digests["seraph.browser.v1"],
+                            host, allow_facade_upgrade=True) is False
+    finally:
+        host._plugins = orig_plugins
+        host._provider_reports = orig_reports

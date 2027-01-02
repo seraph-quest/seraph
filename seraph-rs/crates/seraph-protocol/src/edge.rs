@@ -283,6 +283,27 @@ pub struct NodeCapabilityAnnouncement {
     pub tools: Vec<String>,
 }
 
+/// Optional non-MCP edge capability announcements (browser relay and local CLI tools).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EdgeOptionalCapabilities {
+    /// When `Some(true)`, advertises `browser:edge` as `Ready`; `Some(false)` as `Offline`.
+    pub browser_ready: Option<bool>,
+    /// Safe CLI tool identifiers installed locally on the edge host.
+    pub cli_tools: Vec<String>,
+}
+
+const MAX_CAPABILITY_ANNOUNCEMENTS: usize = 32;
+
+fn is_safe_announcement_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw != "."
+        && raw != ".."
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 /// Build sanitized capability announcements for an edge daemon/app heartbeat.
 ///
 /// Edge MCP servers report `Ready` ONLY when `bridge_running` is confirmed `true`;
@@ -292,6 +313,21 @@ pub fn build_edge_capability_announcements(
     bridge_running: bool,
     desktop_control_enabled: bool,
 ) -> Vec<NodeCapabilityAnnouncement> {
+    build_edge_capability_announcements_with_options(
+        edge_mcp_servers,
+        bridge_running,
+        desktop_control_enabled,
+        &EdgeOptionalCapabilities::default(),
+    )
+}
+
+/// Build sanitized capability announcements including optional `browser` and local `cli` entries.
+pub fn build_edge_capability_announcements_with_options(
+    edge_mcp_servers: &[String],
+    bridge_running: bool,
+    desktop_control_enabled: bool,
+    options: &EdgeOptionalCapabilities,
+) -> Vec<NodeCapabilityAnnouncement> {
     let mut out = Vec::new();
     let mcp_state = if bridge_running {
         NodeCapabilityState::Ready
@@ -300,12 +336,7 @@ pub fn build_edge_capability_announcements(
     };
     for server in edge_mcp_servers {
         let trimmed = server.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > 64
-            || !trimmed
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        {
+        if !is_safe_announcement_token(trimmed) {
             continue;
         }
         let id = format!("mcp:{trimmed}");
@@ -322,7 +353,7 @@ pub fn build_edge_capability_announcements(
             break;
         }
     }
-    if desktop_control_enabled {
+    if desktop_control_enabled && out.len() < MAX_CAPABILITY_ANNOUNCEMENTS {
         out.push(NodeCapabilityAnnouncement {
             id: "desktop:control".to_string(),
             kind: NodeCapabilityKind::DesktopControl,
@@ -334,6 +365,40 @@ pub fn build_edge_capability_announcements(
                 "desktop.read_tree".to_string(),
             ],
         });
+    }
+    if let Some(browser_ready) = options.browser_ready {
+        if out.len() < MAX_CAPABILITY_ANNOUNCEMENTS {
+            out.push(NodeCapabilityAnnouncement {
+                id: "browser:edge".to_string(),
+                kind: NodeCapabilityKind::Browser,
+                display_name: "Edge Browser".to_string(),
+                state: if browser_ready {
+                    NodeCapabilityState::Ready
+                } else {
+                    NodeCapabilityState::Offline
+                },
+                tools: Vec::new(),
+            });
+        }
+    }
+    for cli in &options.cli_tools {
+        if out.len() >= MAX_CAPABILITY_ANNOUNCEMENTS {
+            break;
+        }
+        let trimmed = cli.trim();
+        if !is_safe_announcement_token(trimmed) {
+            continue;
+        }
+        let id = format!("cli:{trimmed}");
+        if !out.iter().any(|item: &NodeCapabilityAnnouncement| item.id == id) {
+            out.push(NodeCapabilityAnnouncement {
+                id,
+                kind: NodeCapabilityKind::Cli,
+                display_name: trimmed.to_string(),
+                state: NodeCapabilityState::Ready,
+                tools: vec![trimmed.to_string()],
+            });
+        }
     }
     out
 }
@@ -871,6 +936,45 @@ mod tests {
             default_platform().as_str(),
             "macos" | "linux" | "ios" | "unknown"
         ));
+    }
+
+    #[test]
+    fn builds_optional_browser_and_cli_capability_announcements() {
+        let caps = build_edge_capability_announcements_with_options(
+            &["apple-edge".to_string()],
+            true,
+            false,
+            &EdgeOptionalCapabilities {
+                browser_ready: Some(true),
+                cli_tools: vec![
+                    "gh".to_string(),
+                    "shortcuts".to_string(),
+                    ".".to_string(),
+                    "..".to_string(),
+                    "bad tool!".to_string(),
+                    "gh".to_string(),
+                ],
+            },
+        );
+        let ids: Vec<&str> = caps.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["mcp:apple-edge", "browser:edge", "cli:gh", "cli:shortcuts"]);
+        assert_eq!(caps[1].kind, NodeCapabilityKind::Browser);
+        assert_eq!(caps[1].state, NodeCapabilityState::Ready);
+        assert_eq!(caps[2].kind, NodeCapabilityKind::Cli);
+        assert_eq!(caps[2].tools, vec!["gh".to_string()]);
+
+        let offline_browser = build_edge_capability_announcements_with_options(
+            &[],
+            false,
+            false,
+            &EdgeOptionalCapabilities {
+                browser_ready: Some(false),
+                cli_tools: Vec::new(),
+            },
+        );
+        assert_eq!(offline_browser.len(), 1);
+        assert_eq!(offline_browser[0].id, "browser:edge");
+        assert_eq!(offline_browser[0].state, NodeCapabilityState::Offline);
     }
 
     #[test]

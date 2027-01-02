@@ -23,12 +23,18 @@ from src.approval.runtime import (
 from src.auth.service import AuthenticatedOperator, local_root_marker_valid
 from src.db import engine as db_engine
 from src.db.models import OperatorIdentity, OperatorSession
+from src.nodes.capability_router import (
+    CapabilityRouteRequest,
+    CapabilityRouteStatus,
+    resolve_capability_route,
+)
 from src.nodes.mesh import (
     MAX_DISPATCH_ARGS_BYTES,
     MeshDispatchAction,
     MeshError,
     MeshNodeKind,
     MeshNodeStatus,
+    NodeCapabilityKind,
     _has_sensitive_arg,
     build_device_mesh,
     dispatch_to_mesh_node,
@@ -153,15 +159,15 @@ def device_mesh_list() -> str:
     return json.dumps(snapshot.to_dict(), ensure_ascii=False)
 
 
-def _node_invoke_error(code: str, message: str) -> str:
-    return json.dumps(
-        {
-            "status": "refused",
-            "reason_code": code,
-            "message": message,
-        },
-        ensure_ascii=False,
-    )
+def _node_invoke_error(code: str, message: str, *, route_status: str | None = None) -> str:
+    payload: dict[str, Any] = {
+        "status": "refused",
+        "reason_code": code,
+        "message": message,
+    }
+    if route_status is not None:
+        payload["route_status"] = route_status
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def _node_invoke_digest(
@@ -199,23 +205,69 @@ async def node_invoke_async(
     *,
     operator: AuthenticatedOperator,
     conversation_session_id: str,
-    node_id: str,
-    server_name: str,
-    tool_name: str,
+    node_id: str = "",
+    server_name: str = "",
+    tool_name: str = "",
     arguments: str = "{}",
     confirmed: bool = False,
     approval_id: str = "",
     idempotency_key: str = "",
+    capability_id: str = "",
+    kind: str = "",
 ) -> str:
-    """Governed async execution path for ``node_invoke`` with exact-digest ADR-044 approval."""
+    """Governed async execution path for ``node_invoke`` with exact-digest ADR-044 approval.
+
+    When ``node_id`` is omitted, resolves uniquely via ``resolve_capability_route`` and fails
+    closed on ``AMBIGUOUS``, ``OFFLINE``, ``DEGRADED``, ``NEEDS_AUTH``, ``NEEDS_SETUP``, or ``NOT_FOUND``.
+    """
     clean_node = str(node_id or "").strip()
     clean_server = str(server_name or "").strip()
     clean_tool = str(tool_name or "").strip()
     clean_approval_id = str(approval_id or "").strip()
     clean_idem = str(idempotency_key or "").strip()
+    clean_cap_id = str(capability_id or "").strip()
+    clean_kind_raw = str(kind or "").strip()
+
+    snapshot = build_device_mesh(operator)
 
     if not clean_node:
-        return _node_invoke_error("node_id_required", "node_id is required.")
+        parsed_kind: NodeCapabilityKind | None = None
+        if clean_kind_raw:
+            try:
+                parsed_kind = NodeCapabilityKind(clean_kind_raw.lower())
+            except ValueError:
+                return _node_invoke_error(
+                    "capability_kind_invalid",
+                    f"Unknown capability kind '{clean_kind_raw}'.",
+                    route_status=CapabilityRouteStatus.NOT_FOUND.value,
+                )
+        if not (clean_cap_id or parsed_kind is not None or clean_server or clean_tool):
+            return _node_invoke_error(
+                "node_id_required",
+                "node_id is required unless capability_id, kind, server_name, or tool_name uniquely resolves to a READY node.",
+            )
+        route = resolve_capability_route(
+            operator,
+            CapabilityRouteRequest(
+                capability_id=clean_cap_id or None,
+                kind=parsed_kind,
+                server_name=clean_server or None,
+                tool_name=clean_tool or None,
+                require_dispatchable=True,
+                require_approval_check=False,
+            ),
+            snapshot=snapshot,
+        )
+        if route.status is not CapabilityRouteStatus.READY or not route.target_node_id:
+            return _node_invoke_error(
+                route.reason_code,
+                f"Auto-routing failed closed with status '{route.status.value}' ({route.reason_code}).",
+                route_status=route.status.value,
+            )
+        clean_node = route.target_node_id
+        if not clean_server and route.server_name:
+            clean_server = route.server_name
+
     if not clean_server:
         return _node_invoke_error("server_name_required", "server_name is required.")
     if not clean_tool:
@@ -253,7 +305,6 @@ async def node_invoke_async(
     if withheld_paths(parsed_args) or _has_sensitive_arg(parsed_args):
         return _node_invoke_error("node_dispatch_sensitive_args_forbidden", "arguments contain sensitive paths or secrets.")
 
-    snapshot = build_device_mesh(operator)
     target = next((n for n in snapshot.nodes if n.node_id == clean_node), None)
     if target is None:
         return _node_invoke_error("node_not_found", f"Node '{clean_node}' is not available to this operator.")
@@ -377,28 +428,36 @@ async def node_invoke_async(
 
 @tool
 def node_invoke(
-    node_id: str,
-    server_name: str,
-    tool_name: str,
+    node_id: str = "",
+    server_name: str = "",
+    tool_name: str = "",
     arguments: str = "{}",
     confirmed: bool = False,
     approval_id: str = "",
     idempotency_key: str = "",
+    capability_id: str = "",
+    kind: str = "",
 ) -> str:
-    """Invoke a configured MCP tool on a specific paired mesh node (Core or Edge).
+    """Invoke a configured MCP tool on a paired mesh node (Core or Edge).
+
+    When ``node_id`` is omitted, auto-routes strictly when ``capability_id``, ``kind``,
+    ``server_name``, or ``tool_name`` uniquely resolves to a READY node (failing closed on
+    ambiguous, offline, degraded, needs_auth, or needs_setup results).
 
     When MCP policy requires approval, tool_always_asks is set, or confirmed is False,
     creates an exact-digest ApprovalRequest (ADR-044) and returns a structured
     approval_required payload instead of failing with HTTP 403.
 
     Args:
-        node_id: Target node identifier from device_mesh_list (e.g. 'core-host' or 'mac-1').
+        node_id: Target node identifier from device_mesh_list (optional if auto-routed uniquely).
         server_name: Configured MCP server name hosted on the target node.
         tool_name: Tool name exposed by that MCP server.
         arguments: JSON object string of arguments for the tool (max 16 KiB).
         confirmed: Explicit confirmation flag (ignored when policy requires approval).
         approval_id: Approved exact-digest approval request ID from a prior approval_required response.
         idempotency_key: Optional idempotency key for write-ahead in_doubt protection on edge calls.
+        capability_id: Optional typed capability ID used for auto-routing when node_id is omitted.
+        kind: Optional capability kind used for auto-routing when node_id is omitted.
     """
     verified = _require_operator()
     session_id = str(get_current_session_id() or "").strip()
@@ -413,5 +472,7 @@ def node_invoke(
             confirmed=confirmed,
             approval_id=approval_id,
             idempotency_key=idempotency_key,
+            capability_id=capability_id,
+            kind=kind,
         )
     )

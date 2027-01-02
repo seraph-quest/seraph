@@ -2975,6 +2975,13 @@ def _near_tee_completion_sync(
     stop: list[str] | None = None,
     response_format: dict[str, Any] | None = None,
     agent: bool = False,
+    attested_recipient: Any | None = None,
+    on_verification_event: Callable[[Any], None] | None = None,
+    read_receipt: Callable[[str], Any] | None = None,
+    e2ee_v4: bool = False,
+    verify_gateway: Callable[[bytes, bytes, float], Any] | None = None,
+    verify_model: Callable[[bytes, bytes, float], Any] | None = None,
+    prepare_sdk: Any | None = None,
 ) -> Any:
     """ADR-035 NEAR TEE text slot through the existing governed sync path.
 
@@ -2985,14 +2992,33 @@ def _near_tee_completion_sync(
     Precontact gates (slot policy, consent, catalog receipt, credential,
     selector and capability proofs) run before admission; the transport runs
     inside the one shared broker lease with its accounting reservation; no
-    fallback to another slot, model or provider exists.
+    fallback to another slot, model or provider exists. When attestation is
+    enabled or requested, routes through ``execute_attested_near`` and
+    ``near_tee_attested_completion`` and fails closed on missing/malformed
+    trust anchors or ``OutOfDate`` TCB on sensitive routes.
     """
     from src.model_fabric.accounting import bind_precontact_guard
-    from src.model_fabric.near_attestation_policy import StreamVerificationState
-    from src.model_fabric.near_tee import (
-        NearTeeDenied, NearTeeError, near_tee_precontact_reason, near_tee_transport, prepare_near_tee_call,
-    )
+    from src.model_fabric.configuration import near_tee_slot, read_model_fabric_configuration
     from src.model_fabric.execution import _run_awaitable_sync
+    from src.model_fabric.near_attestation_policy import (
+        OUTDATED_TCB_REFUSAL_MESSAGE,
+        NearAttestationDenied,
+        StreamVerificationState,
+        TcbVerificationStatus,
+        is_non_overridable_sensitive_route,
+    )
+    from src.model_fabric.near_attestation_verifier import load_pinned_attestation_verifiers_from_settings
+    from src.model_fabric.near_e2ee_v4 import prepare_pinned_sdk_v4
+    from src.model_fabric.near_tee import (
+        AttestedStreamEvent,
+        NearTeeDenied,
+        NearTeeError,
+        emit_attested_stream_event,
+        near_tee_attested_completion,
+        near_tee_precontact_reason,
+        near_tee_transport,
+        prepare_near_tee_call,
+    )
 
     assert_runtime_not_revoked()
     receipt_session = _new_route_receipt_session(request_context)
@@ -3012,7 +3038,99 @@ def _near_tee_completion_sync(
     # to the consented NEAR target; anything else is refused before admission.
     from src.workflows.repo_repair_source import verify_repository_iteration_near_call
     verify_repository_iteration_near_call(call, runtime_path=runtime_path)
+
+    attestation_requested = bool(
+        getattr(settings, "near_attestation_enabled", False)
+        or attested_recipient is not None
+        or read_receipt is not None
+        or e2ee_v4
+    )
+    active_slot = None
+    effective_verify_gateway = verify_gateway
+    effective_verify_model = verify_model
+    effective_prepare_sdk = prepare_sdk if prepare_sdk is not None else prepare_pinned_sdk_v4
+
+    def _emit_sync_event(event: AttestedStreamEvent) -> None:
+        emit_attested_stream_event(event)
+        if on_verification_event is not None:
+            on_verification_event(event)
+
+    if attestation_requested:
+        try:
+            configured = read_model_fabric_configuration()
+            active_slot = near_tee_slot(configured, call.slot_name)
+        except Exception:
+            active_slot = None
+        if attested_recipient is not None:
+            if attested_recipient.model != str(call.body.get("model") or ""):
+                denied_code = "near_attestation_model_mismatch"
+                _persist_denied_route_sync(request_context, call.decision, (denied_code,))
+                _emit_sync_event(AttestedStreamEvent(
+                    verification_state=StreamVerificationState.RECEIPT_FAILED,
+                    is_terminal=True,
+                    retract_stream=True,
+                    reason_code=denied_code,
+                ))
+                raise NearAttestationDenied(denied_code)
+            if attested_recipient.tcb_status is not TcbVerificationStatus.UP_TO_DATE:
+                if attested_recipient.tcb_status is not TcbVerificationStatus.OUT_OF_DATE:
+                    denied_code = "near_attestation_tcb_rejected"
+                    _persist_denied_route_sync(request_context, call.decision, (denied_code,))
+                    _emit_sync_event(AttestedStreamEvent(
+                        verification_state=StreamVerificationState.RECEIPT_FAILED,
+                        is_terminal=True,
+                        retract_stream=True,
+                        reason_code=denied_code,
+                    ))
+                    raise NearAttestationDenied(denied_code)
+                if active_slot is None or active_slot.allow_outdated_tcb is not True:
+                    denied_code = "near_attestation_tcb_rejected"
+                    _persist_denied_route_sync(request_context, call.decision, (denied_code,))
+                    _emit_sync_event(AttestedStreamEvent(
+                        verification_state=StreamVerificationState.RECEIPT_FAILED,
+                        is_terminal=True,
+                        retract_stream=True,
+                        reason_code=denied_code,
+                    ))
+                    raise NearAttestationDenied(denied_code, operator_message=OUTDATED_TCB_REFUSAL_MESSAGE)
+                requirements = getattr(call.context, "requirements", None)
+                task_class = getattr(requirements, "task_class", None)
+                if is_non_overridable_sensitive_route(
+                    task_class,
+                    payload=call.body,
+                    runtime_path=runtime_path,
+                ):
+                    denied_code = "near_attestation_tcb_sensitive_route_denied"
+                    _persist_denied_route_sync(request_context, call.decision, (denied_code,))
+                    _emit_sync_event(AttestedStreamEvent(
+                        verification_state=StreamVerificationState.RECEIPT_FAILED,
+                        is_terminal=True,
+                        retract_stream=True,
+                        reason_code=denied_code,
+                    ))
+                    raise NearAttestationDenied(denied_code, operator_message=OUTDATED_TCB_REFUSAL_MESSAGE)
+        if effective_verify_gateway is None or effective_verify_model is None:
+            try:
+                verifiers = load_pinned_attestation_verifiers_from_settings()
+            except NearAttestationDenied as denied:
+                _persist_denied_route_sync(request_context, call.decision, (denied.code,))
+                if _can_log_request(request_id):
+                    _log_llm_runtime_event_sync(event_type="llm_target_policy_denied",
+                        summary="NEAR TEE attested route denied before contact",
+                        details={"runtime_path": runtime_path, "provider": "near_tee", "reason": denied.code},
+                        request_id=request_id)
+                _emit_sync_event(AttestedStreamEvent(
+                    verification_state=StreamVerificationState.RECEIPT_FAILED,
+                    is_terminal=True,
+                    retract_stream=True,
+                    reason_code=denied.code,
+                ))
+                raise
+            effective_verify_gateway = effective_verify_gateway or verifiers.verify_gateway
+            effective_verify_model = effective_verify_model or verifiers.verify_model
+
     started = False
+    terminal_event_emitted = False
 
     def operation():
         nonlocal started
@@ -3022,36 +3140,145 @@ def _near_tee_completion_sync(
         return _run_awaitable_sync(near_tee_transport(call))
 
     try:
-        with bind_precontact_guard(lambda: near_tee_precontact_reason(call)):
-            outcome = _execute_sync_with_gpu_admission(
-                context=call.context,
-                decision=call.decision,
-                operation_id=str(call.decision.attempt_id or f"{call.context.request_id}:near_tee"),
-                operation=operation,
+        if attestation_requested:
+            selected_profile = getattr(getattr(call.decision, "selected", None), "profile", None)
+            profile_id = str(
+                getattr(selected_profile, "id", None)
+                or getattr(selected_profile, "model", None)
+                or "unknown"
             )
+            effective_operation_id = stable_remote_inference_operation_id(
+                call.context,
+                profile_id=profile_id,
+                fallback=str(call.decision.attempt_id or f"{call.context.request_id}:near_tee"),
+            )
+            admission_request = GpuAdmissionRequest.from_inference_context(
+                call.context,
+                operation_id=effective_operation_id,
+                uncertain_on_error=provider_uncertain_on_error(
+                    getattr(selected_profile, "provider_kind", "")
+                ),
+            )
+            bind_accounting_profile(admission_request.operation_id, profile_id)
+            _run_receipt_hook_sync(
+                prepare_bound_remote_inference(admission_request, profile_id=profile_id)
+            )
+            allow_outdated = bool(active_slot is not None and active_slot.allow_outdated_tcb is True)
+
+            async def _admitted_attested(authorize_write):
+                nonlocal started
+                receipt_session.attempt_started(call.decision, capability_proof_hashes=call.proof_hashes)
+                started = True
+                _note_provider_contact()
+                return await near_tee_attested_completion(
+                    call,
+                    authorize_write=authorize_write,
+                    verify_gateway=effective_verify_gateway,
+                    verify_model=effective_verify_model,
+                    prepare_sdk=effective_prepare_sdk,
+                    allow_outdated_tcb=allow_outdated,
+                    read_receipt=read_receipt,
+                    expected_recipient=attested_recipient,
+                )
+
+            try:
+                with bind_precontact_guard(lambda: near_tee_precontact_reason(call)):
+                    outcome = _run_awaitable_sync(
+                        get_remote_inference_admission_broker().execute_attested_near(
+                            admission_request,
+                            _admitted_attested,
+                        )
+                    )
+            except GpuAdmissionError as error:
+                _persist_bound_sync_admission_receipt(
+                    effective_operation_id,
+                    receipt=getattr(error, "receipt", None),
+                    readback=True,
+                )
+                if getattr(getattr(error, "receipt", None), "status", None) != "blocked":
+                    _persist_sync_gpu_admission_denial(
+                        context=call.context,
+                        decision=call.decision,
+                        reason_codes=("gpu_admission_rejected", f"gpu_admission_{error.code}"),
+                    )
+                raise
+            except BaseException:
+                _persist_bound_sync_admission_receipt(effective_operation_id, readback=True)
+                raise
+            _persist_bound_sync_admission_receipt(effective_operation_id, readback=True)
+        else:
+            with bind_precontact_guard(lambda: near_tee_precontact_reason(call)):
+                outcome = _execute_sync_with_gpu_admission(
+                    context=call.context,
+                    decision=call.decision,
+                    operation_id=str(call.decision.attempt_id or f"{call.context.request_id}:near_tee"),
+                    operation=operation,
+                )
     except BaseException as error:
+        code = (
+            getattr(error, "code", None)
+            if isinstance(error, (NearTeeError, NearAttestationDenied))
+            else getattr(getattr(error, "__cause__", None), "code", None)
+            if isinstance(getattr(error, "__cause__", None), NearAttestationDenied)
+            else "transport_failed"
+        )
         if started:
-            code = getattr(error, "code", None) if isinstance(error, NearTeeError) else "transport_failed"
             receipt_session.attempt_finished(outcome="failed", error_code=code or "transport_failed",
                 decision=call.decision, degradation_code="transport_failed")
             _finalize_route_receipt_sync(receipt_session, outcome="failed", request_id=request_id,
                 degradation_codes=("near_tee_transport_failed",))
+        if attestation_requested and not terminal_event_emitted:
+            terminal_event_emitted = True
+            _emit_sync_event(AttestedStreamEvent(
+                verification_state=StreamVerificationState.RECEIPT_FAILED,
+                is_terminal=True,
+                retract_stream=True,
+                reason_code=code or "near_tee_receipt_verification_failed",
+            ))
         raise
     receipt_failed = outcome.verification_state is StreamVerificationState.RECEIPT_FAILED
     if (
         outcome.failure_code is not None
         or receipt_failed
         or (outcome.text is None and outcome.message is None)
+        or (attestation_requested and outcome.verification_state is not StreamVerificationState.RECEIPT_VERIFIED)
     ):
         code = outcome.failure_code or (
-            "near_tee_receipt_verification_failed" if receipt_failed else "near_tee_empty_output"
+            "near_tee_receipt_verification_failed"
+            if (receipt_failed or attestation_requested)
+            else "near_tee_empty_output"
         )
         receipt_session.attempt_finished(outcome="failed", error_code=code, decision=call.decision,
             degradation_code="near_tee_output_not_adopted")
         _finalize_route_receipt_sync(receipt_session, outcome="failed", request_id=request_id,
             degradation_codes=(code,))
+        if attestation_requested and not terminal_event_emitted:
+            terminal_event_emitted = True
+            _emit_sync_event(AttestedStreamEvent(
+                verification_state=StreamVerificationState.RECEIPT_FAILED,
+                is_terminal=True,
+                retract_stream=True,
+                reason_code=code,
+            ))
         # Contact happened and its cost was settled; no output is adopted.
+        if attestation_requested:
+            raise NearAttestationDenied(code)
         raise NearTeeError(code)
+    if attestation_requested and not terminal_event_emitted:
+        terminal_event_emitted = True
+        _emit_sync_event(AttestedStreamEvent(
+            verification_state=StreamVerificationState.RECEIPT_VERIFIED,
+            is_terminal=True,
+            retract_stream=False,
+            tcb_status=outcome.tcb_status,
+            tee_verified=bool(outcome.tee_verified),
+            amber_disclosure=outcome.amber_disclosure,
+            tts_eligible=True,
+            cache_eligible=True,
+            context_eligible=True,
+            durable_output_adopted=True,
+            verified_text=outcome.text,
+        ))
     receipt_session.attempt_finished(outcome="succeeded", error_code=None, decision=call.decision)
     _finalize_route_receipt_sync(receipt_session, outcome="succeeded", request_id=request_id)
     if _can_log_request(request_id):
@@ -3162,6 +3389,33 @@ async def _near_tee_stream(
         # BEFORE accounting reservation or broker contact so denied calls record
         # zero provider contact and never block the serial lease.
         assert_near_attested_stream_call_allowed(call, recipient=attested_recipient)
+    elif bool(getattr(settings, "near_attestation_enabled", False)):
+        # Fail closed when attestation is enabled without a verified recipient;
+        # never silently fall through to unattested plaintext streaming.
+        from src.model_fabric.near_attestation_verifier import load_pinned_attestation_verifiers_from_settings
+
+        try:
+            load_pinned_attestation_verifiers_from_settings()
+        except NearAttestationDenied as denied:
+            await persist_denied_route(context=request_context, decision=call.decision, reason_codes=(denied.code,))
+            if _can_log_request(request_id):
+                await _log_llm_runtime_event(
+                    event_type="llm_target_policy_denied",
+                    summary="NEAR TEE streaming route denied before contact",
+                    details={"runtime_path": runtime_path, "provider": "near_tee", "reason": denied.code},
+                    request_id=request_id,
+                )
+            raise
+        denied_code = "near_attestation_recipient_required"
+        await persist_denied_route(context=request_context, decision=call.decision, reason_codes=(denied_code,))
+        if _can_log_request(request_id):
+            await _log_llm_runtime_event(
+                event_type="llm_target_policy_denied",
+                summary="NEAR TEE streaming route denied before contact",
+                details={"runtime_path": runtime_path, "provider": "near_tee", "reason": denied_code},
+                request_id=request_id,
+            )
+        raise NearAttestationDenied(denied_code)
     session = RouteReceiptSession(context=call.context)
     profile_id = call.decision.selected.profile.id
     request = GpuAdmissionRequest.from_inference_context(
@@ -4756,6 +5010,13 @@ def completion_with_fallback_sync(
     runtime_path: str = "completion",
     profile: str | None = None,
     request_context: Any | None = None,
+    attested_recipient: Any | None = None,
+    on_verification_event: Callable[[Any], None] | None = None,
+    read_receipt: Callable[[str], Any] | None = None,
+    e2ee_v4: bool = False,
+    verify_gateway: Callable[[bytes, bytes, float], Any] | None = None,
+    verify_model: Callable[[bytes, bytes, float], Any] | None = None,
+    prepare_sdk: Any | None = None,
 ):
     """Execute a completion on the governed route only (ADR-035, ADR-040)."""
     assert_runtime_not_revoked()
@@ -4808,7 +5069,23 @@ def completion_with_fallback_sync(
             # has no route; it is refused before any contact.
             _refuse_ungoverned_request(None)
 
+    has_attestation_args = any(
+        (
+            attested_recipient is not None,
+            on_verification_event is not None,
+            read_receipt is not None,
+            bool(e2ee_v4),
+            verify_gateway is not None,
+            verify_model is not None,
+            prepare_sdk is not None,
+        )
+    )
+
     if _own_server_context(request_context):
+        if has_attestation_args:
+            from src.model_fabric.near_attestation_policy import NearAttestationDenied
+
+            raise NearAttestationDenied("near_attestation_route_mismatch")
         try:
             return _own_server_completion_sync(
                 messages=messages,
@@ -4831,10 +5108,22 @@ def completion_with_fallback_sync(
                 request_context=request_context,
                 request_id=request_id,
                 runtime_path=runtime_path,
+                attested_recipient=attested_recipient,
+                on_verification_event=on_verification_event,
+                read_receipt=read_receipt,
+                e2ee_v4=e2ee_v4,
+                verify_gateway=verify_gateway,
+                verify_model=verify_model,
+                prepare_sdk=prepare_sdk,
             )
         finally:
             if request_id is not None:
                 _finish_request(request_id)
+
+    if has_attestation_args:
+        from src.model_fabric.near_attestation_policy import NearAttestationDenied
+
+        raise NearAttestationDenied("near_attestation_route_mismatch")
 
     try:
         # #1184/#1195: consented code egress goes only to its exact NEAR TEE

@@ -848,6 +848,8 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         f"{_LS}run_boot_cutover]": ("lifespan_step", _BOOTSTRAP + "the #1019 boot cutover manifest step"),
         f"{_LS}app.state.provider_worker.activate_facades]": (
             "lifespan_step", _BOOTSTRAP + "asks the facades again after the boot cutover moved a facade domain (#1211)"),
+        f"{_LS}active_host.refresh_status]": (
+            "lifespan_step", _BOOTSTRAP + "refreshes plugin readiness after post-cutover native facade activation (#1026)"),
         f"{_LS}prepare_legacy_retirement]": (
             "lifespan_step", _BOOTSTRAP + "the pre-retirement backup, before any owner moves in this start (#1211 R3)"),
         f"{_LS}_ensure_unused_vault_key]": (
@@ -988,6 +990,8 @@ ENV_FLAGS: tuple[EnvFlag, ...] = (
     _flag("NEAR_TEE_CATALOG_REFRESH_ENABLED", "security_switch",
           _PINNED_INFERENCE + "egress to NEAR's public catalog",
           gates=(f"{_LS}near_tee_catalog_refresher.start]",)),
+    _flag("NEAR_ATTESTATION_ENABLED", "security_switch",
+          _PINNED_INFERENCE + "fail-closed NEAR AI TEE attestation verification (ADR-042)"),
     _flag("LLM_LOG_ENABLED", "security_switch", _PINNED_INFERENCE + "local records of inference calls",
           gates=(f"{_LS}init_llm_logging]",)),
     _flag("LLM_LOG_CONTENT", "security_switch", "privacy: writes prompts and responses to the local call log"),

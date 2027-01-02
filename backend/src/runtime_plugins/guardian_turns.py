@@ -51,7 +51,7 @@ STEP_TIMEOUT = timedelta(seconds=30)
 SETTLEMENT_GRACE = timedelta(seconds=30)
 COMPOSITION_DRIFT = "guardian_composition_drift"
 SETTLEMENT_REFUSED = "guardian_turn_settlement_refused"
-LOOP_NAMES = {"cordis": "cordis.guardian.v1", "legacy": "legacy.guardian", "blocked": "blocked"}
+LOOP_NAMES = {"native": "native.guardian.v1", "cordis": "cordis.guardian.v1", "legacy": "legacy.guardian", "blocked": "blocked"}
 
 
 class GuardianBlocked(Exception):
@@ -131,9 +131,22 @@ async def guardian_runtime_status(host=None) -> dict:
                 "recovery": guardian_recovery(reason)}
     if not host.admitting or host.reviewed is None:
         snapshot = host.snapshot()
+        prefix = "native_" if row.owner_kind == "native" else "cordis_"
         return {"loop": LOOP_NAMES["blocked"], "owner_epoch": row.epoch,
-                "reason": "cordis_" + str(snapshot.get("reason") or "host_unavailable"),
+                "reason": prefix + str(snapshot.get("reason") or "host_unavailable"),
                 "recovery": snapshot.get("recovery") or cordis_recovery("blocked", snapshot.get("reason"))}
+    from .native_host import CompositionHostKind
+    from .ownership import _boot_proved
+    is_native_host = getattr(host, "host_mode", None) == CompositionHostKind.NATIVE_PYTHON_RUST.value
+    if row.owner_kind == "native":
+        if not _boot_proved(GUARDIAN_DOMAIN, "native", row.composition_digest, host):
+            return {"loop": LOOP_NAMES["blocked"], "owner_epoch": row.epoch,
+                    "reason": "native_boot_proof_missing",
+                    "recovery": "Restart Seraph in native mode (SERAPH_RUNTIME_COMPOSITION_MODE=native)."}
+        return {"loop": LOOP_NAMES["native"], "owner_epoch": row.epoch, "reason": None, "recovery": None}
+    if is_native_host:
+        return {"loop": LOOP_NAMES["blocked"], "owner_epoch": row.epoch,
+                "reason": "cordis_boot_proof_missing", "recovery": guardian_recovery(COMPOSITION_DRIFT)}
     from .agent_turns import composition_drifted
     if composition_drifted(host.reviewed, GUARDIAN_DOMAIN, row.composition_digest):
         return {"loop": LOOP_NAMES["blocked"], "owner_epoch": row.epoch, "reason": COMPOSITION_DRIFT,
@@ -294,10 +307,14 @@ class GuardianTurn:
         except CompositionBindingError as exc:
             raise GuardianBlocked(exc.reason_code) from exc
         bound = next((item for item in binding.dependency_vector
-                      if item.runtime_domain == GUARDIAN_DOMAIN and item.owner_kind == "cordis"), None)
+                      if item.runtime_domain == GUARDIAN_DOMAIN and item.owner_kind in {"cordis", "native"}), None)
         if bound is None:
             raise GuardianBlocked("guardian_owner_not_cordis")
-        if composition_drifted(host.reviewed, GUARDIAN_DOMAIN, bound.composition_digest):
+        if bound.owner_kind == "native":
+            from .ownership import _boot_proved
+            if not _boot_proved(GUARDIAN_DOMAIN, "native", bound.composition_digest, host):
+                raise GuardianBlocked("native_boot_proof_missing")
+        elif composition_drifted(host.reviewed, GUARDIAN_DOMAIN, bound.composition_digest):
             raise GuardianBlocked(COMPOSITION_DRIFT)
         key = uuid.uuid4().hex
         job_id = "cordis-guardian:" + _digest({"preset": preset_id, "key": key})
@@ -414,6 +431,25 @@ class GuardianTurn:
             owner, fence = await claim_service_job(job, host=self.host, jobs=self.jobs)
             scope = await open_invocation(job_id=job["job_id"], owner=owner, fence=fence, host=self.host,
                                           admission_replayed=False, candidate=candidate, jobs=self.jobs)
+            if getattr(self.host, "host_mode", None) == _native_host_mode():
+                from .dispatch import NativeTurnSequencer
+                step_result = await NativeTurnSequencer().sequence_step(
+                    host=self.host,
+                    jobs=self.jobs,
+                    scope=scope,
+                    origin_method="guardian.startTurn",
+                    candidate=candidate,
+                    expected=["settlement"],
+                    effect_type="cordis_guardian_step",
+                    owner=owner,
+                    fence=fence,
+                    result_summary="Native guardian step decided; no_learning",
+                )
+                decisions = list(step_result.decisions)
+                await self._write_context(step={"step_index": 1, "kind": "final_answer", "decisions": decisions,
+                                                "step_job": step_result.job_id})
+                self._output_digest = output_digest
+                return
             result = await self.host.request_service("guardian.startTurn", {"turn_ref": job["job_id"]},
                                                      original_scope=scope)
             if result["status"] != "succeeded":
@@ -568,6 +604,11 @@ def _spec_owner(owner: dict) -> dict:
     return {"session_id": owner["session_id"], "operator_session_id": owner["operator_session_id"]}
 
 
+def _native_host_mode() -> str:
+    from .native_host import CompositionHostKind
+    return CompositionHostKind.NATIVE_PYTHON_RUST.value
+
+
 def _response_text(response) -> str:
     try:
         return str(response.choices[0].message.content or "")
@@ -614,7 +655,7 @@ async def guardian_completion(preset_id: str, call, *, timeout_seconds: float, r
             finally:
                 legacy_turns.leave(GUARDIAN_DOMAIN)
         legacy_turns.leave(GUARDIAN_DOMAIN)
-    if status["loop"] != LOOP_NAMES["cordis"]:
+    if status["loop"] not in {LOOP_NAMES["native"], LOOP_NAMES["cordis"]}:
         raise GuardianBlocked(status["reason"], status.get("recovery"))
     from .bridge import cordis_host, select_composition_host
     owner_loop = getattr(host or select_composition_host(override=cordis_host), "owner_loop", None)

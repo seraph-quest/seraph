@@ -52,7 +52,7 @@ SETTLEMENT_GRACE = timedelta(seconds=30)
 INVENTORY_INVALID_RECOVERY = "Repair the runtime composition inventory (a malformed owner row fails closed)."
 COMPOSITION_DRIFT = "board_workers_composition_drift"
 DECISION_FAILED = "board_worker_turn_decision_failed"
-LOOP_NAMES = {"cordis": "cordis.board-workers.v1", "legacy": "legacy.board-workers", "blocked": "blocked"}
+LOOP_NAMES = {"native": "native.board-workers.v1", "cordis": "cordis.board-workers.v1", "legacy": "legacy.board-workers", "blocked": "blocked"}
 RUNTIME_UNAVAILABLE = "board_worker_runtime_unavailable"
 SETTLEMENT_REFUSED = "board_worker_settlement_refused"
 BOARD_WORKER_REFUSALS = frozenset({RUNTIME_UNAVAILABLE, SETTLEMENT_REFUSED})
@@ -179,9 +179,23 @@ async def board_worker_runtime_status(host=None) -> dict:
                 "recovery": board_worker_recovery(RUNTIME_UNAVAILABLE, reason)}
     if not host.admitting or host.reviewed is None:
         snapshot = host.snapshot()
+        prefix = "native_" if row.owner_kind == "native" else "cordis_"
         return {"loop": LOOP_NAMES["blocked"], "owner_epoch": row.epoch,
-                "reason": "cordis_" + str(snapshot.get("reason") or "host_unavailable"),
+                "reason": prefix + str(snapshot.get("reason") or "host_unavailable"),
                 "recovery": snapshot.get("recovery") or cordis_recovery("blocked", snapshot.get("reason"))}
+    from .native_host import CompositionHostKind
+    from .ownership import _boot_proved
+    is_native_host = getattr(host, "host_mode", None) == CompositionHostKind.NATIVE_PYTHON_RUST.value
+    if row.owner_kind == "native":
+        if not _boot_proved(BOARD_WORKERS_DOMAIN, "native", row.composition_digest, host):
+            return {"loop": LOOP_NAMES["blocked"], "owner_epoch": row.epoch,
+                    "reason": "native_boot_proof_missing",
+                    "recovery": "Restart Seraph in native mode (SERAPH_RUNTIME_COMPOSITION_MODE=native)."}
+        return {"loop": LOOP_NAMES["native"], "owner_epoch": row.epoch, "reason": None, "recovery": None}
+    if is_native_host:
+        return {"loop": LOOP_NAMES["blocked"], "owner_epoch": row.epoch,
+                "reason": "cordis_boot_proof_missing",
+                "recovery": board_worker_recovery(RUNTIME_UNAVAILABLE, COMPOSITION_DRIFT)}
     from .agent_turns import composition_drifted
     if composition_drifted(host.reviewed, BOARD_WORKERS_DOMAIN, row.composition_digest):
         return {"loop": LOOP_NAMES["blocked"], "owner_epoch": row.epoch, "reason": COMPOSITION_DRIFT,
@@ -289,10 +303,14 @@ class WorkerTurn:
         except CompositionBindingError as exc:
             raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, exc.reason_code) from exc
         bound = next((item for item in binding.dependency_vector
-                      if item.runtime_domain == BOARD_WORKERS_DOMAIN and item.owner_kind == "cordis"), None)
+                      if item.runtime_domain == BOARD_WORKERS_DOMAIN and item.owner_kind in {"cordis", "native"}), None)
         if bound is None:
             raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, "board_workers_owner_not_cordis")
-        if composition_drifted(host.reviewed, BOARD_WORKERS_DOMAIN, bound.composition_digest):
+        if bound.owner_kind == "native":
+            from .ownership import _boot_proved
+            if not _boot_proved(BOARD_WORKERS_DOMAIN, "native", bound.composition_digest, host):
+                raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, "native_boot_proof_missing")
+        elif composition_drifted(host.reviewed, BOARD_WORKERS_DOMAIN, bound.composition_digest):
             raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, COMPOSITION_DRIFT)
         key = uuid.uuid4().hex
         job_id = "cordis-board-worker:" + _digest({"preset": preset_id, "parent": parent["job_id"], "key": key})
@@ -416,6 +434,26 @@ class WorkerTurn:
             owner, fence = await claim_service_job(job, host=self.host, jobs=self.jobs)
             scope = await open_invocation(job_id=job["job_id"], owner=owner, fence=fence, host=self.host,
                                           admission_replayed=False, candidate=candidate, jobs=self.jobs)
+            from .native_host import CompositionHostKind
+            if getattr(self.host, "host_mode", None) == CompositionHostKind.NATIVE_PYTHON_RUST.value:
+                from .dispatch import NativeTurnSequencer
+                step_result = await NativeTurnSequencer().sequence_step(
+                    host=self.host,
+                    jobs=self.jobs,
+                    scope=scope,
+                    origin_method="board-workers.startTurn",
+                    candidate=candidate,
+                    expected=["settlement"],
+                    effect_type="cordis_board_worker_step",
+                    owner=owner,
+                    fence=fence,
+                    result_summary="Native board worker step decided; no_learning",
+                )
+                decisions = list(step_result.decisions)
+                await self._write_context(step={"step_index": 1, "kind": "final_answer", "decisions": decisions,
+                                                "step_job": step_result.job_id})
+                self._output_digest = output_digest
+                return
             result = await self.host.request_service("board-workers.startTurn", {"turn_ref": job["job_id"]},
                                                      original_scope=scope)
             if result["status"] != "succeeded":
@@ -554,7 +592,12 @@ class BoardWorkerRun:
 
     def __init__(self, *, turn: WorkerTurn | None = None, legacy_gate: bool = False):
         self.turn, self.legacy_gate = turn, legacy_gate
-        self.loop = LOOP_NAMES["cordis"] if turn is not None else LOOP_NAMES["legacy"]
+        if turn is not None:
+            from .native_host import CompositionHostKind
+            is_native = getattr(turn.host, "host_mode", None) == CompositionHostKind.NATIVE_PYTHON_RUST.value
+            self.loop = LOOP_NAMES["native"] if is_native else LOOP_NAMES["cordis"]
+        else:
+            self.loop = LOOP_NAMES["legacy"]
 
     async def adopt(self, output_text: str) -> None:
         if self.turn is None:
@@ -615,7 +658,7 @@ async def begin_board_worker(preset_id: str, *, owner_principal_id: str, owner_s
         if status["loop"] == LOOP_NAMES["legacy"]:
             return BoardWorkerRun(legacy_gate=True)
         legacy_turns.leave(BOARD_WORKERS_DOMAIN)
-    if status["loop"] != LOOP_NAMES["cordis"]:
+    if status["loop"] not in {LOOP_NAMES["native"], LOOP_NAMES["cordis"]}:
         raise BoardWorkerBlocked(RUNTIME_UNAVAILABLE, status["reason"])
     turn = await WorkerTurn.admit(preset_id=preset_id, owner_principal_id=owner_principal_id,
                                   owner_session_id=owner_session_id, parent=parent, timeout_seconds=timeout_seconds,

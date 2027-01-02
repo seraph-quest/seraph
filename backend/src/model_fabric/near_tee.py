@@ -27,6 +27,7 @@ from contextlib import aclosing
 import contextvars
 from dataclasses import dataclass, field
 from hashlib import sha256
+from hmac import compare_digest
 import json
 import re
 import ssl
@@ -50,6 +51,7 @@ from .near_attestation_policy import (
     NearAttestationDenied,
     StreamVerificationState,
     TcbVerificationStatus,
+    inspect_payload_sensitivity,
     is_non_overridable_sensitive_route,
 )
 from .near_client import NO_ALIASING_HEADER, near_request_headers
@@ -574,6 +576,9 @@ async def near_tee_attested_completion(
     verify_gateway: Callable[[bytes, bytes, float], Awaitable[VerifiedGatewayReport]],
     verify_model: Callable[[bytes, bytes, float], Awaitable[VerifiedModelReport]],
     prepare_sdk: PrepareSdkV4,
+    allow_outdated_tcb: bool = False,
+    read_receipt: Callable[[str], Awaitable[bytes]] | None = None,
+    expected_recipient: AttestedNearRecipient | None = None,
 ) -> NearTeeOutcome:
     """Prepared JSON entry point for the reviewed verifier and codec composition.
 
@@ -613,8 +618,44 @@ async def near_tee_attested_completion(
         raise NearAttestationDenied("near_tee_request_too_large")
     model = selected.profile.model
     deadline = call.context.deadline_at
-    recipient = await resolve_attested_near_recipient(
-        model=model, key=call.key, deadline_at=deadline, verify_gateway=verify_gateway, verify_model=verify_model
+    requirements = getattr(call.context, "requirements", None)
+    task_class = getattr(requirements, "task_class", None)
+    payload_inspection = inspect_payload_sensitivity(
+        task_class,
+        payload=call.body,
+        runtime_path=call.context.runtime_path,
+    )
+    resolve_kwargs: dict[str, object] = {
+        "model": model,
+        "key": call.key,
+        "deadline_at": deadline,
+        "verify_gateway": verify_gateway,
+        "verify_model": verify_model,
+    }
+    if allow_outdated_tcb is True:
+        resolve_kwargs["allow_outdated_tcb"] = True
+        resolve_kwargs["task_class"] = task_class
+        resolve_kwargs["runtime_path"] = call.context.runtime_path
+        resolve_kwargs["payload_inspection"] = payload_inspection
+    recipient = await resolve_attested_near_recipient(**resolve_kwargs)  # type: ignore[arg-type]
+    if expected_recipient is not None:
+        if expected_recipient.model != recipient.model:
+            raise NearAttestationDenied("near_attestation_model_mismatch")
+        if len(expected_recipient.gateway_spki) != 32 or not compare_digest(
+            expected_recipient.gateway_spki, recipient.gateway_spki
+        ):
+            raise NearAttestationDenied("near_attestation_gateway_peer_mismatch")
+        if len(expected_recipient.model_key) != 32 or not compare_digest(
+            expected_recipient.model_key, recipient.model_key
+        ):
+            raise NearAttestationDenied("near_attestation_model_key_mismatch")
+        if (
+            expected_recipient.tcb_status is TcbVerificationStatus.UP_TO_DATE
+            and recipient.tcb_status is not TcbVerificationStatus.UP_TO_DATE
+        ):
+            raise NearAttestationDenied("near_attestation_tcb_rejected")
+    effective_allow_outdated = bool(
+        allow_outdated_tcb is True and not payload_inspection.is_sensitive
     )
     approval_digest = sha256(plaintext).digest()
     prepared = await prepare_near_v4_write(
@@ -626,8 +667,16 @@ async def near_tee_attested_completion(
     if remaining <= 0:
         raise NearAttestationDenied("near_tee_deadline_insufficient")
     transport = NearAttestedWriteTransport(
-        plan=prepared.write_plan, operation_id=operation_id, profile_hash=selected.profile.contract_hash,
-        approved_body_sha256=approval_digest, authorize_write=authorize_write, get_bearer_credential=lambda: call.key,
+        plan=prepared.write_plan,
+        operation_id=operation_id,
+        profile_hash=selected.profile.contract_hash,
+        approved_body_sha256=approval_digest,
+        authorize_write=authorize_write,
+        get_bearer_credential=lambda: call.key,
+        allow_outdated_tcb=effective_allow_outdated,
+        task_class=task_class,
+        runtime_path=call.context.runtime_path,
+        payload=call.body,
     )
     try:
         async with get_clock().timeout(remaining):
@@ -646,7 +695,7 @@ async def near_tee_attested_completion(
         raise NearAttestationDenied("near_attestation_transport_failed") from None
 
     async with near_http_client() as client:
-        async def read_receipt(completion_id: str) -> bytes:
+        async def _default_read_receipt(completion_id: str) -> bytes:
             assert_current_inference_policy()
             receipt, _headers = await read_near_response(
                 client, "/signature/" + quote(completion_id, safe=""), body=None, key=call.key,
@@ -656,9 +705,10 @@ async def near_tee_attested_completion(
             )
             return receipt
 
+        effective_read_receipt = read_receipt if read_receipt is not None else _default_read_receipt
         payload = await prepared.open_signed_completion(
             bytes(wire), status_code=response.status_code, content_type=response.headers.get("content-type", ""),
-            byte_limit=NEAR_TEE_RESPONSE_CAP, read_receipt=read_receipt,
+            byte_limit=NEAR_TEE_RESPONSE_CAP, read_receipt=effective_read_receipt,
         )
         return await _finish_near_tee_json(
             call, payload, response.headers.get("inference-id"), client, operation_id, recipient=recipient,

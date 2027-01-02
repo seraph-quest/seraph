@@ -184,6 +184,11 @@ def adapter_recovery(reason: str, domain: str) -> tuple[str, str]:
                 f"This process booted a profile without the {bundle} bundle (headless drops seraph-edge). Restart "
                 "with the local or prod profile (COMPOSITION_PROFILE) to run these adapters; core surfaces are "
                 "unaffected.")
+    if reason == "native_boot_proof_missing":
+        return ("start_native_host",
+                "This optional adapter domain is native-owned and the running native composition host does not "
+                "prove its plugin, so only its adapters are off. Restart Seraph in native mode "
+                "(./manage.sh -e dev local up).")
     if reason == "cordis_boot_proof_missing":
         return ("start_cordis_or_roll_back",
                 "This optional adapter domain is Cordis-owned and the running Cordis child does not prove its plugin, "
@@ -463,10 +468,11 @@ class AdapterGate:
         activation = self.activations.get(domain)
         if activation is None:
             return AdapterBlock(domain, "blocked", "adapter_not_activated")
-        if activation.owner_kind == "cordis":
+        if activation.owner_kind in {"cordis", "native"}:
             from .ownership import _boot_proved
-            if not _boot_proved(domain, "cordis", activation.composition_digest, self.host):
-                return AdapterBlock(domain, "blocked", "cordis_boot_proof_missing")
+            if not _boot_proved(domain, activation.owner_kind, activation.composition_digest, self.host):
+                reason = "native_boot_proof_missing" if activation.owner_kind == "native" else "cordis_boot_proof_missing"
+                return AdapterBlock(domain, "blocked", reason)
         return None
 
     async def admit(self, adapter_id: str) -> Refusal | None:

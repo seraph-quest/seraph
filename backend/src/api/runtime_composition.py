@@ -20,7 +20,7 @@ router = APIRouter()
 
 class OwnerTransition(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    target: Literal["legacy", "cordis"]
+    target: Literal["legacy", "cordis", "native"]
     expected_epoch: int = Field(ge=1)
     confirm_domain: str = Field(min_length=1, max_length=128)
     reason: str = Field(default="operator", max_length=200)

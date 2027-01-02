@@ -404,3 +404,16 @@ it("drops a malformed legacy retirement status instead of guessing (#1211)", asy
   expect(normalizeLegacyRetirement({ state: "refused", reason: null, domains: "seraph.guardian.v1", backup_path: null })).toBeNull();
   expect(normalizeLegacyRetirement(null)).toBeNull();
 });
+it("normalizes and renders native loop statuses for chat, guardian, and board workers (#1026)", async () => {
+  const chat_runtime = { loop: "native.agent-loop.v1", route: "chat_agent", owner_epoch: 3, reason: null, recovery: null, owner_kind: "native" };
+  const guardian_runtime = { loop: "native.guardian.v1", owner_epoch: 3, reason: null, recovery: null };
+  const board_worker_runtime = { loop: "native.board-workers.v1", owner_epoch: 3, reason: null, recovery: null };
+  expect(normalizeChatRuntime(chat_runtime)).toEqual(chat_runtime);
+  expect(normalizeGuardianRuntime(guardian_runtime)).toEqual(guardian_runtime);
+  expect(normalizeBoardWorkerRuntime(board_worker_runtime)).toEqual(board_worker_runtime);
+  vi.mocked(apiFetch).mockResolvedValue(response({ cordis_runtime: snapshot, chat_runtime, guardian_runtime, board_worker_runtime }));
+  render(<CordisRuntimePanel />);
+  expect(await screen.findByText("Chat: Native agent loop (native.agent-loop.v1) · route chat_agent · owner epoch 3")).toBeInTheDocument();
+  expect(screen.getByText("Scheduled guardian work: Native guardian loop (native.guardian.v1) · owner epoch 3")).toBeInTheDocument();
+  expect(screen.getByText("Task drafts: Native board-workers loop (native.board-workers.v1) · owner epoch 3")).toBeInTheDocument();
+});

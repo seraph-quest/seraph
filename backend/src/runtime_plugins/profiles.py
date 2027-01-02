@@ -183,7 +183,7 @@ SECURITY_SETTINGS = frozenset({
     "capability_journal_secret", "capability_journal_secret_hash", "vault_key",
     # #1206 (inventory.ENV_FLAGS, kind security_switch).
     "openrouter_provider_only", "openrouter_allow_fallbacks", "openrouter_require_parameters",
-    "openrouter_zero_data_retention", "near_tee_catalog_refresh_enabled", "screen_derived_llm_allow_remote",
+    "openrouter_zero_data_retention", "near_tee_catalog_refresh_enabled", "near_attestation_enabled", "screen_derived_llm_allow_remote",
     "screen_derived_llm_require_profile_proof", "end_of_day_report_llm_enabled", "email_reports_enabled",
     "email_reports_preview_required", "smtp_use_tls", "llm_log_enabled", "llm_log_content",
     "repo_sandbox__enabled", "repo_sandbox__require_isolation", "screen_analysis_provider",

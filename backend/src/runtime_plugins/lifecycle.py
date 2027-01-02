@@ -304,18 +304,20 @@ class RuntimeLifecycle:
     # ------------------------------------------------------------ activation
 
     def current(self, domain: str) -> Activation | None:
-        """The live activation, or ``None``; a lost Cordis host deactivates it at once."""
+        """The live activation, or ``None``; a lost Cordis or native host deactivates it at once."""
         activation = self._active.get(domain)
-        if activation is None or activation.owner_kind != "cordis":
+        if activation is None or activation.owner_kind not in {"cordis", "native"}:
             return activation
         host = self.host
         if host is None or not getattr(host, "admitting", False) or getattr(host, "boot_nonce", None) != activation.boot_nonce:
             # Close admission now; in-flight ticks finish and their effects keep their fences.
             self._active.pop(domain, None)
             snapshot = host.snapshot() if host is not None and hasattr(host, "snapshot") else {}
-            reason = "cordis_" + str(snapshot.get("reason") or "host_unavailable")
+            prefix = "native" if activation.owner_kind == "native" else "cordis"
+            reason = f"{prefix}_" + str(snapshot.get("reason") or "host_unavailable")
             self._set_status(domain, "blocked", reason, activation)
-            logger.warning("Lifecycle %s deactivated: the Cordis host stopped admitting (%s)", domain, reason)
+            logger.warning("Lifecycle %s deactivated: the %s host stopped admitting (%s)",
+                           domain, activation.owner_kind, reason)
             return None
         return activation
 
@@ -334,11 +336,12 @@ class RuntimeLifecycle:
         if row.state != "ready":
             return None, f"{_SHORT[domain]}_owner_{row.state}"
         boot_nonce = None
-        if row.owner_kind == "cordis":
+        if row.owner_kind in {"cordis", "native"}:
             host = self.host
             if host is None or not getattr(host, "admitting", False) or getattr(host, "reviewed", None) is None:
                 snapshot = host.snapshot() if host is not None and hasattr(host, "snapshot") else {}
-                return None, "cordis_" + str(snapshot.get("reason") or "host_unavailable")
+                prefix = "native" if row.owner_kind == "native" else "cordis"
+                return None, f"{prefix}_" + str(snapshot.get("reason") or "host_unavailable")
             if not _boot_proved(domain, row.owner_kind, row.composition_digest, host):
                 return None, "composition_boot_proof_missing"
             boot_nonce = host.boot_nonce

@@ -265,7 +265,7 @@ def extract_context_graph(messages: Sequence[dict[str, Any]]) -> SessionContextG
         remaining = _MAX_GRAPH_NODES - len(semantic_nodes)
         selected = semantic_nodes + (artifact_nodes[-remaining:] if remaining > 0 else [])
 
-    selected.sort(key=lambda n: n.source_turn_index)
+    selected.sort(key=lambda n: (n.source_turn_index, n.kind.value, n.node_id))
     return SessionContextGraph(nodes=selected)
 
 

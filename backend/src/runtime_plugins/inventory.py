@@ -244,7 +244,10 @@ OWNERS: tuple[Owner, ...] = (
         "src.model_fabric.own_server:_run_preemptible": "background_task",
     }, required=True),
     # seraph-agent.
-    *_owned("seraph.agent-loop.v1", "seraph-agent", {"src.agent.direct_chat:run_direct_local_chat": "thread"}),
+    *_owned("seraph.agent-loop.v1", "seraph-agent", {
+        "src.agent.direct_chat:run_direct_local_chat": "thread",
+        "src.runtime_plugins.step_executor:StepExecutor._execute_parallel_read_only_prefix": "thread",
+    }),
     *_owned("seraph.delegation.v1", "seraph-agent", {
         # #1322: bounded specialist team execution layered on delegation.
         "src.agent.team_runner:DelegationBackedRoleExecutor.execute_role": "thread",
